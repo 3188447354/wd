@@ -90,7 +90,7 @@ struct PairingLiveActivityWidget: Widget {
     @ViewBuilder
     private func statusIcon(for stage: PairingActivityAttributes.Stage) -> some View {
         switch stage {
-        case .preparing, .code:
+        case .preparing, .code, .verifying, .pending:
             Circle()
                 .fill(Color.blue)
                 .frame(width: 7, height: 7)
@@ -105,14 +105,16 @@ struct PairingLiveActivityWidget: Widget {
         switch stage {
         case .preparing: return "准备配对"
         case .code: return "等待配对"
-        case .paired: return "配对信息已保存"
+        case .verifying: return "验证中"
+        case .pending: return "等待连接"
+        case .paired: return "配对成功"
         case .failed: return "配对失败"
         }
     }
 
     private func statusColor(for stage: PairingActivityAttributes.Stage) -> Color {
         switch stage {
-        case .preparing, .code: return .blue
+        case .preparing, .code, .verifying, .pending: return .blue
         case .paired: return .green
         case .failed: return .red
         }
@@ -134,7 +136,7 @@ struct PairingLiveActivityWidget: Widget {
         case .failed:
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.red)
-        case .preparing:
+        case .preparing, .verifying, .pending:
             Circle()
                 .fill(Color.blue)
                 .frame(width: 7, height: 7)
@@ -181,7 +183,7 @@ struct PairingLiveActivityWidget: Widget {
                     .monospacedDigit()
                     .tracking(2)
                 instruction(state.detail)
-            case .paired, .failed:
+            case .paired, .failed, .verifying, .pending:
                 Text(state.detail)
                     .font(.subheadline.weight(.medium))
                     .multilineTextAlignment(.center)

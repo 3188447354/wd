@@ -11,13 +11,16 @@ struct PairingActivityAttributes: ActivityAttributes {
         case preparing
         /// 系统给出真实六码，等待用户在设置中确认。
         case code
-        /// 配对凭证已成功导入 Seal。
+        /// PIN accepted, waiting for the live identity handshake.
+        case verifying
+        case pending
+        /// 已核验设备身份并保存绑定。
         case paired
         /// 配对未完成，旧码必须隐藏。
         case failed
 
         var isTerminal: Bool {
-            self == .paired || self == .failed
+            self == .paired || self == .pending || self == .failed
         }
     }
 

@@ -18,6 +18,8 @@ protocol InstallChannel: Actor {
     func startForCellularInstallation(briefly: Bool) async throws -> String
     func startForLocalInstallation() async throws -> String
     func checkExistingConnection(prefersCellularLoopback: Bool) async throws -> String
+    func preparePhonePairingRoute() async
+    func verifyPhonePairing() async throws -> String
     func startForJIT(reconnect: Bool) async throws -> String
     func startForLocationSimulation() async throws -> String
     func startForLocationRestoration() async throws -> String
@@ -99,6 +101,10 @@ extension InstallChannel {
         try await startForLocalInstallation()
     }
     func startForLocalInstallation() async throws -> String { try await start() }
+    func preparePhonePairingRoute() async {}
+    func verifyPhonePairing() async throws -> String {
+        try await checkExistingConnection(prefersCellularLoopback: false)
+    }
     func checkExistingConnection(prefersCellularLoopback: Bool) async throws -> String {
         if prefersCellularLoopback { return try await startForCellularInstallation(briefly: false) }
         return try await startForLocalInstallation()

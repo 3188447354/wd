@@ -148,6 +148,10 @@ actor MinimuxerInstallChannel: InstallChannel {
     /// 正在进行的通道启动/复核。签名链路、ViewModel 和启动预热会并发请求通道；
     /// 单飞覆盖完整诊断与缓存 RSD 活性探测，避免并发调用分别重复做原生检查。
     private var inFlightStart: Task<String, Error>?
+    private var phoneRouteHint: PairingValidationStartPolicy.RouteHint?
+    private var inFlightPhonePairing: Task<String, Error>?
+    // A real device handshake can drive the status UI, but never satisfy start()'s installation cache.
+    private var phoneIdentity: (identifier: String, route: DeviceRouteKind, signature: String, checkedAt: ContinuousClock.Instant)?
     private var inFlightDeveloperServiceStart: Task<String, Error>?
     private var waitingForOfflineStart = 0
     private var inFlightStartRoute: DeviceRoutePreference?
@@ -407,6 +411,60 @@ actor MinimuxerInstallChannel: InstallChannel {
                                timeout: hasLegacyFallback ? 25 : 15, allowsTunnelRecovery: false)
     }
 
+    /// Overlap the existing tunnel reachability check with PIN entry. Never
+    /// start the muxer or touch the old pairing while the prompt is open.
+    func preparePhonePairingRoute() async {
+        phoneRouteHint = nil
+        guard DeviceTunnelLink.isInterfacePresent else { return }
+        let signature = DeviceTunnelLink.connectionSignature
+        let port = tunnelRemotePairingPort ?? Minimuxer.remotePairingPort
+        let hosts = await onDemandActivator.reachableDeviceHosts(port: port)
+        guard !Task.isCancelled, signature == DeviceTunnelLink.connectionSignature else { return }
+        phoneRouteHint = .init(signature: signature, port: port, hosts: hosts, checkedAt: .now)
+    }
+
+    func verifyPhonePairing() async throws -> String {
+        if let pending = inFlightPhonePairing { return try await pending.value }
+        let previousStart = inFlightStart
+        let previousDiagnosis = inFlightManualDiagnosis
+        let previousDeveloperStart = inFlightDeveloperServiceStart
+        let task = Task {
+            _ = try? await previousStart?.value
+            _ = await previousDiagnosis?.value
+            _ = try? await previousDeveloperStart?.value
+            try Task.checkCancellation()
+            let attempt = try await withHardTimeout(seconds: 15) {
+                let first = try await self.diagnoseWithRouteRecovery(
+                    routePreference: .automatic, requiresInstallationService: false, allowsTunnelRecovery: false
+                )
+                guard let failure = first.diagnostics.failure,
+                      DeviceChannelTransientPolicy.isTransientChannelFailure(failure) else { return first }
+                // The listener may be restarting after the system accepts the PIN.
+                // Keep both attempts inside one deadline and refresh the route on retry.
+                try await Task.sleep(for: .milliseconds(200))
+                return try await self.diagnoseWithRouteRecovery(
+                    routePreference: .automatic, requiresInstallationService: false, allowsTunnelRecovery: false
+                )
+            }
+            try Task.checkCancellation()
+            if let failure = attempt.diagnostics.failure { throw failure }
+            let matched = attempt.diagnostics.steps.contains { $0.kind == .pairingMatch && $0.status == .passed }
+            guard let identifier = PairingValidationStartPolicy.verifiedIdentifier(
+                attempt.diagnostics.deviceIdentifier, matched: matched, currentRoute: attempt.hasCurrentRoute
+            ) else { throw Self.channelNotReadyFailure }
+            if let signature = attempt.verifiedRouteSignature {
+                phoneIdentity = (identifier, attempt.routeKind, signature, .now)
+            }
+            return identifier
+        }
+        inFlightPhonePairing = task
+        defer {
+            inFlightPhonePairing = nil
+            phoneRouteHint = nil
+        }
+        return try await task.value
+    }
+
     func startForJIT(reconnect: Bool) async throws -> String {
         let pairing = try await pairingStore.current()
         if pairing?.isRemotePairing == true {
@@ -428,6 +486,7 @@ actor MinimuxerInstallChannel: InstallChannel {
     // DVT location and JIT share a verified RemotePairing route. Their callers
     // separately check the developer service they need after the handshake.
     private func startForDeveloperService(reconnect: Bool) async throws -> String {
+        if let pending = inFlightPhonePairing { _ = try? await pending.value }
         if let pending = inFlightDeveloperServiceStart { return try await pending.value }
         if let pending = inFlightStart { _ = try? await pending.value }
         if let pending = inFlightManualDiagnosis { _ = await pending.value }
@@ -507,6 +566,7 @@ actor MinimuxerInstallChannel: InstallChannel {
         timeout: Double = startHardTimeoutSeconds,
         allowsTunnelRecovery: Bool = true
     ) async throws -> String {
+        if let pending = inFlightPhonePairing { _ = try? await pending.value }
         if let pending = inFlightDeveloperServiceStart {
             _ = try? await pending.value
             try Task.checkCancellation()
@@ -786,8 +846,12 @@ actor MinimuxerInstallChannel: InstallChannel {
                     routePreference: routePreference, requiresInstallationService: requiresInstallationService,
                     allowsTunnelRecovery: allowsTunnelRecovery, matchingCredentials: matchingCredentials
                 )
-                await log("连接恢复结束，成功=\(result.diagnostics.isReady)，路径=\(result.routeKind.rawValue)，错误码=\(result.diagnostics.failure?.code ?? "无")，耗时=\(Self.elapsedText(since: started))")
-                await logStore?.forceMirrorToDocuments()
+                await log("连接恢复结束，成功=\(result.diagnostics.failure == nil && result.diagnostics.deviceIdentifier != nil)，路径=\(result.routeKind.rawValue)，错误码=\(result.diagnostics.failure?.code ?? "无")，耗时=\(Self.elapsedText(since: started))")
+                if !requiresInstallationService && !allowsTunnelRecovery {
+                    Task { [logStore] in await logStore?.forceMirrorToDocuments() }
+                } else {
+                    await logStore?.forceMirrorToDocuments()
+                }
                 return result
             } catch {
                 await log("连接恢复中断，取消=\(Task.isCancelled)，耗时=\(Self.elapsedText(since: started))，底层=\(Self.diagnostic(error))", level: .warning)
@@ -1003,6 +1067,7 @@ actor MinimuxerInstallChannel: InstallChannel {
     }
 
     func diagnose() async -> InstallChannelDiagnostics {
+        if let pending = inFlightPhonePairing { _ = try? await pending.value }
         if let pending = inFlightDeveloperServiceStart { _ = try? await pending.value }
         if let inFlightManualDiagnosis { return await inFlightManualDiagnosis.value }
         if let inFlightStart {
@@ -1117,7 +1182,7 @@ actor MinimuxerInstallChannel: InstallChannel {
                 if case .failed = step.status { return true }
                 return false
             }?.title ?? "无"
-            await log("探测结束，分支=\(attemptID)，成功=\(result.diagnostics.isReady)，失败步骤=\(failedStep)，错误码=\(result.diagnostics.failure?.code ?? "无")，取消=\(Task.isCancelled)，耗时=\(Self.elapsedText(since: started))")
+            await log("探测结束，分支=\(attemptID)，成功=\(result.diagnostics.failure == nil && result.diagnostics.deviceIdentifier != nil)，失败步骤=\(failedStep)，错误码=\(result.diagnostics.failure?.code ?? "无")，取消=\(Task.isCancelled)，耗时=\(Self.elapsedText(since: started))")
             if isStandalone { await logStore?.forceMirrorToDocuments() }
             return result
         }
@@ -1224,7 +1289,15 @@ actor MinimuxerInstallChannel: InstallChannel {
                 }
             }
 
-            await waitForNetworkRefresh(rounds: 2, delay: .milliseconds(250))
+            if PairingValidationStartPolicy.needsNetworkSettling(
+                identityOnly: !requiresInstallationService && !allowsTunnelRecovery,
+                remote: usesRemotePairing, hasTunnel: DeviceTunnelLink.isInterfacePresent
+            ) {
+                await waitForNetworkRefresh(rounds: 2, delay: .milliseconds(250))
+            } else {
+                NetworkObserver.shared.refreshEndpoint()
+            }
+            try Task.checkCancellation()
             if usesRemotePairing {
                 if tunnelRemotePairingPort == nil { tunnelRemotePairingPort = Minimuxer.remotePairingPort }
                 if let tunnelRemotePairingPort {
@@ -1257,9 +1330,16 @@ actor MinimuxerInstallChannel: InstallChannel {
             }
 
             if directEndpoints.isEmpty {
-                tunnelHosts = await onDemandActivator.reachableDeviceHosts(
-                    port: usesRemotePairing ? (tunnelRemotePairingPort ?? servicePort) : UInt16(62078)
-                )
+                let port = usesRemotePairing ? (tunnelRemotePairingPort ?? servicePort) : UInt16(62078)
+                if !requiresInstallationService, !allowsTunnelRecovery, usesRemotePairing,
+                   routePreference == .automatic, DeviceTunnelLink.isInterfacePresent,
+                   let hosts = phoneRouteHint?.candidates(signature: DeviceTunnelLink.connectionSignature, port: port) {
+                    tunnelHosts = hosts
+                    phoneRouteHint = nil
+                    await log("复用输入配对码期间检查的回环路径，开始真实设备验证")
+                } else {
+                    tunnelHosts = await onDemandActivator.reachableDeviceHosts(port: port)
+                }
                 if tunnelHosts.isEmpty, routePreference == .cellularOffline, usesRemotePairing {
                     directEndpoints = try await reachableLocalRemotePairingEndpoints()
                 }
@@ -1687,6 +1767,19 @@ actor MinimuxerInstallChannel: InstallChannel {
     }
 
     func verifiedConnectionSnapshot() async -> VerifiedDeviceConnection? {
+        if cachedDeviceIdentifier == nil, let identity = phoneIdentity,
+           identity.route != .simulator, identity.route != .unavailable,
+           identity.signature == DeviceTunnelLink.connectionSignature,
+           recentStartFailure == nil {
+            let age = identity.checkedAt.duration(to: .now)
+            let tunnel = identity.route == .externalTunnel || identity.route == .builtInTunnel
+            guard age < .seconds(Self.pairingHealthWindowSeconds),
+                  !tunnel || DeviceTunnelLink.isInterfacePresent else { return nil }
+            return VerifiedDeviceConnection(
+                deviceIdentifier: identity.identifier, usesTunnel: tunnel, usesLocalLoopback: false,
+                usedCellularRoute: false, needsRecheck: age >= .seconds(Self.pairingHealthRefreshSeconds)
+            )
+        }
         guard let identifier = cachedDeviceIdentifier, let route = cachedDeviceRouteKind,
               route != .simulator, route != .unavailable,
               let healthAge = pairingHealthAge, healthAge < Self.pairingHealthWindowSeconds,
@@ -1799,6 +1892,7 @@ actor MinimuxerInstallChannel: InstallChannel {
     /// ⚠️ 不清它就会「重试三次都撞同一个死会话」：`Minimuxer.reset()` 拆的是 Rust 会话，
     /// 而 `start()` 复用的是本 actor 的 Swift 缓存 ⇒ 900 秒窗口内直接还回那个作废的 UDID。
     private func invalidateCachedSession() {
+        phoneIdentity = nil
         cachedStartRoute = nil
         cachedDeviceIdentifier = nil
         cachedDeviceRouteKind = nil

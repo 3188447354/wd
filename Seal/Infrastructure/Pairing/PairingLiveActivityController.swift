@@ -5,7 +5,7 @@ import Foundation
 ///
 /// 活动只在用户主动开始配对时预创建，保证随后切去系统设置前已经取得系统允许的
 /// 前台创建窗口；预创建态没有假配对码，配对中点击返回会保留真实配对码。
-/// 真正六码到达后才显示号码；只有凭证已成功导入本地后才显示完成。
+/// 真正六码到达后才显示号码；只有凭证已保存且设备身份通过验证才显示完成。
 @MainActor
 final class PairingLiveActivityController {
 
@@ -178,11 +178,31 @@ final class PairingLiveActivityController {
         return true
     }
 
-    /// 提示凭据已保存，引导用户返回 Seal 验证连接。
-    func markCredentialsSaved() {
+    func markVerifying() {
+        endWithResult(
+            stage: .verifying,
+            state: .init(stage: .verifying, code: "", title: "Seal", detail: "正在验证设备连接"),
+            lifetime: Self.completionLifetime,
+            logMessage: "系统已接受配对码，开始验证设备"
+        )
+    }
+
+    func markPaired() {
+        guard stage == .verifying || stage == .pending else { return }
         endWithResult(
             stage: .paired,
-            state: .init(stage: .paired, code: "", title: "Seal", detail: "返回 Seal 验证连接"),
+            state: .init(stage: .paired, code: "", title: "Seal", detail: "设备已连接"),
+            lifetime: Self.completionLifetime,
+            logMessage: "已向灵动岛提交「配对成功」状态",
+            alertConfiguration: AlertConfiguration(title: "Seal", body: "配对成功，设备已连接", sound: .default)
+        )
+    }
+
+    /// 仅在即时验证未成功时提示用户返回。
+    func markCredentialsSaved() {
+        endWithResult(
+            stage: .pending,
+            state: .init(stage: .pending, code: "", title: "Seal", detail: "返回 Seal 重试连接"),
             lifetime: Self.completionLifetime,
             logMessage: "已提示配对信息已保存，待验证连接",
             alertConfiguration: Self.credentialsSavedAlertConfiguration
@@ -310,7 +330,7 @@ final class PairingLiveActivityController {
 
     private static let credentialsSavedAlertConfiguration = AlertConfiguration(
         title: "Seal",
-        body: "配对信息已保存，返回 Seal 验证连接",
+        body: "配对信息已保存，返回 Seal 重试连接",
         sound: .default
     )
 

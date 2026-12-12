@@ -245,6 +245,7 @@ final class SettingsViewModel: ObservableObject {
     private let selfReplacementStore: SelfReplacementTransactionStore?
     private let certificateRecoveryJournal: CertificateRecoveryJournalStore?
     private var phonePairingHost: PhonePairingHost?
+    private var phoneRoutePreparation: Task<Void, Never>?
     private var isStartingPhonePairing = false
     private var phonePairingLeaseRequest: Task<OperationCoordinator.Lease?, Never>?
     private var phonePairingActivityPreparation: Task<Bool, Never>?
@@ -723,7 +724,7 @@ final class SettingsViewModel: ObservableObject {
     ) async -> SavedDeviceConnectionCheck {
         guard !isPhonePairingAutomaticCheckRunning, !isPhoneTunnelCheckRunning,
               !isWaitingForManualConnectionCheck, !isStartingPhonePairing, phonePairingLease == nil, diagnosticState != .running,
-              let pairingStore, let installChannel else { return .deferred }
+              let pairingStore, installChannel != nil else { return .deferred }
         isPhonePairingAutomaticCheckRunning = true
         defer { isPhonePairingAutomaticCheckRunning = false }
 
@@ -745,11 +746,30 @@ final class SettingsViewModel: ObservableObject {
         defer { if let lease { releaseOperation(lease) } }
 
         let isValidatingNewCredentials = pairing.validationStatus == .unverified
-        let showsCheckProgress = showsProgress && !checksCellularLoopback
         guard let credentials = try? await pairingStore.contents() else { return .deferred }
         if isValidatingNewCredentials {
             guard await firstPairingConnectionAvailable(), !Task.isCancelled else { return .deferred }
         }
+        return await verifySavedDeviceConnection(pairing: pairing, credentials: credentials,
+            checksCellularLoopback: checksCellularLoopback, showsProgress: showsProgress, completingPIN: false)
+    }
+
+    /// The PIN callback already owns the exclusive pairing lease. Reacquiring a
+    /// scan lease here would defer our own verification until the next foreground event.
+    private func verifySavedDeviceConnection(
+        pairing: PairingRecord, credentials: String, checksCellularLoopback: Bool,
+        showsProgress: Bool, completingPIN: Bool
+    ) async -> SavedDeviceConnectionCheck {
+        guard let pairingStore, let installChannel else { return .deferred }
+        let isValidatingNewCredentials = pairing.validationStatus == .unverified
+        let showsCheckProgress = showsProgress && !checksCellularLoopback
+        let phoneIdentityOnly = PairingValidationStartPolicy.verifiesPhoneIdentity(
+            completingPIN: completingPIN, unverified: isValidatingNewCredentials,
+            remote: pairing.isRemotePairing,
+            phonePairing: PhonePairingPresentationPolicy(
+                majorOSVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+            ).usesPhonePairing
+        )
         let previousTunnelStatus = phoneTunnelStatus
         let previousDiagnosticState = diagnosticState
         if showsProgress { recordCurrentNetworkStep("自动检查设备连接已开始") }
@@ -761,7 +781,9 @@ final class SettingsViewModel: ObservableObject {
             // Shares the actual device-identity check with installation. Healthy sessions
             // can be reused, and current routes are tried before reconnecting the tunnel.
             let identifier: String
-            if checksCellularLoopback {
+            if phoneIdentityOnly {
+                identifier = try await installChannel.verifyPhonePairing()
+            } else if checksCellularLoopback {
                 identifier = try await installChannel.checkExistingConnection(prefersCellularLoopback: true)
             } else {
                 do {
@@ -776,7 +798,8 @@ final class SettingsViewModel: ObservableObject {
             pairingRecord = try await pairingStore.markValidated(
                 deviceIdentifier: identifier, matchingCredentials: credentials
             )
-            if !pairing.isPaired { phonePairingState = .completed }
+            if !pairing.isPaired || completingPIN { phonePairingState = .completed }
+            if phoneIdentityOnly && !completingPIN { markPairingPaired() }
             markPhoneConnectionVerified(identifier)
             foregroundDeviceConnection = await verifiedDeviceConnectionSnapshot()
             recordCurrentNetworkStep(checksCellularLoopback ? "蜂窝设备连接已验证" : "设备连接自动检查通过")
@@ -3073,6 +3096,8 @@ final class SettingsViewModel: ObservableObject {
     }
 
     private func cancelPhonePairingPresentationPreparation() {
+        phoneRoutePreparation?.cancel()
+        phoneRoutePreparation = nil
         phonePairingActivityPreparation?.cancel()
         phonePairingActivityPreparation = nil
         phonePairingDeliveryPreparation?.cancel()
@@ -3105,6 +3130,10 @@ final class SettingsViewModel: ObservableObject {
             guard phonePairingState != .showingCode(code) else { return }
             let wasWaitingForConfirmation = phonePairingState == .waitingForSystemConfirmation
             phonePairingState = .showingCode(code)
+            phoneRoutePreparation?.cancel()
+            phoneRoutePreparation = Task { [installChannel] in
+                await installChannel?.preparePhonePairingRoute()
+            }
             if wasWaitingForConfirmation && phonePairingDeliveryPreparation == nil {
                 presentPairingCode(code)
             } else if phonePairingDeliveryPreparation == nil {
@@ -3114,7 +3143,9 @@ final class SettingsViewModel: ObservableObject {
             cancelPhonePairingPresentationPreparation()
             phonePairingHost = nil
             phonePairingState = .savingCredentials
-            // 系统确认不等于 Seal 已拿到可用凭证；导入成功后才展示「配对完成」。
+            if pairingUsesNotifications { PairingCodeNotification.clear() }
+            else { pairingLiveActivity.markVerifying() }
+            // 保存并核验设备身份后才展示「配对完成」。
             // 用户此刻多半还在系统设置里、Seal 在后台：先申请一段后台执行时间，
             // 让凭证导入与灵动岛完成态提交在后台做完（岛在用户还在设置页时就展开），
             // 否则两者都要等用户切回 Seal 才执行，完成态提交时 App 已回前台，
@@ -3197,6 +3228,10 @@ final class SettingsViewModel: ObservableObject {
     }
 
     /// 仅在配对凭证已经导入成功后调用。
+    private func markPairingPaired() {
+        if !pairingUsesNotifications { pairingLiveActivity.markPaired() }
+    }
+
     private func presentPairingCredentialsSaved() {
         if pairingUsesNotifications {
             // 通知回退只承担「把真实六码带到系统设置上方」的职责；
@@ -3242,25 +3277,53 @@ final class SettingsViewModel: ObservableObject {
             try? FileManager.default.removeItem(at: fileURL)
             if phonePairingLease == completionLease { releasePhonePairingLease() }
         }
-        guard let pairingStore else { return }
+        guard let pairingStore, let installChannel else { return }
+        let start = ContinuousClock.now
         do {
-            pairingRecord = try await pairingStore.importFile(at: fileURL)
+            let pairing = try await pairingStore.importFile(at: fileURL)
+            pairingRecord = pairing
             pairingCredentialsRevision += 1
+            foregroundDeviceConnection = nil
             phonePairingState = .waitingForLocalDevVPN
-            phoneTunnelStatus = .unchecked
-            diagnosticState = .idle
+            phoneTunnelStatus = .checking
+            diagnosticState = .running
             installDiagnostics = .empty
-            presentPairingCredentialsSaved()
-            await installChannel?.resetWithDiagnosticContext()
-            // If Seal has already returned to the foreground, wake the device page
-            // after releasing the pairing lease so its real connection check can run.
-            releasePhonePairingLease()
-            phonePairingConnectionRevision += 1
-            try? await logStore?.append(
-                category: .pairing,
-                message: "设备配对凭据已保存，回到 Seal 后验证设备连接"
+            await installChannel.resetWithDiagnosticContext()
+            let credentials: String
+            do { credentials = try await pairingStore.contents() }
+            catch {
+                diagnosticState = .idle
+                phoneTunnelStatus = .unchecked
+                throw error
+            }
+            let saved = ContinuousClock.now
+            let result = await verifySavedDeviceConnection(
+                pairing: pairing, credentials: credentials, checksCellularLoopback: false,
+                showsProgress: true, completingPIN: true
             )
-            recordCurrentNetworkStep("配对信息已保存，等待验证")
+            let outcome: String
+            switch result {
+            case .verified:
+                outcome = "设备身份已验证"
+                markPairingPaired()
+            case .terminalFailure:
+                outcome = "设备验证未通过"
+                markPairingFailed()
+            case .deferred, .retryableFailure:
+                outcome = "等待重试"
+                if diagnosticState == .running {
+                    diagnosticState = .idle
+                    phoneTunnelStatus = .unchecked
+                }
+                phonePairingState = .waitingForLocalDevVPN
+                presentPairingCredentialsSaved()
+            }
+            let elapsed = start.duration(to: .now)
+            releasePhonePairingLease()
+            if case .waitingForLocalDevVPN = phonePairingState { phonePairingConnectionRevision += 1 }
+            try? await logStore?.append(category: .pairing,
+                message: "系统配对回调后，保存和重置耗时 \(start.duration(to: saved))，\(outcome)，总耗时 \(elapsed)")
+            await pairingLiveActivity.awaitPendingOperation()
         } catch let failure as ImportFailure {
             markPairingFailed()
             await pairingLiveActivity.awaitPendingOperation()

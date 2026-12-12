@@ -749,15 +749,8 @@ struct PairingSettingsView: View {
         guard !isCheckingPairingConditions else { return }
         isCheckingPairingConditions = true
         defer { isCheckingPairingConditions = false }
-        let hasWiFi = await DeviceTunnelLink.hasUsableWiFi()
-        let hasLoopback = DeviceTunnelLink.isInterfacePresent
+        // The view model checks both conditions after acquiring the pairing lease.
         guard !Task.isCancelled else { return }
-        if let hint = SettingsViewModel.missingFirstPairingConditions(wifi: hasWiFi, loopback: hasLoopback) {
-            await viewModel.recordNetworkStep("暂不能开始配对，\(hint)",
-                wifi: hasWiFi, cellular: cellularAvailable)
-            showPairingConditionHint(hint)
-            return
-        }
         await viewModel.startPhonePairing(onMissingConnection: showPairingConditionHint)
     }
 
@@ -781,7 +774,13 @@ struct PairingSettingsView: View {
                     canUseCurrentConnection ? .sealSuccess : .sealAccent)
         }
         if awaitingFirstVerification && !phoneHostIsActive && !isSaving {
-            return ("配对信息已保存", "等待验证这台设备的连接。", "clock.badge.checkmark", .sealAccent)
+            if isCheckingConnection {
+                return ("正在连接设备", "正在验证这台设备的配对信息。", "network", .sealAccent)
+            }
+            if case .failed(let failure) = viewModel.diagnosticState {
+                return ("设备连接未就绪", failure.userReason, "network", .sealWarning)
+            }
+            return ("等待连接", "配对信息已保存，连接恢复后自动验证。", "clock.badge.checkmark", .sealAccent)
         }
         switch viewModel.phonePairingState {
         case .idle:

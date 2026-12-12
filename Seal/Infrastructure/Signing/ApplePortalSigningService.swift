@@ -1111,12 +1111,12 @@ actor ApplePortalSigningService {
         let installedMainMemoryLimit = app.signingTargets.contains {
             $0.bundleIdentifier == targetBundleIdentifier
                 && $0.teamIdentifier == team.identifier
-                && $0.entitlements[MemoryLimitPreference.entitlement] == .bool(true)
+                && ($0.signedPermissions ?? $0.entitlements)[MemoryLimitPreference.entitlement] == .bool(true)
         }
         var recordedSealGroups: [String: [String]] = [:]
         if app.isSeal {
             for target in app.signingTargets where target.teamIdentifier == team.identifier {
-                guard case .array(let values)? = target.entitlements[recordedGroupsKey], !values.isEmpty else { continue }
+                guard case .array(let values)? = (target.signedPermissions ?? target.entitlements)[recordedGroupsKey], !values.isEmpty else { continue }
                 let identifiers = values.compactMap { value -> String? in
                     guard case .string(let identifier) = value, !identifier.isEmpty else { return nil }
                     return identifier
@@ -1245,6 +1245,16 @@ actor ApplePortalSigningService {
                 recovery: "执行完整重签以重新建立应用身份",
                 code: "SEAL-PROFILE-333"
             )
+        }
+        for target in app.signingTargets where liveIdentity == nil && installedTargetBundleIdentifiers.contains(target.bundleIdentifier) {
+            guard let actual = target.signedPermissions else { continue }
+            let id = target.bundleIdentifier
+            let shared = !preparation.independentExtensionBundleIdentifiers.contains(id)
+            let selected = bindings[id] ?? (shared ? bindings[targetBundleIdentifier] : nil)
+            guard let selected, SigningCompatibility.invalidKeys(actual, profile: selected.entitlements).isEmpty else {
+                throw Self.failure(title: "续签授权不足", reason: "新描述文件无法覆盖已安装应用或扩展的实际签名权限。",
+                                   recovery: "检查签名材料后重新签名", code: "SEAL-ENTITLEMENT-402")
+            }
         }
         return ProfileOnlyPortalResult(
             mappedMainBundleID: targetBundleIdentifier,
@@ -1554,6 +1564,7 @@ actor ApplePortalSigningService {
                 appURL: prepared.appURL,
                 workspace: prepared,
                 requestSealWidgetGroup: app.isSeal,
+                requestOptionalFeatures: true,
                 team: team,
                 session: session,
                 progress: progress,
@@ -1590,6 +1601,7 @@ actor ApplePortalSigningService {
                 memoryLimitOverride: memoryLimitOverride,
                 automaticallyEnablesMainMemoryLimit: profilePreparation.automaticallyEnablesMainMemoryLimit,
                 profiles: profilePreparation.profiles,
+                requestedPermissions: profilePreparation.requestedEntitlements,
                 sharedProfileBundleIDs: sharedProfileBundleIDs,
                 removeAppClipAssociation: prepared.removedAppClip,
                 team: team,
@@ -1658,6 +1670,7 @@ actor ApplePortalSigningService {
                     code: "SEAL-ENTITLEMENT-402"
                 )
             }
+            var signedSnapshots: [String: SigningCompatibility.Snapshot] = [:]
             let applicationIdentifiers = try signedTargets.reduce(into: [String: String]()) {
                 result, target in
                 guard let application = ALTApplication(fileURL: target.bundleURL),
@@ -1688,6 +1701,9 @@ actor ApplePortalSigningService {
                         )
                     }
                 }
+                signedSnapshots[target.bundleIdentifier] = SigningCompatibility.snapshot(
+                    Dictionary(uniqueKeysWithValues: signedEntitlements.map { ($0.key.rawValue, $0.value) })
+                )
                 result[target.bundleIdentifier] = identifier
             }
             for (signedBundleID, binding) in profileBindings.sorted(by: { $0.key < $1.key }) {
@@ -1736,7 +1752,8 @@ actor ApplePortalSigningService {
                 droppedExtensionBundleIdentifiers:
                     profilePreparation.droppedExtensionBundleIdentifiers,
                 memoryLimitOverride: memoryLimitOverride,
-                pluginInventory: prepared.pluginInventory
+                pluginInventory: prepared.pluginInventory,
+                signedSnapshots: signedSnapshots
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -2642,6 +2659,7 @@ actor ApplePortalSigningService {
         workspace: PreparedSigningWorkspace,
         recordedSealGroups: [String: [String]] = [:],
         requestSealWidgetGroup: Bool = false,
+        requestOptionalFeatures: Bool = false,
         team: ALTTeam,
         session: ALTAppleAPISession,
         progress: @escaping @Sendable (SigningStage) async -> Void,
@@ -3164,6 +3182,27 @@ actor ApplePortalSigningService {
                             session: session
                         )
                     }
+                    // Optional requests never alter the mandatory profile-validation set.
+                    let optional = SigningCompatibility.requestedFeatures(
+                        Dictionary(uniqueKeysWithValues: cachedEntitlements.compactMap { entry -> (String, ProvisioningEntitlementValue)? in
+                            guard SigningCompatibility.optionalFeatures[entry.key.rawValue] != nil,
+                                  let value = ProvisioningEntitlementValue.make(from: entry.value) else { return nil }
+                            return (entry.key.rawValue, value)
+                        }),
+                        paid: requestOptionalFeatures && (team.type == .individual || team.type == .organization),
+                        advertised: appID.advertisedFeatures,
+                        enabled: Set(appID.features.keys)
+                    )
+                    for feature in optional {
+                        guard let change = appID.copy() as? ALTAppID else { continue }
+                        change.features = [feature: "true"]
+                        do {
+                            appID = try await submitUpdatedAppID(change, team: team, session: session)
+                        } catch {
+                            guard Self.isInvalidAppIDParameterError(error) else { throw error }
+                            await diagnostic("签名：门户未接受可选能力 \(feature)，将依据实际描述文件授权处理。")
+                        }
+                    }
                     // 免费账号与付费账号同样分配 App Group（对齐 SideStore 上游：`Feature.freeFeatures`
                     // 含 `.appGroups`，`updateAppGroups` 对免费账号无条件执行）。
                     try await withSessionRecovery("分配 App Group \(mappedBundleID)") {
@@ -3258,7 +3297,7 @@ actor ApplePortalSigningService {
             }
             targets.append(ProfileOnlyRenewalTarget(
                 mappedBundleIdentifier: bundleIdentifier,
-                entitlements: record.entitlements
+                entitlements: record.signedPermissions ?? record.entitlements
             ))
         }
         return targets
@@ -4054,6 +4093,7 @@ actor ApplePortalSigningService {
         memoryLimitOverride: Bool? = nil,
         automaticallyEnablesMainMemoryLimit: Bool = false,
         profiles: [ALTProvisioningProfile],
+        requestedPermissions: [String: SigningCompatibility.Snapshot],
         sharedProfileBundleIDs: [String],
         removeAppClipAssociation: Bool,
         // ★ **上游签名器需要团队信息**（2026-09-19，换 `SideSign` 后新增 ✓）。
@@ -4329,6 +4369,13 @@ actor ApplePortalSigningService {
                 //（上面的构造已经改过来了 ✓）⇒ 直接传，不必再 map 一遍 ✓
                 profiles: materials,
                 additionalAppGroupsByTarget: widgetGroupsByBundleID,
+                mappedGroups: requestedPermissions.mapValues { values -> [String] in
+                    guard case let .array(groups) = values[SigningCompatibility.groups] else { return [] }
+                    return groups.compactMap { value in
+                        guard case let .string(group) = value else { return nil }
+                        return group
+                    }
+                },
                 onDiagnostic: { [weak self] line in
                     Task { await self?.diagnostic(line) }
                 }

@@ -95,6 +95,8 @@ enum SideSignAppSigner {
         useExplicitTargetProfiles: Bool = false,
         additionalAppGroupsByTarget: [String: [String]] = [:],
         additionalKeychainGroupsByTarget: [String: [String]] = [:],
+        mappedGroups: [String: [String]] = [:],
+        packetTunnelTargets: Set<String> = [],
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws {
         // ① 主描述文件必须存在 —— 上游在 `prepare` 里会抛 `missingProvisioningProfile`，
@@ -148,6 +150,39 @@ enum SideSignAppSigner {
                     profilesByTarget: useExplicitTargetProfiles
                         ? Dictionary(uniqueKeysWithValues: zip(profiles.map(\.bundleID), provisioningProfiles))
                         : nil,
+                    permissionPlanner: { id, original, authorized, prepared in
+                        let main = id == mainBundleID
+                        let role = main ? "主应用" : "扩展"
+                        var requestedKeychain = original[SigningCompatibility.keychain] as? [String] ?? []
+                        if main, let mainAppKeychainAccessGroups, !mainAppKeychainAccessGroups.isEmpty {
+                            requestedKeychain = mainAppKeychainAccessGroups
+                        }
+                        let plan = SigningCompatibility.plan(
+                            original: original, authorized: authorized, prepared: prepared,
+                            requestedGroups: mappedGroups[id].map { $0 + (additionalAppGroupsByTarget[id] ?? []) },
+                            keepPacketTunnel: packetTunnelTargets.contains(id),
+                            removedClip: main && removeAppClipAssociation,
+                            importedKeychain: useExplicitTargetProfiles ? requestedKeychain : nil,
+                            additionalKeychain: additionalKeychainGroupsByTarget[id] ?? []
+                        )
+                        let actual = SigningCompatibility.snapshot(plan.values)
+                        let profile = SigningCompatibility.snapshot(authorized)
+                        guard actual.count == plan.values.count,
+                              case let .string(identifier) = actual["application-identifier"],
+                              !identifier.isEmpty, !identifier.contains("*"),
+                              SigningCompatibility.invalidKeys(actual, profile: profile).isEmpty else {
+                            throw SignError.signFailed("\(role)签名权限超出描述文件授权，请检查签名材料。")
+                        }
+                        if original.isEmpty {
+                            onDiagnostic("签名兼容性：\(role)未读取到原始权限声明，无法判断完整功能需求。")
+                        }
+                        if !plan.omitted.isEmpty {
+                            let names = plan.omitted.compactMap { SigningCompatibility.optionalFeatures[$0] }.sorted()
+                            let detail = names.isEmpty ? "" : "（含 " + names.joined(separator: "、") + "）"
+                            onDiagnostic("签名兼容性：\(role)有 \(plan.omitted.count) 项请求未获完整授权\(detail)，相关功能可能受限。")
+                        }
+                        return plan.values
+                    },
                     onDiagnostic: onDiagnostic
                 )
         } catch {

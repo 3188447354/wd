@@ -3171,15 +3171,17 @@ actor SigningCoordinator {
             && declaredOriginalID?.caseInsensitiveCompare(BundleIDPolicy.canonicalSealBundleIdentifier()) == .orderedSame
         let signsSealBundle = app.isSeal || app.isStandaloneSealCopy || hasSealCompanion
         let appGroupsEntitlementKey = "com.apple.security.application-groups"
+        var requestedPermissions: [String: SigningCompatibility.Snapshot] = [:]
         var requestedAppGroupsByBundleID: [String: [String]] = [:]
         for target in targets {
             guard let application = ALTApplication(fileURL: target.bundleURL),
-                  let entitlements = try? application.readEntitlements(),
-                  let groups = entitlements[ALTEntitlement(rawValue: appGroupsEntitlementKey)] as? [String]
-            else {
-                requestedAppGroupsByBundleID[target.bundleIdentifier] = []
-                continue
+                  let entitlements = try? application.readEntitlements() else {
+                throw ImportedSigningCertificate.failure("无法读取应用或扩展的签名权限，请重新导入完整的 IPA。")
             }
+            requestedPermissions[target.bundleIdentifier] = SigningCompatibility.snapshot(
+                Dictionary(uniqueKeysWithValues: entitlements.map { ($0.key.rawValue, $0.value) })
+            )
+            let groups = entitlements[ALTEntitlement(rawValue: appGroupsEntitlementKey)] as? [String] ?? []
             requestedAppGroupsByBundleID[target.bundleIdentifier] = Array(Set(groups)).sorted()
         }
         let available = profiles.map { data, binding in
@@ -3242,6 +3244,10 @@ actor SigningCoordinator {
                     entitlementKey: appGroupsEntitlementKey
                 )
                 if aGroupCoverage != bGroupCoverage { return aGroupCoverage > bGroupCoverage }
+                let requested = requestedPermissions[target.bundleIdentifier] ?? [:]
+                let aCoverage = SigningCompatibility.coverage(requested, profile: a.binding.entitlements)
+                let bCoverage = SigningCompatibility.coverage(requested, profile: b.binding.entitlements)
+                if aCoverage != bCoverage { return aCoverage > bCoverage }
                 return a.binding.expirationDate > b.binding.expirationDate
             }
             return (target: target, candidates: ranked)
@@ -3401,11 +3407,13 @@ actor SigningCoordinator {
             profiles: material, useExplicitTargetProfiles: true,
             additionalAppGroupsByTarget: additionalWidgetGroups,
             additionalKeychainGroupsByTarget: additionalWidgetKeychainGroups,
+            packetTunnelTargets: signsSealBundle ? (tunnelID.map { Set([mainID, $0]) } ?? []) : [],
             onDiagnostic: { [logStore] line in
                 Task { try? await logStore?.append(category: .signing, level: .info, message: line) }
             }
         )
         var applicationIDs: [String: String] = [:]
+        var signedSnapshots: [String: SigningCompatibility.Snapshot] = [:]
         for target in targets {
             guard let profile = material.first(where: { $0.bundleID == target.bundleIdentifier }),
                   try Data(contentsOf: target.bundleURL.appending(path: "embedded.mobileprovision")) == profile.data,
@@ -3444,6 +3452,9 @@ actor SigningCoordinator {
                     )
                 }
             }
+            signedSnapshots[target.bundleIdentifier] = SigningCompatibility.snapshot(
+                Dictionary(uniqueKeysWithValues: signedEntitlements.map { ($0.key.rawValue, $0.value) })
+            )
             applicationIDs[target.bundleIdentifier] = appID
         }
         guard let mainProfile = profileBindings[prepared.mappedMainBundleID] else {
@@ -3471,7 +3482,8 @@ actor SigningCoordinator {
             extensionProfileStrategy: .independentProfiles,
             droppedExtensionBundleIdentifiers: app.extensions.map(\.originalBundleIdentifier).filter { prepared.bundleIDMappings[$0] == nil },
             memoryLimitOverride: memoryLimit,
-            pluginInventory: prepared.pluginInventory
+            pluginInventory: prepared.pluginInventory,
+            signedSnapshots: signedSnapshots
         )
         let hash = try await withTaskCancellationHandler {
             try await digest.value
@@ -4348,7 +4360,8 @@ actor SigningCoordinator {
                     binding: binding,
                     signedBundleIdentifier: bundleIdentifier,
                     provisionsAllDevices: universalTargets.contains(bundleIdentifier) ? true : nil,
-                    applicationIdentifier: result.applicationIdentifiers[bundleIdentifier]
+                    applicationIdentifier: result.applicationIdentifiers[bundleIdentifier],
+                    signedPermissions: result.signedSnapshots[bundleIdentifier]
                 )
             }
             .sorted { $0.bundleIdentifier < $1.bundleIdentifier }
@@ -4416,6 +4429,10 @@ actor SigningCoordinator {
         broadcastsInstallStage: Bool = false
     ) async throws -> AppRecord? {
         let candidate = SignedArtifactSnapshot.installationValidationRecord(from: app)
+        guard !candidate.signingTargets.isEmpty, candidate.signingTargets.allSatisfy({ target in
+            guard let actual = target.signedPermissions, !actual.isEmpty else { return false }
+            return SigningCompatibility.invalidKeys(actual, profile: target.entitlements).isEmpty
+        }) else { return nil }
         guard let signedPath = app.signedIPARelativePath,
               let expectedSHA256 = app.signedIPASHA256,
               let mappedBundleIdentifier = candidate.mappedBundleIdentifier,

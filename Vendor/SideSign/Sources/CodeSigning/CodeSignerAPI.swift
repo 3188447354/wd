@@ -61,6 +61,11 @@ public extension CodeSignerAPI {
 }
 
 public struct AppBundleSigner: CodeSignerAPI, Sendable {
+    public typealias Permissions = [String: any Sendable]
+    public typealias PermissionPlanner = @Sendable (
+        _ bundleID: String, _ requested: Permissions, _ authorized: Permissions, _ prepared: Permissions
+    ) throws -> Permissions
+
     public let team: Team
     public let keyStore: KeyStore
     private let removeAppClipAssociation: Bool
@@ -125,6 +130,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         provisioningProfiles profiles: [ProvisioningProfile],
         progress: Progress?,
         profilesByTarget: [String: ProvisioningProfile]?,
+        permissionPlanner: PermissionPlanner? = nil,
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws
     {
@@ -149,6 +155,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         }
 
         var entitlementsByURL: [URL: String] = [:]
+        var expectedPermissions: [URL: Permissions] = [:]
         var expectedMemoryPermissions: [URL: [String: Bool]] = [:]
 
         func prepare(_ app: AppBundle) throws {
@@ -160,9 +167,8 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                 throw SignerError.missingProvisioningProfile(bundleIdentifier: app.bundleIdentifier)
             }
 
-            var filteredEntitlements = AppGroupEntitlementCanonicalizer.apply(
-                to: matchedProfile.entitlements
-            )
+            let authorized = matchedProfile.entitlements
+            var filteredEntitlements = AppGroupEntitlementCanonicalizer.apply(to: authorized)
             if profilesByTarget != nil,
                let identifier = filteredEntitlements["application-identifier"] as? String {
                 let pattern = matchedProfile.bundleIdentifier
@@ -172,7 +178,6 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                         String(identifier.dropLast(pattern.count)) + app.bundleIdentifier
                 }
             }
-            verboseLog("[SideSign] Original profile entitlements: \(filteredEntitlements)")
 
             var applicationEntitlements = try app.readEntitlements()
             let appGroupsKey = "com.apple.security.application-groups"
@@ -228,7 +233,6 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                             filteredEntitlements[key] = try groups.map { group in
                                 guard let separator = group.firstIndex(of: ".") else {
                                     debugLog("[SideSign] The keychain access group does not contain a Team ID prefix")
-                                    verboseLog("[SideSign] Group: '\(group)'")
                                     throw SignerError.invalidApp(cause: "The keychain access group '\(group)' does not contain a Team ID prefix.")
                                 }
                                 return matchedProfile.teamIdentifier + group[separator...]
@@ -283,7 +287,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
             let requestedMemory = (isMainApp ? mainAppIncreasedMemoryLimit : nil)
                 ?? ((isMainApp && automaticallyEnablesMainMemoryLimit)
                     || (applicationEntitlements[memoryKey] as? Bool) == true
-                    || (profilesByTarget != nil && (matchedProfile.entitlements[memoryKey] as? Bool) == true))
+                    || (permissionPlanner == nil && profilesByTarget != nil && (authorized[memoryKey] as? Bool) == true))
             if requestedMemory {
                 guard (matchedProfile.entitlements[memoryKey] as? Bool) == true else {
                     throw SignerError.invalidApp(cause: "Apple 未授权提高内存限制，请关闭该选项后重新签名。")
@@ -299,7 +303,6 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                     filteredEntitlements[key] = true
                 }
             }
-            verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
 
             if removeAppClipAssociation && app.fileURL.resolvingSymlinksInPath() == appBundle.fileURL.resolvingSymlinksInPath() {
                 filteredEntitlements.removeValue(forKey: "com.apple.developer.associated-appclip-app-identifiers")
@@ -309,6 +312,11 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                     if retained.isEmpty { filteredEntitlements.removeValue(forKey: key) }
                     else { filteredEntitlements[key] = retained }
                 }
+            }
+            if let permissionPlanner {
+                filteredEntitlements = try permissionPlanner(app.bundleIdentifier, applicationEntitlements,
+                                                             authorized, filteredEntitlements)
+                expectedPermissions[app.fileURL] = filteredEntitlements
             }
             expectedMemoryPermissions[app.fileURL] = Dictionary(
                 uniqueKeysWithValues: ([memoryKey] + relatedMemoryKeys).map { key in
@@ -326,7 +334,6 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                 throw SignerError.unknown(cause: "Failed to convert plist data to XML string")
             }
 
-            verboseLog("[SideSign] Prepared Entitlements XML for \(app.bundleIdentifier):\n\(string)")
             entitlementsByURL[app.fileURL.resolvingSymlinksInPath()] = string
 
             let profileURL = app.fileURL.appendingPathComponent("embedded.mobileprovision")
@@ -410,6 +417,10 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                     throw SignerError.invalidApp(cause: "无法核验签名后的内存权限。")
                 }
                 let actual = try signed.readEntitlements()
+                if let expected = expectedPermissions[bundleURL],
+                   !(expected as NSDictionary).isEqual(to: actual) {
+                    throw SignerError.invalidApp(cause: "签后权限与本次授权计划不一致，已停止打包。")
+                }
                 for (key, enabled) in expected {
                     guard ((actual[key] as? Bool) == true) == enabled else {
                         throw SignerError.invalidApp(cause: "签名后的内存权限与预期不一致：\(key)")

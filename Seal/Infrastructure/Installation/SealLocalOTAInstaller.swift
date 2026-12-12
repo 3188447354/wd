@@ -117,10 +117,10 @@ final class SealLocalOTAInstaller {
             trace("开始供包：\(bundleID)，任务 \(id)")
             let store = logStore
             Task.detached {
-                let loopback = SealLoopbackOTAHost.resolvesOnlyToLoopback(config.hostname)
+                let resolution = SealInstallDNSResolution.lookup(config.hostname)
                 try? await store?.append(
-                    category: .installation, level: loopback ? .info : .warning,
-                    message: "OTA DNS 观测：主机 \(config.hostname)，当前解析回环=\(loopback)；实际供包只监听本机回环。",
+                    category: .installation, level: resolution == .loopback ? .info : .warning,
+                    message: "OTA DNS 观测：主机 \(config.hostname)，\(resolution.diagnostic)；实际供包只监听本机回环。",
                     code: "SEAL-OTA-DNS"
                 )
             }

@@ -584,6 +584,10 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    func recordInstallDNS(_ message: String) async {
+        try? await logStore?.append(category: .installation, message: "设备页安装 DNS · \(message)")
+    }
+
     func recordNetworkStep(_ step: String, wifi: Bool?, cellular: Bool?, route: String? = nil) async {
         guard let logStore else { return }
         let currentRoute = if let route { route } else { await DeviceTunnelLink.foregroundRouteSnapshot().route }

@@ -389,7 +389,7 @@ struct PairingSettingsView: View {
             SealAdaptivePair(minimum: 300) {
                 connectionDetails
             } secondary: {
-                InstallDNSView(networkRevision: networkRevision, tunnelStatus: tunnel.status) {
+                InstallDNSView(networkRevision: networkRevision, tunnelStatus: tunnel.status, viewModel: viewModel) {
                     builtInVPNSetting
                 }
             }
@@ -1189,6 +1189,7 @@ private struct PairingExportDocument: FileDocument {
 private struct InstallDNSView<TunnelRow: View>: View {
     let networkRevision: Int
     let tunnelStatus: NEVPNStatus
+    let viewModel: SettingsViewModel
     let tunnelRow: () -> TunnelRow
 
     private enum Status: String {
@@ -1196,7 +1197,6 @@ private struct InstallDNSView<TunnelRow: View>: View {
         case missing = "未配置"
         case pending = "等待启用"
         case enabled = "已启用"
-        case failed = "解析异常"
         case unavailable = "无法读取"
     }
 
@@ -1207,16 +1207,27 @@ private struct InstallDNSView<TunnelRow: View>: View {
         case removed = "已移除安装 DNS"
         case addFailed = "无法添加 DNS 配置"
         case removeFailed = "无法移除 DNS 配置"
-        case repair = "安装域名解析异常"
+        case repair = "安装域名检测"
 
         var id: String { rawValue }
     }
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var status = Status.checking
+    @State private var resolution: SealInstallDNSResolution?
     @State private var prompt: Prompt?
     @State private var saving = false
     @State private var revision = 0
+
+    private var needsAttention: Bool {
+        status == .enabled && resolution != nil && resolution != .loopback
+    }
+
+    private var statusText: String {
+        if status == .enabled { return status.rawValue }
+        if resolution == .loopback { return "安装域名指向本机" }
+        return status.rawValue
+    }
 
     private var profile: URL? {
         Bundle.main.url(forResource: "SealCellularInstallDNS", withExtension: "mobileconfig")
@@ -1236,7 +1247,7 @@ private struct InstallDNSView<TunnelRow: View>: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("安装 DNS").font(.body.weight(.medium))
-                        Text(status.rawValue).font(.footnote).foregroundStyle(Color.sealTextSecondary)
+                        Text(statusText).font(.footnote).foregroundStyle(Color.sealTextSecondary)
                     }
                     Spacer(minLength: 0)
                     action
@@ -1248,7 +1259,15 @@ private struct InstallDNSView<TunnelRow: View>: View {
             }
             .padding(.horizontal, 16)
             .sealContentCard(.standard)
-            if status == .missing || status == .pending || status == .unavailable {
+            if needsAttention, let resolution {
+                Button { prompt = .repair } label: {
+                    Text("\(resolution.summary)，查看建议")
+                        .font(.footnote)
+                        .multilineTextAlignment(.leading)
+                        .frame(minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 16)
+                }
+            } else if resolution != .loopback && (status == .missing || status == .pending || status == .unavailable) {
                 Text("使用证书签名后，若未弹出安装提示，可尝试配置 DNS。")
                     .font(.footnote)
                     .foregroundStyle(Color.sealTextSecondary)
@@ -1288,7 +1307,7 @@ private struct InstallDNSView<TunnelRow: View>: View {
             case .removeFailed:
                 Text("请在系统设置中检查 DNS 配置，然后重试。")
             case .repair:
-                Text("请检查网络连接及当前 VPN 的 DNS 设置，然后重新检测。")
+                Text(resolution?.guidance ?? "正在检测安装域名。")
             }
         }
     }
@@ -1301,9 +1320,8 @@ private struct InstallDNSView<TunnelRow: View>: View {
             Menu {
                 if status == .missing {
                     Button("添加安装 DNS") { changeConfiguration(remove: false) }
-                } else {
-                    Button("重新检测") { revision += 1 }
                 }
+                Button("重新检测") { revision += 1 }
                 manualConfiguration
             } label: { actionLabel("配置") }
         case .pending:
@@ -1311,15 +1329,15 @@ private struct InstallDNSView<TunnelRow: View>: View {
                 Button("查看启用指引") { prompt = .guide }
                 removeButton
             } label: { actionLabel("去启用") }
-        case .enabled, .failed:
+        case .enabled:
             Menu {
-                if status == .failed {
+                if needsAttention {
                     Button("查看修复方法") { prompt = .repair }
                 }
                 Button("重新检测") { revision += 1 }
                 manualConfiguration
                 removeButton
-            } label: { actionLabel(status == .failed ? "修复" : "管理") }
+            } label: { actionLabel("管理") }
         }
     }
 
@@ -1336,20 +1354,38 @@ private struct InstallDNSView<TunnelRow: View>: View {
     }
 
     private func refresh() async {
+        // Coalesce the Wi-Fi and cellular callbacks during a network handoff.
+        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
         let manager = NEDNSSettingsManager.shared()
+        let configuration: Status
+        var readError = ""
         do {
             try await manager.loadFromPreferences()
-            guard !Task.isCancelled, !saving else { return }
-            guard manager.dnsSettings != nil else { status = .missing; return }
-            guard manager.isEnabled else { status = .pending; return }
-            let resolved = await Task.detached(priority: .utility) {
-                SealLoopbackOTAHost.resolvesOnlyToLoopback(SealLocalOTAInstaller.installHostname)
-            }.value
-            guard !Task.isCancelled, !saving else { return }
-            status = resolved ? .enabled : .failed
+            configuration = manager.dnsSettings == nil ? .missing : (manager.isEnabled ? .enabled : .pending)
         } catch {
-            if !Task.isCancelled && !saving { status = .unavailable }
+            configuration = .unavailable
+            readError = "，读取错误码 \((error as NSError).code)"
         }
+        guard !Task.isCancelled, !saving else { return }
+        status = configuration
+        resolution = nil
+        // A manually installed profile or VPN may also resolve the host correctly.
+        let result: SealInstallDNSResolution
+        do {
+            result = try await HardTimeout.run(seconds: 6) {
+                let host = SealLocalOTAInstaller.installHostname
+                let initial = SealInstallDNSResolution.lookup(host)
+                guard initial != .loopback else { return initial }
+                try await Task.sleep(for: .milliseconds(800))
+                try Task.checkCancellation()
+                return SealInstallDNSResolution.lookup(host)
+            }
+        } catch {
+            result = .timeout
+        }
+        guard !Task.isCancelled, !saving else { return }
+        resolution = result
+        await viewModel.recordInstallDNS("应用配置 \(configuration.rawValue)\(readError) · \(result.diagnostic)")
     }
 
     private func changeConfiguration(remove: Bool) {
@@ -1379,6 +1415,8 @@ private struct InstallDNSView<TunnelRow: View>: View {
                 }
             } catch {
                 prompt = remove ? .removeFailed : .addFailed
+                let operation = remove ? "移除" : "添加"
+                await viewModel.recordInstallDNS("\(operation)失败，错误码 \((error as NSError).code)")
             }
         }
     }

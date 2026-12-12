@@ -4,6 +4,7 @@ set -euo pipefail
 mkdir -p build/Layouts
 cp Seal/DesignSystem/SealAdaptiveLayout.swift SealTests/DesignSystem/SealAdaptiveLayoutTests.swift build/Layouts/
 cp Seal/Infrastructure/Installation/SealInstallDNSResolution.swift SealTests/DesignSystem/SealInstallDNSResolutionTests.swift build/Layouts/
+cp Seal/Core/Import/ImportCommitTarget.swift SealTests/Import/ImportCommitTargetTests.swift build/Layouts/
 log="$PWD/layout-tests.log"
 cd build/Layouts
 cat >project.yml <<'YAML'
@@ -19,11 +20,11 @@ targets:
   Seal:
     platform: iOS
     type: framework
-    sources: [SealAdaptiveLayout.swift, SealInstallDNSResolution.swift]
+    sources: [SealAdaptiveLayout.swift, SealInstallDNSResolution.swift, ImportCommitTarget.swift]
   LayoutTests:
     platform: iOS
     type: bundle.unit-test
-    sources: [SealAdaptiveLayoutTests.swift, SealInstallDNSResolutionTests.swift]
+    sources: [SealAdaptiveLayoutTests.swift, SealInstallDNSResolutionTests.swift, ImportCommitTargetTests.swift]
     dependencies:
       - target: Seal
 schemes:

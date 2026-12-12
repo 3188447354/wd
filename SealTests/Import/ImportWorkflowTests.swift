@@ -30,7 +30,7 @@ struct ImportWorkflowTests {
             fileStore: environment.fileStore,
             appStore: environment.appStore,
             runningSealBundleIdentifier: "com.mjorb.seal",
-            importsSealAsNewApp: true
+            runningSealUsesDistributionCertificate: true
         )
 
         await workflow.prepare(sourceURL: source)
@@ -45,6 +45,43 @@ struct ImportWorkflowTests {
         #expect(imported.preferredBundleIdentifier == nil)
         let records = try await environment.appStore.fetchAll()
         #expect(records.contains { $0.id == installed.id && $0.belongsInInstalledList })
+    }
+
+    @Test(arguments: ["com.mjorb.seal", "app.example.installed"])
+    func certificateSealUpgradeBindsRunningRecord(sourceID: String) async throws {
+        let environment = try makeEnvironment()
+        defer { try? FileManager.default.removeItem(at: environment.root) }
+        let runningID = "app.example.installed"
+        let installed = AppRecord(
+            originalBundleIdentifier: "com.mjorb.seal", mappedBundleIdentifier: runningID,
+            name: "Seal", version: "1.1.1.17", buildNumber: "1", size: 1,
+            state: .installed, signingTeamID: "TEAM000001", ipaRelativePath: "",
+            isSeal: true, importedAt: Date()
+        )
+        try await environment.appStore.save(installed)
+        let source = try IPAArchiveFixture.make(apps: [
+            .init(directoryName: "Seal.app", bundleIdentifier: sourceID,
+                  name: "Seal", version: "1.1.1.18", buildNumber: "1")
+        ])
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let workflow = ImportWorkflow(
+            parser: IPAParserService(), fileStore: environment.fileStore, appStore: environment.appStore,
+            runningSealBundleIdentifier: runningID, runningSealUsesDistributionCertificate: true
+        )
+        await workflow.prepare(sourceURL: source)
+        let draft = try requireDraft(await workflow.state)
+        #expect(draft.versionCheck == .upgrade(oldVersion: "1.1.1.17", newVersion: "1.1.1.18"))
+        #expect(draft.isSelfUpdate)
+        #expect(draft.selfUpdateTargetRecordID == installed.id)
+        await workflow.confirm(target: .replaceInstalled(appID: installed.id))
+        let pending = try requireCompleted(await workflow.state)
+        #expect(pending.isSeal)
+        #expect(!pending.isStandaloneSealCopy)
+        #expect(pending.replacesInstalledAppID == installed.id)
+        #expect(pending.mappedBundleIdentifier == runningID)
+        #expect(pending.signingTeamID == installed.signingTeamID)
+        let records = try await environment.appStore.fetchAll()
+        #expect(records.contains { $0.id == installed.id && $0.version == "1.1.1.17" })
     }
 
     @Test

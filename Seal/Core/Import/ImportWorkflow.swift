@@ -4,18 +4,6 @@ protocol IPAImportParsing: Sendable {
     func parse(url: URL) throws -> ParsedIPA
 }
 
-/// 一次导入要提交成什么。
-///
-/// 默认 `.newRecord`（新建一条待签名记录）—— 这也是「同一个 IPA 导入多个副本、
-/// 用不同 Bundle ID 分别签名同时安装」那条路径的形态。
-/// `.replaceInstalled` 是**覆盖更新**：用新导入的 IPA 替换一条**已安装**记录，
-/// 由用户在导入确认页显式选择（判据见 `ImportReplacementPolicy`）。
-enum ImportCommitTarget: Equatable, Sendable {
-    case newRecord
-    case newCopy
-    case replaceInstalled(appID: UUID)
-}
-
 actor ImportWorkflow {
     private(set) var state: ImportWorkflowState = .idle
 
@@ -33,7 +21,7 @@ actor ImportWorkflow {
     /// 更新器下发的源包仍可能使用此规范 ID。
     private let runningSealCanonicalBundleIdentifier: String
     private let runningSealBuildNumber: String?
-    private let importsSealAsNewApp: Bool
+    private let runningSealUsesDistributionCertificate: Bool
     private var retryDraft: ImportDraft?
     /// 重试时必须沿用**同一个**提交目标：用户已经确认过「覆盖更新」，
     /// 重试却悄悄变回「新建」会让两条记录争同一个签名身份。
@@ -47,7 +35,7 @@ actor ImportWorkflow {
         runningSealBundleIdentifier: String? = nil,
         runningSealCanonicalBundleIdentifier: String = "com.mjorb.seal",
         runningSealBuildNumber: String? = nil,
-        importsSealAsNewApp: Bool = false,
+        runningSealUsesDistributionCertificate: Bool = false,
         now: @escaping @Sendable () -> Date = Date.init,
         makeID: @escaping @Sendable () -> UUID = UUID.init
     ) {
@@ -57,7 +45,7 @@ actor ImportWorkflow {
         self.runningSealBundleIdentifier = runningSealBundleIdentifier
         self.runningSealCanonicalBundleIdentifier = runningSealCanonicalBundleIdentifier
         self.runningSealBuildNumber = runningSealBuildNumber
-        self.importsSealAsNewApp = importsSealAsNewApp
+        self.runningSealUsesDistributionCertificate = runningSealUsesDistributionCertificate
         self.now = now
         self.makeID = makeID
     }
@@ -78,7 +66,9 @@ actor ImportWorkflow {
             try Task.checkCancellation()
             let parsed = try parser.parse(url: staged.url)
             let selfUpdateTarget: AppRecord?
-            if isSelfUpdate {
+            let certificateImport = runningSealUsesDistributionCertificate
+                && matchesRunningSealSource(parsed)
+            if isSelfUpdate || certificateImport {
                 let records: [AppRecord]
                 do {
                     records = try await appStore.fetchAll()
@@ -104,7 +94,9 @@ actor ImportWorkflow {
                 parsedIPA: parsed,
                 stagedIPA: staged,
                 versionCheck: versionCheck,
-                isSelfUpdate: isSelfUpdate,
+                isSelfUpdate: versionCheck.bindsSealUpdate(
+                    explicit: isSelfUpdate, certificateImport: certificateImport
+                ),
                 selfUpdateTargetRecordID: selfUpdateTarget?.id
             )
             state = .awaitingConfirmation(draft)
@@ -133,8 +125,6 @@ actor ImportWorkflow {
         parsed: ParsedIPA,
         selfUpdateTarget: AppRecord?
     ) async throws -> VersionCheckResult {
-        let prefersStandaloneSeal = selfUpdateTarget == nil && shouldImportSealAsNewApp(parsed)
-
         let records: [AppRecord]
         do {
             records = try await appStore.fetchAll()
@@ -163,12 +153,6 @@ actor ImportWorkflow {
 
         let oldVersion = existing.version.trimmingCharacters(in: .whitespacesAndNewlines)
         let newVersion = (parsed.version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if prefersStandaloneSeal,
-           Version.compareIfValid(newVersion, oldVersion) != .orderedSame
-            || Self.compareBuildNumbers(parsed.buildNumber ?? "", existing.buildNumber ?? "") != 0
-            || !existing.isSeal || !existing.belongsInInstalledList {
-            return .newApp
-        }
         guard Version.compareIfValid(newVersion, newVersion) != nil else {
             return .unreadableVersion
         }
@@ -317,7 +301,7 @@ actor ImportWorkflow {
             )
             let createsSealCopy = target == .newCopy && (draft.isSelfUpdate || existingSeal != nil)
             let importsStandaloneSeal = createsSealCopy
-                || (target == .newRecord && !draft.isSelfUpdate && shouldImportSealAsNewApp(draft.parsedIPA))
+                || (target == .newRecord && !draft.isSelfUpdate && draft.selfUpdateTargetRecordID != nil)
             let resolvedExistingSeal: AppRecord?
             if importsStandaloneSeal {
                 resolvedExistingSeal = nil
@@ -742,9 +726,9 @@ actor ImportWorkflow {
         )
     }
 
-    private func shouldImportSealAsNewApp(_ parsed: ParsedIPA) -> Bool {
-        guard importsSealAsNewApp else { return false }
+    private func matchesRunningSealSource(_ parsed: ParsedIPA) -> Bool {
         let importedID = ImportReplacementPolicy.normalizedBundleIdentifier(parsed.bundleIdentifier)
+        guard !importedID.isEmpty else { return false }
         return [runningSealBundleIdentifier, runningSealCanonicalBundleIdentifier]
             .compactMap { $0 }
             .contains { ImportReplacementPolicy.normalizedBundleIdentifier($0) == importedID }

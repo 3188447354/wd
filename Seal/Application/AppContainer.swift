@@ -161,7 +161,7 @@ struct AppContainer {
                     forInfoDictionaryKey: "SealOriginalBundleIdentifier"
                 ) as? String ?? "com.mjorb.seal",
                 runningSealBuildNumber: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-                importsSealAsNewApp: ProvisioningProfileReader.runningSealDistribution != nil
+                runningSealUsesDistributionCertificate: ProvisioningProfileReader.runningSealDistribution != nil
             )
             // 启动即创建/更新 Documents/Seal-log.txt，让文件 App 中的 Seal 目录始终可见。
             // flush 会先加载已有日志，不会因本次镜像而清空历史。

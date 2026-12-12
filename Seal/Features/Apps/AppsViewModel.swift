@@ -8071,7 +8071,11 @@ final class AppsViewModel: ObservableObject {
             if directlyToPending {
                 // 下载中心的「导入」只新增待安装记录，保留原有已安装应用。
                 phase = .committing
-                await workflow.confirm(preferredDraft: draft, target: .newCopy)
+                let target = draft.versionCheck.downloadTarget(
+                    isSelfUpdate: draft.isSelfUpdate, installedID: draft.selfUpdateTargetRecordID
+                )
+                if draft.isSelfUpdate { autoInstallSourceAfterImport = false }
+                await workflow.confirm(preferredDraft: draft, target: target)
                 await consumeWorkflowState(directlyToPending: true)
                 return
             }

@@ -44,6 +44,9 @@ if $libs_present; then
 fi
 
 if [[ -n "$stored" && "$current" == "$stored" ]] && $libs_present; then
+  # Git omits the empty Headers directories declared by xcodebuild. The
+  # RustBridge Makefile intentionally uses empty directories for both slices.
+  mkdir -p "${DEVICE_LIB%/*}/Headers" "${UNIVERSAL_SIM_LIB%/*}/Headers"
   echo "RustBridge up-to-date (fingerprint ${current:0:12}); reusing vendored xcframework."
   exit 0
 fi

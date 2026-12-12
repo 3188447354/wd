@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+# Test the actual layout module with a hostless target. No signing identities required.
+mkdir -p build/Layouts
+cp Seal/DesignSystem/SealAdaptiveLayout.swift SealTests/DesignSystem/SealAdaptiveLayoutTests.swift build/Layouts/
+log="$PWD/layout-tests.log"
+cd build/Layouts
+cat >project.yml <<'YAML'
+name: Layouts
+options:
+  bundleIdPrefix: eu.cc.mjorb
+  deploymentTarget:
+    iOS: "17.4"
+settings:
+  GENERATE_INFOPLIST_FILE: YES
+  SWIFT_VERSION: "6.0"
+targets:
+  Seal:
+    platform: iOS
+    type: framework
+    sources: [SealAdaptiveLayout.swift]
+  LayoutTests:
+    platform: iOS
+    type: bundle.unit-test
+    sources: [SealAdaptiveLayoutTests.swift]
+    dependencies:
+      - target: Seal
+schemes:
+  Layouts:
+    build:
+      targets:
+        Seal: all
+        LayoutTests: [test]
+    test:
+      targets: [LayoutTests]
+YAML
+xcodegen generate
+xcrun simctl list devices available -j | python3 -c '
+import json,sys
+devices=[d for r,ds in json.load(sys.stdin)["devices"].items() if ".iOS-27-" in r for d in ds if d["isAvailable"]]
+for prefix in ["iPhone Duo","iPhone ","iPad"]:
+    match=next((d for d in devices if d["name"].startswith(prefix) and not (prefix=="iPhone " and "Duo" in d["name"])), None)
+    if not match: sys.exit("No simulator for "+prefix)
+    print(match["udid"],match["name"])
+' >destinations
+while read -r id model; do
+  echo "Testing $model"
+  xcodebuild test -project Layouts.xcodeproj -scheme Layouts -destination "platform=iOS Simulator,id=$id" \
+    -parallel-testing-enabled NO -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO 2>&1 | tee -a "$log"
+  xcrun simctl shutdown "$id" || true
+done <destinations

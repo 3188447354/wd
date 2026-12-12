@@ -1,0 +1,64 @@
+name: Seal cloud
+on:
+  push:
+    branches: [codex/ios-cloud]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wd-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test-package:
+    if: github.event.repository.private && github.repository == '3188447354/wd'
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      SEAL_BUILD_NUMBER: '1'
+      SEAL_GENERATE_UPDATE_MANIFEST: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check Xcode and iOS SDK
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+          xcrun swift --version
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' test-version
+          echo "SEAL_TEST_VERSION=$(cat test-version)" >> "$GITHUB_ENV"
+          xcrun simctl list devices available
+      - name: Install verified XcodeGen
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.45.4/xcodegen.zip
+          echo "090ec29491aad50aec10631bf6e62253fed733c50f3aab0f5ffc86bc170bdbef  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 --check
+          ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Check RustBridge and generate project
+        run: |
+          bash Scripts/ensure-rustbridge.sh
+          xcodegen generate
+      - name: Release IPA
+        env:
+          SEAL_SKIP_XCODEGEN: '1'
+        run: |
+          set -eo pipefail
+          bash Scripts/build-unsigned-ipa.sh 2>&1 | tee build-release.log
+          bash Scripts/verify-ipa.sh "build/Seal 更新包/测试包"/Seal-*.ipa
+      - name: Test layout on iPhone Duo, iPhone and iPad
+        run: bash Scripts/cloud/layout-tests.sh
+      - name: Test IPA and SHA-256
+        uses: actions/upload-artifact@v7
+        with:
+          name: Seal-${{ env.SEAL_TEST_VERSION }}
+          path: |
+            build/Seal 更新包/测试包/Seal-*.ipa
+            build/Seal 更新包/测试包/Seal-*.ipa.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - if: failure()
+        run: |
+          grep -E 'error:|fatal error:' build-release.log layout-tests.log 2>/dev/null | head -25 | sed 's/^/::error::/' || true

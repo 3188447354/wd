@@ -1,0 +1,72 @@
+import SwiftUI
+import Testing
+@testable import Seal
+
+struct SealAdaptiveLayoutTests {
+    @Test func flatWindows() {
+        for size in [CGSize(width: 466, height: 678), CGSize(width: 678, height: 466),
+                     CGSize(width: 669, height: 951), CGSize(width: 320, height: 620)] {
+            let panes = SealLayoutMetrics.panes(size: size, division: nil, largeText: false)
+            #expect(panes.primary.size == size)
+            #expect(panes.secondary == nil)
+        }
+        for width in [760, 951, 1024, 1366] {
+            let size = CGSize(width: width, height: 669)
+            let panes = SealLayoutMetrics.panes(size: size, division: nil, largeText: false)
+            #expect(panes.primary.width >= 360)
+            #expect(panes.secondary?.minX == panes.primary.maxX)
+            #expect(panes.secondary?.maxX == size.width)
+        }
+    }
+
+    @Test func foldClearance() throws {
+        let size = CGSize(width: 951, height: 669)
+        for hinge in [CGRect(x: 467, y: 0, width: 17, height: 669),
+                      CGRect(x: 0, y: 326, width: 951, height: 17)] {
+            for map in [false, true] {
+                let result = SealLayoutMetrics.panes(size: size, division: hinge, largeText: false, map: map)
+                let second = try #require(result.secondary)
+                #expect(!result.primary.intersects(hinge))
+                #expect(!second.intersects(hinge))
+                #expect(!result.primary.intersects(second))
+                #expect(result.primary.union(second) == CGRect(origin: .zero, size: size))
+            }
+        }
+    }
+
+    @Test func narrowPaneKeepsActionsOnLargerSide() {
+        let hinge = CGRect(x: 210, y: 0, width: 12, height: 600)
+        let result = SealLayoutMetrics.panes(size: CGSize(width: 900, height: 600), division: hinge, largeText: false)
+        #expect(result.secondary == nil)
+        #expect(result.primary.minX == hinge.maxX)
+    }
+
+    @Test func accessibleTextAndMap() {
+        let size = CGSize(width: 678, height: 466)
+        #expect(SealLayoutMetrics.panes(size: size, division: nil, largeText: false, map: true).secondary != nil)
+        #expect(SealLayoutMetrics.panes(size: size, division: nil, largeText: true, map: true).secondary == nil)
+        #expect(!SealLayoutMetrics.columns(width: 900, minimum: 280, gap: 16, largeText: true))
+        #expect(!SealLayoutMetrics.columns(width: 575, minimum: 280, gap: 16, largeText: false))
+        #expect(SealLayoutMetrics.columns(width: 576, minimum: 280, gap: 16, largeText: false))
+    }
+
+    @Test @MainActor func cardReflow() throws {
+        let cases: [(CGFloat, DynamicTypeSize, Int)] = [
+            (320, .large, 136), (575, .large, 136), (576, .large, 80),
+            (680, .large, 80), (760, .accessibility1, 136)
+        ]
+        for (width, text, height) in cases {
+            let pair = SealAdaptivePair(spacing: 16, minimum: 280) {
+                Color.blue.frame(height: 80)
+            } secondary: {
+                Color.green.frame(height: 40)
+            }
+            .environment(\.dynamicTypeSize, text)
+            .frame(width: width)
+            let renderer = ImageRenderer(content: pair)
+            let result = try #require(renderer.cgImage)
+            #expect(result.width == Int(width))
+            #expect(result.height == height)
+        }
+    }
+}

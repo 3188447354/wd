@@ -38,14 +38,16 @@ xcodegen generate
 xcrun simctl list devices available -j | python3 -c '
 import json,sys
 devices=[d for r,ds in json.load(sys.stdin)["devices"].items() if ".iOS-27-" in r for d in ds if d["isAvailable"]]
-for prefix in ["iPhone Duo","iPhone ","iPad"]:
+prefixes={"duo":"iPhone Duo","iphone":"iPhone ","ipad":"iPad mini"}
+for prefix in [prefixes[sys.argv[1]]]:
     match=next((d for d in devices if d["name"].startswith(prefix) and not (prefix=="iPhone " and "Duo" in d["name"])), None)
     if not match: sys.exit("No simulator for "+prefix)
     print(match["udid"],match["name"])
-' >destinations
+' "$1" >destinations
 while read -r id model; do
   echo "Testing $model"
+  xcrun simctl bootstatus "$id" -b </dev/null
   xcodebuild test -project Layouts.xcodeproj -scheme Layouts -destination "platform=iOS Simulator,id=$id" \
-    -parallel-testing-enabled NO -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO 2>&1 | tee -a "$log"
+    -parallel-testing-enabled NO -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO </dev/null 2>&1 | tee -a "$log"
   xcrun simctl shutdown "$id" || true
 done <destinations

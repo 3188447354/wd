@@ -12,7 +12,11 @@ jobs:
   test-package:
     if: github.repository == '3188447354/wd' && github.ref == 'refs/heads/codex/ios-cloud'
     runs-on: xcode-27
-    timeout-minutes: 55
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [release, duo, iphone, ipad]
     env:
       SEAL_BUILD_NUMBER: '1'
       SEAL_GENERATE_UPDATE_MANIFEST: '0'
@@ -38,19 +42,23 @@ jobs:
           ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Check RustBridge and generate project
+        if: matrix.task == 'release'
         run: |
           bash Scripts/ensure-rustbridge.sh
           xcodegen generate
       - name: Release IPA
+        if: matrix.task == 'release'
         env:
           SEAL_SKIP_XCODEGEN: '1'
         run: |
           set -eo pipefail
           bash Scripts/build-unsigned-ipa.sh 2>&1 | tee build-release.log
           bash Scripts/verify-ipa.sh "build/Seal 更新包/测试包"/Seal-*.ipa
-      - name: Test layout on iPhone Duo, iPhone and iPad
-        run: bash Scripts/cloud/layout-tests.sh
+      - name: Test adaptive layout
+        if: matrix.task != 'release'
+        run: bash Scripts/cloud/layout-tests.sh "${{ matrix.task }}"
       - name: Test IPA and SHA-256
+        if: matrix.task == 'release'
         uses: actions/upload-artifact@v7
         with:
           name: Seal-${{ env.SEAL_TEST_VERSION }}
@@ -61,4 +69,4 @@ jobs:
           retention-days: 7
       - if: failure()
         run: |
-          grep -E 'error:|fatal error:' build-release.log layout-tests.log 2>/dev/null | head -25 | sed 's/^/::error::/' || true
+          grep -E '(^error:|: error:|fatal error:|Testing failed:|encountered an error)' build-release.log layout-tests.log 2>/dev/null | head -25 | sed 's/^/::error::/' || true

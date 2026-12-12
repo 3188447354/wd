@@ -4,6 +4,7 @@ set -euo pipefail
 mkdir -p build/Layouts
 cp Seal/DesignSystem/SealAdaptiveLayout.swift SealTests/DesignSystem/SealAdaptiveLayoutTests.swift build/Layouts/
 cp Seal/Infrastructure/Installation/SealInstallDNSResolution.swift SealTests/DesignSystem/SealInstallDNSResolutionTests.swift build/Layouts/
+cp Seal/Core/Import/SealIncomingURLQueue.swift SealTests/Import/SealIncomingURLQueueTests.swift build/Layouts/
 cp Seal/Core/Import/ImportCommitTarget.swift SealTests/Import/ImportCommitTargetTests.swift build/Layouts/
 cp Seal/Core/Signing/ProvisioningEntitlementValue.swift Seal/Core/Signing/SigningCompatibility.swift \
    SealTests/Signing/SigningCompatibilityTests.swift build/Layouts/
@@ -22,11 +23,11 @@ targets:
   Seal:
     platform: iOS
     type: framework
-    sources: [SealAdaptiveLayout.swift, SealInstallDNSResolution.swift, ImportCommitTarget.swift, ProvisioningEntitlementValue.swift, SigningCompatibility.swift]
+    sources: [SealIncomingURLQueue.swift, SealAdaptiveLayout.swift, SealInstallDNSResolution.swift, ImportCommitTarget.swift, ProvisioningEntitlementValue.swift, SigningCompatibility.swift]
   LayoutTests:
     platform: iOS
     type: bundle.unit-test
-    sources: [SealAdaptiveLayoutTests.swift, SealInstallDNSResolutionTests.swift, ImportCommitTargetTests.swift, SigningCompatibilityTests.swift]
+    sources: [SealIncomingURLQueueTests.swift, SealAdaptiveLayoutTests.swift, SealInstallDNSResolutionTests.swift, ImportCommitTargetTests.swift, SigningCompatibilityTests.swift]
     dependencies:
       - target: Seal
 schemes:

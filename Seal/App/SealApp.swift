@@ -1,13 +1,33 @@
 import SwiftUI
 import UIKit
 
-/// 只承接 SwiftUI 没有对应回调的系统事件：后台 URLSession 事件交付完毕的通知。
-/// 更新下载的后台会话（`UpdateIPADownloader`）在进程被杀后由系统重新拉起交付
-/// 事件，系统要求 App 在 `handleEventsForBackgroundURLSession` 里收下
-/// completionHandler、并在事件全部处理完后调用它，否则后续唤醒会被推迟。
-/// 下载器侧在 `urlSessionDidFinishEvents` 里取出并执行这个 handler（见
-/// `UpdateIPADownloader.setBackgroundSessionCompletionHandler`）。
+/// SwiftUI still owns the window and handles non-file deep links.
+@MainActor
+final class SealFileSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        receive(connectionOptions.urlContexts)
+    }
+
+    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        receive(contexts)
+    }
+
+    private func receive(_ contexts: Set<UIOpenURLContext>) {
+        for context in contexts where context.url.isFileURL {
+            SealIncomingURLQueue.shared.enqueue(context.url)
+        }
+    }
+}
+
 final class SealAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: nil, sessionRole: session.role)
+        if session.role == .windowApplication { configuration.delegateClass = SealFileSceneDelegate.self }
+        return configuration
+    }
+
     func application(
         _ application: UIApplication, open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
@@ -23,70 +43,6 @@ final class SealAppDelegate: NSObject, UIApplicationDelegate {
         completionHandler: @escaping () -> Void
     ) {
         UpdateIPADownloader.setBackgroundSessionCompletionHandler(for: identifier, completionHandler)
-    }
-}
-
-/// Retains access from the scene callback through foreground and onboarding transitions.
-final class SealIncomingURL: Identifiable {
-    let id = UUID()
-    let url: URL
-    private let hasSecurityScope: Bool
-
-    init(_ url: URL) {
-        self.url = url
-        hasSecurityScope = url.isFileURL && url.startAccessingSecurityScopedResource()
-    }
-
-    deinit {
-        if hasSecurityScope { url.stopAccessingSecurityScopedResource() }
-    }
-}
-
-@MainActor
-final class SealIncomingURLQueue: ObservableObject {
-    static let shared = SealIncomingURLQueue()
-    @Published var requests: [SealIncomingURL] = []
-    private var importing = Set<URL>()
-    private var recoveringInbox = false
-    var logStore: SealLogStore?
-
-    func enqueue(_ url: URL) {
-        let key = url.standardizedFileURL
-        guard !importing.contains(key),
-              !requests.contains(where: { $0.url.standardizedFileURL == key }) else { return }
-        requests.append(SealIncomingURL(url))
-        if url.isFileURL {
-            Task { try? await logStore?.append(category: .ipaImport, message: "系统收到外部分享文件：\(url.lastPathComponent)") }
-        }
-    }
-
-    func begin(_ request: SealIncomingURL) {
-        importing.insert(request.url.standardizedFileURL)
-    }
-
-    func finish(_ request: SealIncomingURL, accepted: Bool) {
-        importing.remove(request.url.standardizedFileURL)
-        let inbox = URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory).resolvingSymlinksInPath()
-        let source = request.url.resolvingSymlinksInPath()
-        if accepted && source.deletingLastPathComponent() == inbox {
-            try? FileManager.default.removeItem(at: source)
-        }
-    }
-
-    func recoverInbox() {
-        guard !recoveringInbox else { return }
-        recoveringInbox = true
-        Task {
-            defer { recoveringInbox = false }
-            let files = await Task.detached(priority: .utility) {
-                let inbox = URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory)
-                return ((try? FileManager.default.contentsOfDirectory(
-                    at: inbox, includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]
-                )) ?? []).filter { ["ipa", "zip"].contains($0.pathExtension.lowercased()) }
-            }.value
-            for file in files { enqueue(file) }
-        }
     }
 }
 
@@ -152,7 +108,7 @@ struct SealApp: App {
                         sourcesViewModel: container.sourcesViewModel,
                         certificateExportHandler: container.certificateExportHandler,
                         installChannel: container.installChannel,
-                        incomingURLs: $incomingURLQueue.requests,
+                        incomingURLQueue: incomingURLQueue,
                         migrateKeychainAccessibility: {
                             container.migrateKeychainAccessibilityIfNeeded()
                         }
@@ -170,7 +126,9 @@ struct SealApp: App {
                 incomingURLQueue.enqueue(url)
             }
             .onAppear {
-                incomingURLQueue.logStore = container.logStore
+                incomingURLQueue.onFileReceived = { [log = container.logStore] in
+                    Task { try? await log?.append(category: .ipaImport, message: "系统收到外部分享文件，已加入导入队列。") }
+                }
                 Task.detached(priority: .utility) { UpdateIPADownloader.restoreBackgroundSessions() }
                 incomingURLQueue.recoverInbox()
                 let isForeground = scenePhase == .active

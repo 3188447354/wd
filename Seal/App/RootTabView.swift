@@ -23,8 +23,9 @@ struct RootTabView: View {
     let sourcesViewModel: AppSourcesViewModel
     let certificateExportHandler: CertificateExportHandler
     let installChannel: (any InstallChannel)?
-    @Binding var incomingURLs: [SealIncomingURL]
+    @ObservedObject var incomingURLQueue: SealIncomingURLQueue
     @State private var isHandlingIncomingFile = false
+    @State private var receivedFileID: UUID?
     @State private var liveJITMessage: String?
     @State private var activeExternalJITRequest: ExternalJITRequest?
     @State private var liveJITBannerID = UUID()
@@ -348,10 +349,28 @@ struct RootTabView: View {
 
     private func urlHandling<Content: View>(_ content: Content) -> some View {
         content
-            .onChange(of: incomingURLs.map(\.id), initial: true) { _, _ in handleIncomingURL() }
+            .overlay(alignment: .top) {
+                if scenePhase == .active && selection == .apps && !isHandlingIncomingFile,
+                   let receivedFileID {
+                    Text("IPA 已导入")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.regularMaterial, in: Capsule())
+                        .allowsHitTesting(false)
+                        .task(id: receivedFileID) {
+                            try? await Task.sleep(for: .seconds(1.2))
+                            if !Task.isCancelled { self.receivedFileID = nil }
+                        }
+                        .onDisappear {
+                            if self.receivedFileID == receivedFileID { self.receivedFileID = nil }
+                        }
+                }
+            }
+            .onChange(of: incomingURLQueue.requests.map(\.id), initial: true) { _, _ in handleIncomingURL() }
             .onChange(of: scenePhase) { _, _ in handleIncomingURL() }
             .onChange(of: appsViewModel.sheetDraft?.id) { _, _ in handleIncomingURL() }
             .onChange(of: appsViewModel.phase) { _, _ in handleIncomingURL() }
+            .onChange(of: isRunningUpdateAction) { _, _ in handleIncomingURL() }
             .onChange(of: appsViewModel.hasImportTransfer) { _, _ in handleIncomingURL() }
             .onChange(of: updateCoordinator.requiresUpdate) { _, _ in handleIncomingURL() }
             .onChange(of: sheetArbiter.current) { _, _ in handleIncomingURL() }
@@ -363,7 +382,7 @@ struct RootTabView: View {
             && appsViewModel.sheetDraft == nil && appsViewModel.phase == .idle
             && !appsViewModel.hasImportTransfer
         let requiresUpdate = updateCoordinator.requiresUpdate
-        guard let index = incomingURLs.firstIndex(where: { request in
+        guard let index = incomingURLQueue.requests.firstIndex(where: { request in
             #if DEBUG
             if ContainerLaunchLink.matches(request.url) {
                 return !requiresUpdate && scenePhase == .active && sheetArbiter.isIdle
@@ -386,7 +405,7 @@ struct RootTabView: View {
             if jitRequest { return scenePhase == .active }
             return !request.url.isFileURL || canImport
         }) else { return }
-        let request = incomingURLs.remove(at: index)
+        let request = incomingURLQueue.take(at: index)
         let url = request.url
         #if DEBUG
         if ContainerLaunchLink.matches(url) {
@@ -403,12 +422,16 @@ struct RootTabView: View {
                 pendingUpdateAction = .importSharedPackage(request)
                 return
             }
+            opensPendingApps = true
             selection = .apps
             isHandlingIncomingFile = true
-            SealIncomingURLQueue.shared.begin(request)
             Task {
+                let completion = appsViewModel.importCompletionCount
                 let accepted = await appsViewModel.importSharedFile(request)
-                SealIncomingURLQueue.shared.finish(request, accepted: accepted)
+                if accepted && scenePhase == .active && selection == .apps && appsViewModel.importCompletionCount != completion {
+                    receivedFileID = request.id
+                }
+                incomingURLQueue.finish(request, accepted: accepted)
                 isHandlingIncomingFile = false
                 handleIncomingURL()
             }
@@ -841,7 +864,7 @@ struct RootTabView: View {
             && sheetArbiter.isIdle
             && !isTamperWarningPresented
             && !isHandlingIncomingFile
-            && incomingURLs.isEmpty
+            && incomingURLQueue.requests.isEmpty
             && canPresentDeferredUpdate
     }
 
@@ -1169,10 +1192,9 @@ struct RootTabView: View {
                 isRunningUpdateAction = false
             }
         case .importSharedPackage(let request):
-            SealIncomingURLQueue.shared.begin(request)
             Task {
                 let accepted = await appsViewModel.importSelfUpdateFile(request.url)
-                SealIncomingURLQueue.shared.finish(request, accepted: accepted)
+                incomingURLQueue.finish(request, accepted: accepted)
                 isRunningUpdateAction = false
             }
         }

@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   test-package:
-    if: github.event.repository.private && github.repository == '3188447354/wd'
+    if: github.repository == '3188447354/wd' && github.ref == 'refs/heads/codex/ios-cloud'
     runs-on: xcode-27
     timeout-minutes: 55
     env:

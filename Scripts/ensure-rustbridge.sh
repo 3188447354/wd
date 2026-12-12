@@ -34,8 +34,13 @@ fi
 libs_present=true
 [[ -f "$DEVICE_LIB" && -f "$UNIVERSAL_SIM_LIB" ]] || libs_present=false
 if $libs_present; then
-  xcrun lipo "$DEVICE_LIB" -verify_arch arm64 >/dev/null 2>&1 || libs_present=false
-  xcrun lipo "$UNIVERSAL_SIM_LIB" -verify_arch arm64 x86_64 >/dev/null 2>&1 || libs_present=false
+  # Match complete architecture names; Xcode 27's lipo can reject the old
+  # positional -verify_arch form even for freshly rebuilt universal libraries.
+  device_archs="$(xcrun lipo -archs "$DEVICE_LIB")" || libs_present=false
+  simulator_archs="$(xcrun lipo -archs "$UNIVERSAL_SIM_LIB")" || libs_present=false
+  echo "RustBridge architectures: device=[$device_archs] simulator=[$simulator_archs]"
+  [[ " $device_archs " == *" arm64 "* ]] || libs_present=false
+  [[ " $simulator_archs " == *" arm64 "* && " $simulator_archs " == *" x86_64 "* ]] || libs_present=false
 fi
 
 if [[ -n "$stored" && "$current" == "$stored" ]] && $libs_present; then

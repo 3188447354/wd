@@ -2996,9 +2996,14 @@ actor ApplePortalSigningService {
             guard pairs.isEmpty == false else { return nil }
             return pairs.sorted { $0.0 < $1.0 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
         }
-        let typeSample = portalMappings.values
-            .compactMap { desiredFeatureTypeSummary(mapped: $0) }
-            .first
+        // Keep the non-Sendable application objects on this actor (Swift 6.4).
+        var typeSample: String?
+        for mapped in portalMappings.values {
+            if let summary = desiredFeatureTypeSummary(mapped: mapped) {
+                typeSample = summary
+                break
+            }
+        }
         var observedWithFeatures = 0
         var skipCandidates = 0
         var firstMismatch: String?

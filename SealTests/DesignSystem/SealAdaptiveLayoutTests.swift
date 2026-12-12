@@ -3,6 +3,17 @@ import Testing
 @testable import Seal
 
 struct SealAdaptiveLayoutTests {
+    @Test func connectionHintsRequireVisibleDevicePage() {
+        for active in [true, false] {
+            for visible in [true, false] {
+                for foreground in [true, false] {
+                    let allowed = PairingHintPolicy.shouldPresent(tabActive: active, pageVisible: visible, foreground: foreground)
+                    #expect(allowed == (active && visible && foreground))
+                }
+            }
+        }
+    }
+
     @Test func flatWindows() {
         for size in [CGSize(width: 466, height: 678), CGSize(width: 678, height: 466),
                      CGSize(width: 669, height: 951), CGSize(width: 320, height: 620)] {

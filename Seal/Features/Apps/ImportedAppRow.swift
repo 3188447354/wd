@@ -34,6 +34,13 @@ struct ImportedAppRow: View {
     var hasUnsignedReplacement = false
     var certificateExpiryFallback: Date? = nil
 
+    private var versionLabel: some View {
+        Text("v\(Self.displayVersion(for: app))")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Color.sealTextSecondary)
+            .lineLimit(2)
+    }
+
     private var installedValidity: AppValidityPresentation? {
         AppOperationPresentation(app: app, certificateExpiryFallback: certificateExpiryFallback).validity
     }
@@ -42,22 +49,26 @@ struct ImportedAppRow: View {
         SealAppListRow {
             icon
         } content: {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                SealAppListRowTitle(title: app.displayName)
-
-                Text("v\(Self.displayVersion(for: app))")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+            ViewThatFits(in: .horizontal) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        SealAppListRowTitle(title: app.displayName)
+                        versionLabel
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    bundleIdentifierText
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(app.displayName)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(2)
+                    versionLabel
+                }
             }
-
-            bundleIdentifierText
-                .font(.system(.caption, design: .monospaced))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
 
             // 待安装源标签：按 PendingUpdateKind 企业级分类显示
             // - newVersion：红色"有新版本待安装"

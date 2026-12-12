@@ -14,23 +14,25 @@ struct AppDetailView: View {
 
     var body: some View {
         if let inlineAction, let app = viewModel.apps.first(where: { $0.id == appID }) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    header(app)
-                    if isDistributionSignedSeal(app) {
-                        distributionInfoCard(app)
-                    } else if app.belongsInInstalledList {
-                        infoCard(app)
-                    } else {
-                        Text(app.originalBundleIdentifier).textSelection(.enabled)
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        header(app)
+                        if isDistributionSignedSeal(app) {
+                            distributionInfoCard(app)
+                        } else if app.belongsInInstalledList {
+                            infoCard(app)
+                        } else {
+                            Text(app.originalBundleIdentifier).textSelection(.enabled)
+                        }
                     }
+                    .padding(18)
                 }
-                .padding(18)
-            }
-            .safeAreaInset(edge: .bottom) {
+                Divider()
                 Button(app.belongsInInstalledList ? "应用操作" : "签名设置", action: inlineAction)
                     .sealPrimaryAction(cornerRadius: 14)
-                    .padding(16)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
             }
             .sealReadableWidth()
         } else {

@@ -738,6 +738,7 @@ struct RootTabView: View {
                 opensPendingApps: $opensPendingApps,
                 signingWidgetAppID: $signingWidgetAppID
             )
+            .environment(\.pairingTabActive, selection == .apps)
             .toolbar(isSelectingPendingApps ? .hidden : .automatic, for: .tabBar)
             .toolbarBackground(.hidden, for: .tabBar)
             .tabItem {
@@ -773,6 +774,7 @@ struct RootTabView: View {
                 onFirstRunGuideFinished: finishFirstRunGuide,
                 onFirstRunGuideSkipped: finishFirstRunGuide
             )
+            .environment(\.pairingTabActive, selection == .settings)
             .tabItem {
                 Label(AppSection.settings.title, image: "tab-mine")
                     .accessibilityIdentifier("root-tab-settings")

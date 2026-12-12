@@ -61,7 +61,7 @@ struct LogViewerView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                Text("最近 20 条操作结果 · 完整日志可从右上角导出")
+                Text("最近 20 条操作结果 · 可导出完整日志")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -346,13 +346,16 @@ private struct LogEntryRow: View {
     }
 
     private func headingDate(_ summary: RenewalRoundSummary) -> String {
-        SealSettingsDateFormatter.string(from: entry.timestamp)
+        if Calendar.current.isDateInToday(entry.timestamp) {
+            return "今天 " + entry.timestamp.formatted(date: .omitted, time: .standard)
+        }
+        return SealSettingsDateFormatter.string(from: entry.timestamp)
     }
 
     private func headingTitle(_ summary: RenewalRoundSummary) -> String {
         let title = summary.operationTitle
         if summary.operation == .batchRenewal {
-            return "\(title) · \(summary.items.count)个App"
+            return "\(title) · \(summary.items.count) 个应用"
         }
         return title
     }

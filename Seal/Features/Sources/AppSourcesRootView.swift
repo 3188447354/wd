@@ -504,7 +504,7 @@ struct AppSourcesRootView: View, Equatable {
 
     private var officialSourceRow: some View {
         sourceRowLabel(
-            title: "应用集",
+            selected: selectedSource == .official, title: "应用集",
             subtitle: viewModel.officialSource.map { "\($0.apps.count) 个应用" } ?? "浏览官方应用"
         ) {
             Image("SealBrandIcon")
@@ -514,7 +514,7 @@ struct AppSourcesRootView: View, Equatable {
     }
 
     private func sourceRowLabel<Icon: View>(
-        title: String, subtitle: String, warning: String? = nil, @ViewBuilder icon: @escaping () -> Icon
+        selected: Bool, title: String, subtitle: String, warning: String? = nil, @ViewBuilder icon: @escaping () -> Icon
     ) -> some View {
         SealAppListRow {
             icon()
@@ -540,11 +540,12 @@ struct AppSourcesRootView: View, Equatable {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.sealTextSecondary.opacity(0.75))
         }
+        .background(selected && sourceSizeClass == .regular ? Color.sealAccent.opacity(0.12) : Color.clear)
     }
 
     private func sourceRow(_ source: AppSourceListEntry, index: Int) -> some View {
         sourceRowLabel(
-            title: source.name,
+            selected: selectedSource == .source(source.id), title: source.name,
             subtitle: "\(source.applicationCount) 个应用",
             warning: source.applicationCount == 0 ? "未解析到内容" : nil
         ) {
@@ -1040,7 +1041,7 @@ private struct AppSourceDetailView: View {
 
     /// 分组标签：吸顶在搜索框下方，不随内容滚动，任何时候都能切换。
     private var categoryFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 ForEach(categories) { category in
                     Button {
@@ -1051,12 +1052,14 @@ private struct AppSourceDetailView: View {
                         Text(category.title)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(selectedCategory == category ? Color.sealAccent : Color.sealTextSecondary)
-                            .padding(.horizontal, 13)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .background(
                                 selectedCategory == category ? Color.sealAccent.opacity(0.12) : Color.sealSurfaceElevated,
                                 in: Capsule()
                             )
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(selectedCategory == category ? .isSelected : [])
@@ -1078,7 +1081,7 @@ private struct AppSourceDetailView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .navigationTitle("软件源")
+        .navigationTitle(isOfficial ? "应用集" : source?.name ?? "软件源")
         .navigationBarTitleDisplayMode(.inline)
         .background(sourcePageBackground.ignoresSafeArea())
         .toolbar(.visible, for: .navigationBar)
@@ -1321,12 +1324,12 @@ private struct AppSourceDetailView: View {
         viewportHeight: CGFloat
     ) -> some View {
         ScrollView(showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 14, pinnedViews: [.sectionHeaders]) {
+            LazyVStack(alignment: .leading, spacing: viewportHeight < 620 ? 8 : 14, pinnedViews: [.sectionHeaders]) {
                 Color.clear
                     .frame(height: 1)
                     .id(appListTopAnchor)
 
-                if query.isEmpty { sourceIntroContent(source: source) }
+                if query.isEmpty { sourceIntroContent(source: source, compact: viewportHeight < 620) }
 
                 Section {
                     sourceAppsSection(source: source, viewportHeight: viewportHeight)
@@ -1391,9 +1394,9 @@ private struct AppSourceDetailView: View {
         }
     }
 
-    private func sourceSummaryCard(source: AppSourceSubscription?) -> some View {
+    private func sourceSummaryCard(source: AppSourceSubscription?, compact: Bool = false) -> some View {
         SourceSummaryCard(
-            title: isOfficial ? "应用集" : source?.name ?? "应用源",
+            compact: compact, title: isOfficial ? "应用集" : source?.name ?? "应用源",
             isOfficial: isOfficial,
             sourceIconURL: source?.iconURL,
             applicationCount: isInMaintenance ? 0 : source?.apps.count,
@@ -1404,8 +1407,8 @@ private struct AppSourceDetailView: View {
     }
 
     @ViewBuilder
-    private func sourceIntroContent(source: AppSourceSubscription) -> some View {
-        sourceSummaryCard(source: source)
+    private func sourceIntroContent(source: AppSourceSubscription, compact: Bool) -> some View {
+        sourceSummaryCard(source: source, compact: compact)
 
         sourceAnnouncement(source.announcement)
 
@@ -1452,7 +1455,7 @@ private struct AppSourceDetailView: View {
     private var categoryHeader: some View {
         if query.isEmpty, categories.count > 1 {
             categoryFilterBar
-                .padding(.vertical, 6)
+                .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(sourcePageBackground.padding(.horizontal, -20))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
@@ -1565,7 +1568,7 @@ private struct AppSourceDetailView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.sealTextSecondary)
-            TextField("名称、拼音或关键词", text: isInMaintenance ? .constant("") : $searchText)
+            TextField("搜索当前源内的应用", text: isInMaintenance ? .constant("") : $searchText)
                 .font(.body)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -4007,6 +4010,7 @@ extension View {
 }
 
 private struct SourceSummaryCard: View {
+    let compact: Bool
     let title: String
     let isOfficial: Bool
     let sourceIconURL: URL?
@@ -4043,27 +4047,29 @@ private struct SourceSummaryCard: View {
     var body: some View {
         backdrop(
             VStack(spacing: 12) {
-                if typeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 9) {
-                        identity
-                        amount
+                if !compact || typeSize.isAccessibilitySize {
+                    if typeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 9) {
+                            identity
+                            amount
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        HStack(spacing: 12) {
+                            identity
+                            Spacer(minLength: 2)
+                            amount
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    HStack(spacing: 12) {
-                        identity
-                        Spacer(minLength: 2)
-                        amount
-                    }
-                }
 
-                Rectangle()
-                    .fill(Color.sealHairline)
-                    .frame(height: 0.5)
-                    .accessibilityHidden(true)
+                    Rectangle()
+                        .fill(Color.sealHairline)
+                        .frame(height: 0.5)
+                        .accessibilityHidden(true)
+                }
                 status
             }
-            .padding(16)
+            .padding(compact ? 12 : 16)
         )
         .task(id: sourceIconURL) {
             sourceImage = nil
@@ -4121,14 +4127,14 @@ private struct SourceSummaryCard: View {
                 item("最近同步", value: syncTime)
                 if let membership {
                     Spacer(minLength: 4)
-                    item("会员到期", value: membership)
+                    item(membership == "未解锁" ? "会员状态" : "会员到期", value: membership)
                 } else {
                     Spacer(minLength: 0)
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
                 item("最近同步", value: syncTime, wraps: true)
-                if let membership { item("会员到期", value: membership, wraps: true) }
+                if let membership { item(membership == "未解锁" ? "会员状态" : "会员到期", value: membership, wraps: true) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -4223,7 +4229,8 @@ struct SourceNoticeCard: View {
                 SourceAnnouncementTextView(text: display)
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, isExpanded ? 14 : 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sealListCard(cornerRadius: 16)
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isExpanded)

@@ -1,5 +1,22 @@
 import SwiftUI
 
+private struct PairingTabActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var pairingTabActive: Bool {
+        get { self[PairingTabActiveKey.self] }
+        set { self[PairingTabActiveKey.self] = newValue }
+    }
+}
+
+enum PairingHintPolicy {
+    static func shouldPresent(tabActive: Bool, pageVisible: Bool, foreground: Bool) -> Bool {
+        tabActive && pageVisible && foreground
+    }
+}
+
 /// All dimensions are local to the presenting window or sheet, in points.
 enum SealLayoutMetrics {
     static let readingWidth: CGFloat = 760
@@ -119,7 +136,7 @@ struct SealAdaptiveNavigation<Sidebar: View, Detail: View>: View {
 
     var body: some View {
         NavigationSplitView(preferredCompactColumn: $column) {
-            sidebar().navigationSplitViewColumnWidth(min: 300, ideal: 348, max: 460)
+            sidebar().background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea()).navigationSplitViewColumnWidth(min: 300, ideal: 348, max: 460)
         } detail: {
             detail()
         }

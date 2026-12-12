@@ -28,6 +28,13 @@ struct PairingSettingsView: View {
     private var verifiedConnection: VerifiedDeviceConnection? {
         viewModel.pairingRecord?.isPaired == true ? viewModel.foregroundDeviceConnection : nil
     }
+    @Environment(\.pairingTabActive) private var pairingTabActive
+    @Environment(\.dynamicTypeSize) private var pairingTypeSize
+    @State private var pairingPageVisible = false
+    private var canPresentHint: Bool {
+        PairingHintPolicy.shouldPresent(tabActive: pairingTabActive, pageVisible: pairingPageVisible,
+                                        foreground: scenePhase == .active)
+    }
     @State private var lastAutomaticConnectionHint: String?
     @State private var presentedConnectionHint: (message: String, deadline: ContinuousClock.Instant)?
 
@@ -44,6 +51,10 @@ struct PairingSettingsView: View {
     var body: some View {
         pairingFilePresentation
             .sealScreenBackground()
+            .onAppear { pairingPageVisible = true }
+            .onChange(of: canPresentHint) { _, visible in
+                if !visible { presentedConnectionHint = nil }
+            }
             .task(id: automaticConnectionHint) { await presentAutomaticConnectionHint() }
             .task(id: scenePhase == .active && wifiAvailable == false && cellularAvailable == false) {
                 await monitorOfflineHintSuppression()
@@ -51,10 +62,10 @@ struct PairingSettingsView: View {
             .onChange(of: automaticConnectionHint) { _, message in
                 if presentedConnectionHint?.message == lastAutomaticConnectionHint,
                    presentedConnectionHint?.message != message { presentedConnectionHint = nil }
-                if message == nil { lastAutomaticConnectionHint = nil }
+                if canPresentHint && message == nil { lastAutomaticConnectionHint = nil }
             }
             .onDisappear {
-                lastAutomaticConnectionHint = nil
+                pairingPageVisible = false
                 presentedConnectionHint = nil
             }
             .task { await tunnel.refreshStatus() }
@@ -393,6 +404,7 @@ struct PairingSettingsView: View {
                     builtInVPNSetting
                 }
             }
+            if !showsPairingSetup { pairingManagement }
         }
         .padding(20)
         .sealReadableWidth(SealLayoutMetrics.workspaceWidth)
@@ -463,7 +475,6 @@ struct PairingSettingsView: View {
                       wifiAvailable == true || cellularAvailable == true {
                 setupTunnelAction
             }
-            pairingManagement
         }
     }
 
@@ -489,7 +500,9 @@ struct PairingSettingsView: View {
         }
         let isWaiting = usesPhonePairing ? isPhonePairingWaiting
             : viewModel.pairingRecord?.validationStatus == .validating
-        return VStack(spacing: 10) {
+        let compact = !showsPairingSetup && !pairingTypeSize.isAccessibilitySize
+        let layout = compact ? AnyLayout(HStackLayout(spacing: 14)) : AnyLayout(VStackLayout(spacing: 10))
+        return layout {
             Group {
                 if presentation.icon == "custom.pairingCode" {
                     Image("PairingCodeIcon")
@@ -498,37 +511,41 @@ struct PairingSettingsView: View {
                         .frame(width: 42, height: 42)
                 } else {
                     Image(systemName: presentation.icon)
-                        .font(.system(size: 42, weight: .medium))
+                        .font(.system(size: compact ? 30 : 42, weight: .medium))
                         // 配对等待态（准备／系统确认／验证中）：图标轻呼吸。
                         .symbolEffect(.pulse, isActive: isWaiting)
                 }
             }
             .foregroundStyle(presentation.color)
-            Text(presentation.title)
-                .font(.title2.weight(.semibold))
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-            Text(presentation.detail)
-                .font(.subheadline)
-                .foregroundStyle(Color.sealTextSecondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: compact ? .leading : .center, spacing: 6) {
+                Text(presentation.title)
+                    .font(.title2.weight(.semibold))
+                    .multilineTextAlignment(compact ? .leading : .center)
+                    .accessibilityAddTraits(.isHeader)
+                Text(presentation.detail)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.sealTextSecondary)
+                    .multilineTextAlignment(compact ? .leading : .center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.trailing, compact ? 40 : 0)
         }
-        .frame(maxWidth: .infinity)
-        .padding(24)
+        .frame(maxWidth: .infinity, alignment: compact ? .leading : .center)
+        .padding(compact ? 18 : 24)
         .sealContentCard(.prominent)
         .overlay(alignment: .topTrailing) {
-            SealConnectionHint(
-                guidance: automaticConnectionHint ?? connectionHintGuidance,
-                warning: connectionWarning ?? missingConnectionHint,
-                entryDeadline: presentedConnectionHint?.deadline,
-                entryMessage: presentedConnectionHint?.message,
-                onDismissEntry: { presentedConnectionHint = nil },
-                automaticallyShowsWarning: false
-            )
-            .disabled(automaticConnectionHint == nil && presentedConnectionHint == nil)
-            .padding(.top, 4)
-            .padding(.trailing, 14)
+            if canPresentHint {
+                SealConnectionHint(
+                    guidance: automaticConnectionHint ?? connectionHintGuidance,
+                    warning: connectionWarning ?? missingConnectionHint,
+                    entryDeadline: presentedConnectionHint?.deadline,
+                    entryMessage: presentedConnectionHint?.message,
+                    onDismissEntry: { presentedConnectionHint = nil },
+                    automaticallyShowsWarning: false
+                )
+                .padding(.top, 4)
+                .padding(.trailing, 14)
+            }
         }
     }
 
@@ -826,15 +843,15 @@ struct PairingSettingsView: View {
 
     private var connectionDetails: some View {
         VStack(spacing: 0) {
-            let paired = viewModel.pairingRecord?.isPaired == true
-            let pairingText = phonePairingStatusText
-            phoneDetailRow("设备配对", pairingText, verified: paired)
-            Divider()
+            if showsPairingSetup {
+                phoneDetailRow("设备配对", phonePairingStatusText, verified: viewModel.pairingRecord?.isPaired == true)
+                Divider()
+            }
             phoneDetailRow("回环隧道", tunnelStatusText, verified: tunnelInterfacePresent == true || hasVerifiedLoopback)
             Divider()
             phoneDetailRow("Wi‑Fi", accessNetworkStatusText(wifiAvailable), verified: wifiAvailable == true)
             Divider()
-            phoneDetailRow("蜂窝", accessNetworkStatusText(cellularAvailable), verified: cellularAvailable == true)
+            phoneDetailRow("蜂窝数据", accessNetworkStatusText(cellularAvailable), verified: cellularAvailable == true)
             Divider()
             let identifier = viewModel.pairingRecord?.effectiveDeviceIdentifier ?? ""
             phoneDetailRow("UDID", identifier.isEmpty ? "—" : identifier, isIdentifier: true)
@@ -960,7 +977,7 @@ struct PairingSettingsView: View {
     }
 
     private var automaticConnectionHint: String? {
-        guard scenePhase == .active, viewModel.alertFailure == nil,
+        guard canPresentHint, viewModel.alertFailure == nil,
               manualCheckRequest == nil, !isCheckingPairingConditions, !viewModel.isWaitingForManualConnectionCheck,
               !isFileImporterPresented, !viewModel.isImportingPairingFile, !isPairingExportWarningPresented,
               !isPairingFileExporterPresented else { return nil }
@@ -971,7 +988,7 @@ struct PairingSettingsView: View {
             default: break
             }
         }
-        return connectionResultHint
+        return connectionWarning ?? missingConnectionHint
     }
 
     private func monitorOfflineHintSuppression() async {
@@ -1002,6 +1019,7 @@ struct PairingSettingsView: View {
     }
 
     private func presentConnectionHint(_ message: String) {
+        guard canPresentHint else { return }
         presentedConnectionHint = (message, .now.advanced(by: SealConnectionHint.displayDuration))
     }
 

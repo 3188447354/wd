@@ -31,9 +31,9 @@ struct AppSourceSearchIndex: Sendable {
     }
 
     func matches(_ query: String) -> [AppSourceApp] {
-        let raw = Field.normalize(query)
-        let compact = Field.compact(raw)
-        let terms = Field.words(raw).map(String.init)
+        let term = Field.Query(query)
+        let compact = term.compact
+        let terms = Field.words(term.raw).map(String.init)
         let relatedGroups = Self.relatedTerms.filter { group in
             group.contains { field in
                 field.compact == compact || field.pinyin == compact || field.initials == compact
@@ -42,7 +42,7 @@ struct AppSourceSearchIndex: Sendable {
         var ranked: [Int: [AppSourceApp]] = [:]
         for (offset, entry) in entries.enumerated() {
             if offset.isMultiple(of: 128), Task.isCancelled { return [] }
-            if let rank = entry.rank(raw: raw, compact: compact, terms: terms, related: relatedGroups) {
+            if let rank = entry.rank(term, terms: terms, related: relatedGroups) {
                 ranked[rank, default: []].append(entry.app)
             }
         }
@@ -54,13 +54,15 @@ struct AppSourceSearchIndex: Sendable {
         let name: Field
         let context: [Field]
 
-        func rank(raw: String, compact: String, terms: [String], related: [[Field]]) -> Int? {
+        func rank(_ term: Field.Query, terms: [String], related: [[Field]]) -> Int? {
+            let raw = term.raw
+            let compact = term.compact
             if name.text == raw || (!compact.isEmpty && name.compact == compact) { return 0 }
             if name.text.hasPrefix(raw) || (!compact.isEmpty && name.compact.hasPrefix(compact))
                 || name.pinyin == compact || name.initials == compact { return 1 }
             if name.hasPhoneticPrefix(compact) { return 2 }
-            if name.matches(raw, compact) { return 3 }
-            if context.contains(where: { $0.matches(raw, compact) })
+            if term.matches(name) { return 3 }
+            if context.contains(where: term.matches)
                 || app.bundleIdentifier?.localizedStandardContains(raw) == true { return 4 }
             if terms.count > 1, terms.allSatisfy({ term in
                 name.matches(term, term) || context.contains { $0.matches(term, term) }
@@ -138,6 +140,32 @@ struct PinyinSearchField: Sendable {
         }
         pinyin = full
         initials = abbreviated
+    }
+
+    /// Normalize mixed input once per search, never once per catalog entry.
+    struct Query: Sendable {
+        let raw: String
+        let compact: String
+        private let mixed: PinyinSearchField?
+
+        init(_ query: String) {
+            raw = PinyinSearchField.normalize(query.trimmingCharacters(in: .whitespacesAndNewlines))
+            compact = PinyinSearchField.compact(raw)
+            mixed = raw.contains { $0.isASCII && $0.isLetter }
+                && raw.unicodeScalars.contains(where: PinyinSearchField.isHan)
+                ? PinyinSearchField(raw) : nil
+        }
+
+        func matches(_ field: PinyinSearchField) -> Bool {
+            if field.matches(raw, compact) { return true }
+            guard let mixed else { return false }
+            if let full = mixed.pinyin, field.pinyin?.contains(full) == true { return true }
+            // For 抖y or wx助手 keep the typed characters as a constraint.
+            guard let initials = mixed.initials, field.initials?.contains(initials) == true else { return false }
+            return raw.unicodeScalars.filter(PinyinSearchField.isHan).allSatisfy {
+                field.text.unicodeScalars.contains($0)
+            }
+        }
     }
 
     func hasPhoneticPrefix(_ query: String) -> Bool {

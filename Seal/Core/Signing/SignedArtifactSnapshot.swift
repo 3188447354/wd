@@ -18,8 +18,42 @@ enum SignedArtifactSnapshot {
         app.state = originalState == .installed ? .installed : .signed
     }
 
-    static func shouldWaitForSubmittedOTA(_ app: AppRecord, explicitRetry: Bool) -> Bool {
-        !explicitRetry && app.signedArtifactStatus == .awaitingVerification
+    static func shouldWaitForSubmittedOTA(_ app: AppRecord) -> Bool {
+        app.signedArtifactStatus == .awaitingVerification && app.signedArtifactUsesImportedCertificate
+    }
+
+    static func markCustomizationChanged(in app: inout AppRecord) {
+        guard app.belongsInSignedList, app.signedArtifactStatus != .awaitingVerification else { return }
+        if app.pendingSignedSnapshot != nil {
+            app.pendingSignedSnapshot?.customizationChanged = true
+        } else {
+            // Legacy cache without a staging snapshot. Keep the source and committed identity.
+            app.clearSignedIPACacheMetadata()
+            app.signedArtifactStatus = nil
+            app.state = .imported
+        }
+    }
+
+    static func canReuseCustomization(_ app: AppRecord) -> Bool {
+        app.pendingSignedSnapshot?.customizationChanged != true
+    }
+
+    static func afterUserConfirmedOTACancellation(_ current: AppRecord, expected: AppRecord) -> AppRecord? {
+        guard shouldWaitForSubmittedOTA(current), current.id == expected.id,
+              current.hasSignedArtifact, current.signedIPASHA256 == expected.signedIPASHA256,
+              current.pendingSignedSnapshot?.installAttemptID == expected.pendingSignedSnapshot?.installAttemptID,
+              current.pendingSignedSnapshot?.otaSubmittedAt == expected.pendingSignedSnapshot?.otaSubmittedAt else { return nil }
+        var available = current
+        available.signedArtifactStatus = .available
+        available.pendingSignedSnapshot?.installAttemptID = nil
+        available.pendingSignedSnapshot?.otaSubmittedAt = nil
+        available.pendingSignedSnapshot?.usesPublicOTA = nil
+        available.pendingSignedSnapshot?.wasInstalledBeforeAttempt = false
+        return available
+    }
+
+    static func isWithinOTACheckWindow(_ submittedAt: Date, now: Date) -> Bool {
+        (0..<InstallRecoveryJournalEntry.confirmationGrace).contains(now.timeIntervalSince(submittedAt))
     }
 
     static func waitForPublicInstall(isSelf: Bool, submittedAt: Date?, now: Date) -> Bool {

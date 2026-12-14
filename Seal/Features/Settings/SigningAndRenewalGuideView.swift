@@ -329,25 +329,6 @@ enum SigningGuideCatalog {
 struct SigningGuideSearchIndex: Sendable {
     private typealias Field = PinyinSearchField
 
-    private struct SearchTerm {
-        let raw: String
-        let compact: String
-        let mixedPinyin: String?
-
-        init(_ query: String) {
-            raw = Field.normalize(query.trimmingCharacters(in: .whitespacesAndNewlines))
-            compact = Field.compact(raw)
-            mixedPinyin = raw.contains { $0.isASCII && $0.isLetter } && raw.contains(where: { !$0.isASCII })
-                ? Field(raw).pinyin : nil
-        }
-
-        func matches(_ field: Field) -> Bool {
-            if field.matches(raw, compact) { return true }
-            guard let mixedPinyin else { return false }
-            return field.pinyin?.contains(mixedPinyin) == true
-        }
-    }
-
     private struct Article: Sendable {
         let original: SigningGuideArticle
         let title: Field
@@ -361,7 +342,7 @@ struct SigningGuideSearchIndex: Sendable {
             body = (article.steps + article.answers.flatMap { [$0.question, $0.text] }).map(Field.init)
         }
 
-        func rank(_ term: SearchTerm, sectionMatches: Bool) -> Int? {
+        func rank(_ term: Field.Query, sectionMatches: Bool) -> Int? {
             if !term.compact.isEmpty && (title.compact == term.compact || title.pinyin == term.compact
                 || title.initials == term.compact) { return 0 }
             // Equally relevant titles retain the guide's original order, so a
@@ -387,7 +368,7 @@ struct SigningGuideSearchIndex: Sendable {
     }
 
     func results(for query: String) -> [SigningGuideGroup] {
-        let term = SearchTerm(query)
+        let term = Field.Query(query)
         guard !term.raw.isEmpty else { return original }
         var groups: [(rank: Int, group: SigningGuideGroup)] = []
         for (group, section) in zip(original, sections) {
@@ -487,7 +468,7 @@ struct SigningAndRenewalGuideView: View {
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                    prompt: "搜索使用指南，支持拼音和首字母")
+                    prompt: "搜索功能或常见问题")
         .navigationTitle("使用指南")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showingShortcutImport) {

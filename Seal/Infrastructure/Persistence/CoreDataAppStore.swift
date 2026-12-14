@@ -250,6 +250,7 @@ actor CoreDataAppStore: AppStore {
         }
 
         let candidateLegacyModels = [
+            CoreDataModel.makeLegacyV9(),
             CoreDataModel.makeLegacyV8(),
             CoreDataModel.makeLegacyV7(),
             CoreDataModel.makeLegacyV6(),
@@ -443,6 +444,7 @@ actor CoreDataAppStore: AppStore {
         object.setValue(record.signedArtifactStatus?.rawValue, forKey: "signedArtifactStatusRaw")
         object.setValue(record.appliedMemoryLimitMode, forKey: "appliedMemoryLimitMode")
         object.setValue(record.installedAppMarkerVersion, forKey: "installedAppMarkerVersion")
+        object.setValue(record.certificateBundleIDDraft, forKey: "certificateBundleIDDraft")
         object.setValue(record.preferredBundleIdentifier, forKey: "preferredBundleIdentifier")
         object.setValue(record.preferredDisplayName, forKey: "preferredDisplayName")
         object.setValue(record.preferredIconRelativePath, forKey: "preferredIconRelativePath")
@@ -577,6 +579,7 @@ actor CoreDataAppStore: AppStore {
             appliedMemoryLimitMode: (object.value(forKey: "appliedMemoryLimitMode") as? NSNumber)?.intValue,
             installedAppMarkerVersion: (object.value(forKey: "installedAppMarkerVersion") as? NSNumber)?.intValue,
             preferredBundleIdentifier: object.value(forKey: "preferredBundleIdentifier") as? String,
+            certificateBundleIDDraft: object.value(forKey: "certificateBundleIDDraft") as? String,
             preferredDisplayName: object.value(forKey: "preferredDisplayName") as? String,
             preferredIconRelativePath: object.value(forKey: "preferredIconRelativePath") as? String,
             lastInstallFailureCode: object.value(forKey: "lastInstallFailureCode") as? String,

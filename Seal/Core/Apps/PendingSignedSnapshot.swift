@@ -14,6 +14,9 @@ struct PendingSignedSnapshot: Codable, Equatable, Sendable {
     /// 内存限制设置随签名产物暂存；只有安装核验成功后才转为 AppRecord 的已应用状态。
     var appliedMemoryLimitMode: Int? = nil
     var installedPluginPaths: [String]? = nil
+    var customizationChanged: Bool? = nil
+    var otaSubmittedAt: Date? = nil
+    var usesPublicOTA: Bool? = nil
     var networkRoute: OperationNetworkRoute? = nil
     var identity: SigningIdentity? = nil
     var renewalRoundID: UUID? = nil
@@ -70,6 +73,9 @@ extension PendingSignedSnapshot {
         case extensionSnapshots
         case appliedMemoryLimitMode
         case installedPluginPaths
+        case customizationChanged
+        case otaSubmittedAt
+        case usesPublicOTA
         case networkRoute
         case identity
         case renewalRoundID
@@ -89,6 +95,9 @@ extension PendingSignedSnapshot {
         extensionSnapshots = try container.decode([PendingExtensionSnapshot].self, forKey: .extensionSnapshots)
         appliedMemoryLimitMode = try container.decodeIfPresent(Int.self, forKey: .appliedMemoryLimitMode)
         installedPluginPaths = try container.decodeIfPresent([String].self, forKey: .installedPluginPaths)
+        customizationChanged = try container.decodeIfPresent(Bool.self, forKey: .customizationChanged)
+        otaSubmittedAt = try container.decodeIfPresent(Date.self, forKey: .otaSubmittedAt)
+        usesPublicOTA = try container.decodeIfPresent(Bool.self, forKey: .usesPublicOTA)
         networkRoute = try container.decodeIfPresent(OperationNetworkRoute.self, forKey: .networkRoute)
         identity = try container.decodeIfPresent(SigningIdentity.self, forKey: .identity)
         renewalRoundID = try container.decodeIfPresent(UUID.self, forKey: .renewalRoundID)

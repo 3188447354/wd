@@ -344,6 +344,20 @@ final class SealLocalOTAInstaller {
         }
     }
 
+    func isTransferring(_ artifact: AppRecord) -> Bool {
+        guard let bundle = artifact.signedArtifactBundleIdentifier, let hash = artifact.signedIPASHA256 else { return false }
+        let key = bundle + "|" + hash.lowercased()
+        return sessions.values.contains { $0.sourceKey == key && $0.host.servedIPA }
+    }
+
+    func endCancelledSubmission(bundleID: String, artifactSHA256: String) {
+        let key = bundleID + "|" + artifactSHA256.lowercased()
+        completedTransfers.removeValue(forKey: key)
+        for id in sessions.values.filter({ $0.sourceKey == key && $0.submitted && !$0.host.servedIPA }).map({ $0.handoff.id }) {
+            cancel(id)
+        }
+    }
+
     func hasSubmitted(bundleID: String, artifactSHA256: String) -> Bool {
         let sourceKey = bundleID + "|" + artifactSHA256.lowercased()
         let now = ProcessInfo.processInfo.systemUptime

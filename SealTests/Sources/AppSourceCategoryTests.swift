@@ -439,6 +439,19 @@ struct AppSourceCategoryTests {
     }
 
     @Test
+    func sourceSearchSupportsPinyinInitialsAndMixedInput() throws {
+        let catalog = try decode(#"{"name":"Test","apps":[{"name":"抖音"},{"name":"微信助手"},{"name":"微信"},{"name":"电影"}]}"#)
+        let index = try #require(AppSourceSearchIndex(apps: catalog.apps, format: catalog.sourceFormat, revision: "test"))
+        for query in ["douyin", "DOU YIN", "抖yin", "dou音", "抖y"] {
+            #expect(index.matches(query).map(\.name) == ["抖音"])
+        }
+        #expect(index.matches("WX").map(\.name) == ["微信", "微信助手"])
+        #expect(index.matches("wx助手").map(\.name) == ["微信助手"])
+        #expect(index.matches("微信zs").map(\.name) == ["微信助手"])
+        #expect(index.matches("微信").map(\.name) == ["微信", "微信助手"])
+    }
+
+    @Test
     func selectsSameReleaseFileOverIOSQMPlaceholder() throws {
         let base = "https://app.iosqm.top/appstore"
         let publicCatalog = try decode(#"""

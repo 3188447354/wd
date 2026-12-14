@@ -1190,7 +1190,7 @@ final class AppsViewModel: ObservableObject {
                 ($0.pendingSignedSnapshot?.identity?.signedAt ?? .distantPast)
                     < ($1.pendingSignedSnapshot?.identity?.signedAt ?? .distantPast)
             }) else { return }
-            _ = await self.installSignedArtifact(app, requestsSystemInstallationAgain: false)
+            _ = await self.installSignedArtifact(app)
         }
     }
 
@@ -2158,6 +2158,59 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
+    /// Reopening a drawer only observes the original system request.
+    func resumeSubmittedOTA(for app: AppRecord) {
+        guard signingSession == nil, selectedOperationApp?.id == app.id,
+              SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) else { return }
+        let signed = SignedArtifactSnapshot.installationValidationRecord(from: app)
+        var session = SigningSession(app: app, requestedBundleIdentifier: signed.mappedBundleIdentifier,
+                                     selectedCertificateSerialNumber: signed.certificateSerialNumber,
+                                     isInstallationOnly: true, status: .awaitingInstallation(app))
+        session.otaSubmittedArtifact = app
+        session.otaSubmittedAt = app.pendingSignedSnapshot?.otaSubmittedAt ?? Date()
+        session.usesPublicOTA = app.pendingSignedSnapshot?.usesPublicOTA == true
+        signingSession = session
+        recheckLocalOTAInstallations()
+    }
+
+    func checkSubmittedOTA(sessionID: UUID) async {
+        guard signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil else { return }
+        _ = await maintenanceJob?.restoreConfirmedOTAInstallations()
+        await load(force: true, settleOTAOnLoad: true)
+        guard signingSession?.id == sessionID else { return }
+        _ = await finishConfirmedCertificateInstallIfNeeded()
+    }
+
+    /// Only the user can confirm cancellation in the iOS installation prompt.
+    /// Never drop a newer attempt or turn an elapsed timer into a failure.
+    func acknowledgeCancelledOTA(sessionID: UUID) async {
+        guard let appStore, let current = signingSession, current.id == sessionID,
+              let expected = current.otaSubmittedArtifact,
+              let lease = await acquireOperation(.installing, appID: expected.id) else { return }
+        defer { releaseOperation(lease) }
+        await checkSubmittedOTA(sessionID: sessionID)
+        do {
+            guard let latest = try await appStore.fetchAll().first(where: { $0.id == expected.id }),
+                  let ready = SignedArtifactSnapshot.afterUserConfirmedOTACancellation(latest, expected: expected),
+                  signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil,
+                  !SealLocalOTAInstaller.shared.isTransferring(latest),
+                  try await appStore.saveReconciled(ready, ifCurrent: latest) else { return }
+            if let attempt = latest.pendingSignedSnapshot?.installAttemptID {
+                try await installRecoveryJournal?.remove(attemptID: attempt)
+            }
+            if let bundle = latest.signedArtifactBundleIdentifier, let hash = latest.signedIPASHA256 {
+                SealLocalOTAInstaller.shared.endCancelledSubmission(bundleID: bundle, artifactSHA256: hash)
+            }
+        } catch {
+            alertFailure = ImportFailure(title: "无法更新安装状态", reason: "请先检查主屏幕上的安装进度。",
+                                         recovery: "重新打开应用查看", code: "SEAL-INSTALL-500")
+        }
+        await load(force: true)
+        guard signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil,
+              apps.contains(where: { $0.id == expected.id && $0.signedArtifactStatus == .available }) else { return }
+        signingSession = nil
+    }
+
     /// Keep checking the current OTA handoff until iOS registers the signed
     /// artifact or the local host can no longer observe that handoff.
     func recheckLocalOTAInstallations() {
@@ -2187,8 +2240,7 @@ final class AppsViewModel: ObservableObject {
                 }
                 let elapsed = started.duration(to: clock.now)
                 var hasActiveHandoff = false
-                if let session = self.signingSession, let artifact = session.otaSubmittedArtifact,
-                   case .running = session.status {
+                if let session = self.signingSession, let artifact = session.otaSubmittedArtifact {
                     let bundleID = artifact.signedArtifactBundleIdentifier
                     if session.usesPublicOTA {
                         // 公网由系统下载，不会产生本机供包会话。普通 IPA 保持验证进度，直到
@@ -2200,7 +2252,7 @@ final class AppsViewModel: ObservableObject {
                     } else if let bundleID {
                         hasActiveHandoff = SealLocalOTAInstaller.shared.isSupplyingInstallation(for: bundleID)
                     }
-                    if !hasActiveHandoff {
+                    if !hasActiveHandoff, case .running = session.status {
                         // 供包结束只说明 HTTP 会话结束。普通应用仍由系统安装，继续计时和核验。
                         self.signingSession?.status = .awaitingInstallation(artifact)
                         if SelfInstallAutoBackground.isCurrentBundle(bundleID) {
@@ -2208,18 +2260,23 @@ final class AppsViewModel: ObservableObject {
                         }
                     }
                 }
-                let visibleWait = self.isApplicationForeground && self.signingSession.map { session in
-                    guard let artifact = session.otaSubmittedArtifact, session.otaSubmittedAt != nil,
-                          self.selectedOperationApp?.id == session.app.id,
-                          !SelfInstallAutoBackground.isCurrentBundle(artifact.signedArtifactBundleIdentifier)
-                    else { return false }
-                    switch session.status {
-                    case .running, .awaitingInstallation: return true
-                    case .succeeded, .failed: return false
+                // The polling budget belongs to a submission, not to a drawer or an older task.
+                let now = Date()
+                let checking = self.apps.contains {
+                    guard SignedArtifactSnapshot.shouldWaitForSubmittedOTA($0) else { return false }
+                    guard let submitted = $0.pendingSignedSnapshot?.otaSubmittedAt else {
+                        return $0.pendingSignedSnapshot?.installAttemptID != nil && elapsed < .seconds(170)
                     }
-                } == true
-                guard hasActiveHandoff || visibleWait || elapsed < .seconds(170) else { return }
-                let seconds = elapsed < .seconds(30) ? 1 : (elapsed < .seconds(170) ? 2 : 5)
+                    return SignedArtifactSnapshot.isWithinOTACheckWindow(submitted, now: now)
+                }
+                if let session = self.signingSession, let submitted = session.otaSubmittedAt,
+                   !hasActiveHandoff, !SignedArtifactSnapshot.isWithinOTACheckWindow(submitted, now: now),
+                   !session.otaVerificationPaused {
+                    self.signingSession?.otaVerificationPaused = true
+                }
+                let observing = self.signingSession?.otaSubmittedAt != nil && self.signingSession?.otaVerificationPaused == false
+                guard hasActiveHandoff || checking || observing else { return }
+                let seconds = elapsed < .seconds(30) ? 1 : 2
                 do { try await Task.sleep(for: .seconds(seconds)) }
                 catch { return }
             }
@@ -2237,6 +2294,7 @@ final class AppsViewModel: ObservableObject {
         if let bundleID = expected.signedArtifactBundleIdentifier {
             SealLocalOTAInstaller.shared.confirmInstalled(bundleID: bundleID)
         }
+        session.otaVerificationPaused = false
         session.otaSubmittedAt = nil
         session.otaSubmittedArtifact = nil
         session.status = .succeeded(installed)
@@ -4455,7 +4513,7 @@ final class AppsViewModel: ObservableObject {
     }
 
     @discardableResult
-    func updatePreferredBundleIdentifier(for app: AppRecord, value: String) async -> Bool {
+    func updatePreferredBundleIdentifier(for app: AppRecord, value: String, forCertificate: Bool) async -> Bool {
         guard let appStore, BundleIDPolicy.isEditable(app) else { return false }
         try? await logStore?.append(category: .system, level: .info, message: "[SEAL-OP] 修改 Bundle ID: \(app.displayName) -> \(value)")
         guard let operationLease = await acquireOperation(.updatingApp, appID: app.id) else {
@@ -4467,7 +4525,7 @@ final class AppsViewModel: ObservableObject {
               latest.ipaRelativePath == app.ipaRelativePath,
               BundleIDPolicy.isEditable(latest) else { return false }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let validationError = BundleIDPolicy.validationError(for: trimmed) {
+        if let validationError = BundleIDPolicy.validationError(for: trimmed, allowsEmoji: forCertificate) {
             alertFailure = ImportFailure(
                 title: "应用 ID 无效",
                 reason: validationError,
@@ -4478,7 +4536,11 @@ final class AppsViewModel: ObservableObject {
         }
         do {
             var updated = latest
-            updated.preferredBundleIdentifier = trimmed
+            if forCertificate {
+                updated.certificateBundleIDDraft = trimmed
+            } else {
+                updated.preferredBundleIdentifier = trimmed
+            }
             try await appStore.save(updated)
             await load(force: true)
             return true
@@ -4516,7 +4578,11 @@ final class AppsViewModel: ObservableObject {
         }
         do {
             var updated = latest
+            guard latest.signedArtifactStatus != .awaitingVerification else { return false }
             updated.preferredDisplayName = trimmed == latest.name ? nil : trimmed
+            if updated.preferredDisplayName != latest.preferredDisplayName {
+                SignedArtifactSnapshot.markCustomizationChanged(in: &updated)
+            }
             try await appStore.save(updated)
             await load(force: true)
             return true
@@ -4533,6 +4599,18 @@ final class AppsViewModel: ObservableObject {
 
     /// Repair old installed records only from the exact signed artifact. The unsigned source
     /// may differ from the package installed on device and cannot prove its plugin inventory.
+    func signedPluginPaths(for app: AppRecord) async throws -> [String] {
+        if let paths = app.pendingSignedSnapshot?.installedPluginPaths, !paths.isEmpty { return paths }
+        guard let fileStore, let path = app.signedIPARelativePath, !path.isEmpty else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let url = try await fileStore.fileURL(relativePath: path)
+        return try await Task.detached(priority: .utility) {
+            let archive = try ZIPFoundation.Archive(url: url, accessMode: .read)
+            return try IPAPluginEdit.validateSignedArtifact(signedArchive: archive)
+        }.value
+    }
+
     func recoverInstalledPluginInventory(for appID: UUID) async {
         guard let appStore, let fileStore,
               let record = apps.first(where: { $0.id == appID }),
@@ -4639,7 +4717,8 @@ final class AppsViewModel: ObservableObject {
         }
         defer { releaseOperation(lease) }
         guard let current = try await appStore.fetchAll().first(where: { $0.id == app.id }),
-              current.canEditPlugins, current.ipaRelativePath == app.ipaRelativePath else {
+              current.canManageSigningPlugins, current.ipaRelativePath == app.ipaRelativePath,
+              current.importedAt == app.importedAt, current.belongsInInstalledList == app.belongsInInstalledList else {
             throw IPAPluginEdit.failure("待安装包已变化。")
         }
         try await fileStore.savePluginPlan(relativePath: current.ipaRelativePath, plan: plan, additions: additions)
@@ -4730,7 +4809,8 @@ final class AppsViewModel: ObservableObject {
         }
         defer { releaseOperation(lease) }
         guard let current = try await appStore.fetchAll().first(where: { $0.id == app.id }),
-              current.canEditPlugins, current.ipaRelativePath == app.ipaRelativePath else {
+              current.canManageSigningPlugins, current.ipaRelativePath == app.ipaRelativePath,
+              current.importedAt == app.importedAt, current.belongsInInstalledList == app.belongsInInstalledList else {
             throw IPAPluginEdit.failure("待安装包已变化。")
         }
         try await fileStore.savePluginDraft(relativePath: current.ipaRelativePath)
@@ -4813,6 +4893,7 @@ final class AppsViewModel: ObservableObject {
         defer { releaseOperation(operationLease) }
         guard let latest = try? await appStore.fetchAll().first(where: { $0.id == app.id }),
               latest.ipaRelativePath == app.ipaRelativePath else { return false }
+        guard latest.signedArtifactStatus != .awaitingVerification else { return false }
         let previousIconData: Data?
         do {
             if let previousPath = latest.preferredIconRelativePath,
@@ -4837,6 +4918,9 @@ final class AppsViewModel: ObservableObject {
             } else {
                 try await fileStore.removePreferredIcon(appID: app.id)
                 updated.preferredIconRelativePath = nil
+            }
+            if previousIconData != data || latest.preferredIconRelativePath != updated.preferredIconRelativePath {
+                SignedArtifactSnapshot.markCustomizationChanged(in: &updated)
             }
             try await appStore.save(updated)
             let newIconData: Data?
@@ -4899,7 +4983,9 @@ final class AppsViewModel: ObservableObject {
     }
 
     private func canRetryInstallation(in session: SigningSession) -> Bool {
-        !Task.isCancelled && !isSigningCancellationDismissing
+        guard case .failed(let failure) = session.status,
+              !MinimuxerInstallChannel.isWaitingForInstallResult(failure) else { return false }
+        return !Task.isCancelled && !isSigningCancellationDismissing
             && selectedOperationApp?.id == session.app.id
             && signingSession?.id == session.id && signingSession?.status == session.status
     }
@@ -4907,7 +4993,7 @@ final class AppsViewModel: ObservableObject {
     func hasReusableSignedPackage(for session: SigningSession) async -> Bool {
         let app = await latestStoredApp(for: session.app)
         let signedAt = app.pendingSignedSnapshot?.identity?.signedAt ?? app.lastSignedAt
-        return app.hasSignedArtifact && (signedAt.map { $0 >= session.startedAt } ?? false)
+        return app.hasSignedArtifact && SignedArtifactSnapshot.canReuseCustomization(app) && (signedAt.map { $0 >= session.startedAt } ?? false)
     }
 
     func distributionUpdateAction(for app: AppRecord) async -> String? {
@@ -5435,7 +5521,8 @@ final class AppsViewModel: ObservableObject {
                 if !Task.isCancelled, signingSession?.id == session.id {
                     if completed.signedArtifactStatus == .awaitingVerification {
                         signingSession?.otaSubmittedArtifact = completed
-                        signingSession?.otaSubmittedAt = Date()
+                        signingSession?.otaSubmittedAt = completed.pendingSignedSnapshot?.otaSubmittedAt ?? Date()
+                        signingSession?.usesPublicOTA = completed.pendingSignedSnapshot?.usesPublicOTA == true
                         if await finishConfirmedCertificateInstallIfNeeded() { return }
                         if (signingSession?.installProgress ?? 0) >= 1 {
                             updateSigningStage(.verifying)
@@ -5508,7 +5595,6 @@ final class AppsViewModel: ObservableObject {
     func installSignedArtifact(
         _ app: AppRecord,
         retrying session: SigningSession? = nil,
-        requestsSystemInstallationAgain: Bool = true,
         usePublicOTA: Bool = false
     ) async -> Bool {
         guard cachedPackageInstallTask == nil else {
@@ -5518,7 +5604,7 @@ final class AppsViewModel: ObservableObject {
         let task = Task { [weak self] in
             guard let self else { return false }
             return await self.performCachedPackageInstallation(
-                app, retrying: session, requestsSystemInstallationAgain: requestsSystemInstallationAgain,
+                app, retrying: session,
                 usePublicOTA: usePublicOTA
             )
         }
@@ -5555,7 +5641,6 @@ final class AppsViewModel: ObservableObject {
     private func performCachedPackageInstallation(
         _ app: AppRecord,
         retrying sessionToResume: SigningSession?,
-        requestsSystemInstallationAgain: Bool,
         usePublicOTA: Bool
     ) async -> Bool {
         guard let signingCoordinator else { return false }
@@ -5646,7 +5731,6 @@ final class AppsViewModel: ObservableObject {
                 appID: app.id,
                 pauseCellularForInstallation: pauseCellular,
                 expectedArtifactSHA256: app.signedIPASHA256,
-                requestsSystemInstallationAgain: requestsSystemInstallationAgain && !usePublicOTA,
                 usePublicOTA: usePublicOTA,
                 onInstallProgress: { [weak self] progress in
                     await self?.updateImportedInstallProgress(progress, sessionID: sessionID)
@@ -5680,7 +5764,8 @@ final class AppsViewModel: ObservableObject {
             if awaitingConfirmation && installed.signedArtifactUsesImportedCertificate {
                 guard var submitted = signingSession else { return false }
                 submitted.otaSubmittedArtifact = installed
-                submitted.otaSubmittedAt = Date()
+                submitted.otaSubmittedAt = installed.pendingSignedSnapshot?.otaSubmittedAt ?? Date()
+                submitted.usesPublicOTA = installed.pendingSignedSnapshot?.usesPublicOTA ?? usePublicOTA
                 signingSession = submitted
                 if await finishConfirmedCertificateInstallIfNeeded() { return true }
                 if usePublicOTA {

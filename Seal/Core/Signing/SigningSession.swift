@@ -57,6 +57,7 @@ struct SigningSession: Identifiable, Equatable, Sendable {
     let id: UUID
     let startedAt = Date()
     let startedAtUptime = ProcessInfo.processInfo.systemUptime
+    var otaVerificationPaused = false
     var otaSubmittedAt: Date?
     var otaSubmittedArtifact: AppRecord?
     var usesPublicOTA = false

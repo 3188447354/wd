@@ -973,6 +973,11 @@ private struct AppSourceDetailView: View {
         isFilteringApps = true
 
         if !query.isEmpty {
+            // filterRequestID triggers a new pass when this catalog's index is ready.
+            guard searchIndex != nil else {
+                filteredApps = []
+                return
+            }
             do { try await Task.sleep(for: .milliseconds(70)) }
             catch { return }
         }
@@ -1003,17 +1008,7 @@ private struct AppSourceDetailView: View {
                 case .source(let selected):
                     categoryMatches = appCategory == selected
                 }
-                guard categoryMatches else { continue }
-                guard query.isEmpty == false else {
-                    matches.append(app)
-                    continue
-                }
-                let queryMatches = [
-                    app.name, app.bundleIdentifier, app.developerName, app.subtitle,
-                    app.localizedDescription, app.category, app.selectedVersion?.version,
-                    app.selectedVersion?.buildVersion
-                ].contains { $0?.localizedStandardContains(query) == true }
-                if queryMatches { matches.append(app) }
+                if categoryMatches { matches.append(app) }
             }
             return (matches, categories.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
         }
@@ -1575,7 +1570,7 @@ private struct AppSourceDetailView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.sealTextSecondary)
-            TextField("搜索当前源内的应用", text: isInMaintenance ? .constant("") : $searchText)
+            TextField("名称、拼音或首字母", text: isInMaintenance ? .constant("") : $searchText)
                 .font(.body)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()

@@ -41,6 +41,8 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
     /// 已安装包内独立 UTI 标记的版本；nil 表示旧包或非 Seal 签名安装。
     var installedAppMarkerVersion: Int?
     var preferredBundleIdentifier: String?
+    // Only an editable draft. Never use as an installed ID or an Apple ID signing target.
+    var certificateBundleIDDraft: String?
     var preferredDisplayName: String?
     var preferredIconRelativePath: String?
     var lastInstallFailureCode: String?
@@ -107,6 +109,7 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         appliedMemoryLimitMode: Int? = nil,
         installedAppMarkerVersion: Int? = nil,
         preferredBundleIdentifier: String? = nil,
+        certificateBundleIDDraft: String? = nil,
         preferredDisplayName: String? = nil,
         preferredIconRelativePath: String? = nil,
         lastInstallFailureCode: String? = nil,
@@ -160,6 +163,7 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         self.appliedMemoryLimitMode = appliedMemoryLimitMode
         self.installedAppMarkerVersion = installedAppMarkerVersion
         let legacySealCopy = !isSeal && Self.hasLegacySealCopyIdentifier(preferredBundleIdentifier, id: id)
+        self.certificateBundleIDDraft = certificateBundleIDDraft
         self.preferredBundleIdentifier = legacySealCopy && mappedBundleIdentifier == nil
             && signedIPARelativePath == nil && state != .installed ? nil : preferredBundleIdentifier
         self.preferredDisplayName = preferredDisplayName
@@ -217,6 +221,7 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         case appliedMemoryLimitMode
         case installedAppMarkerVersion
         case preferredBundleIdentifier
+        case certificateBundleIDDraft
         case preferredDisplayName
         case preferredIconRelativePath
         case lastInstallFailureCode
@@ -278,6 +283,7 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         signedArtifactStatus = try container.decodeIfPresent(SignedArtifactStatus.self, forKey: .signedArtifactStatus)
         appliedMemoryLimitMode = try container.decodeIfPresent(Int.self, forKey: .appliedMemoryLimitMode)
         installedAppMarkerVersion = try container.decodeIfPresent(Int.self, forKey: .installedAppMarkerVersion)
+        certificateBundleIDDraft = try container.decodeIfPresent(String.self, forKey: .certificateBundleIDDraft)
         preferredBundleIdentifier = try container.decodeIfPresent(String.self, forKey: .preferredBundleIdentifier)
         preferredDisplayName = try container.decodeIfPresent(String.self, forKey: .preferredDisplayName)
         preferredIconRelativePath = try container.decodeIfPresent(String.self, forKey: .preferredIconRelativePath)
@@ -583,6 +589,22 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         !isSeal && !needsIPAImport && !ipaRelativePath.isEmpty
             && signedIPARelativePath == nil && pendingSignedSnapshot == nil
             && belongsInUnsignedList && AppState.replaceablePendingImportStates.contains(state)
+    }
+
+    // Scoped to the signing drawer. The source browser still targets unsigned imports only.
+    var canManageSigningPlugins: Bool {
+        if canEditPlugins { return true }
+        guard !isSeal, state == .installed, usesImportedSigningCertificate,
+              !needsIPAImport, !ipaRelativePath.isEmpty, ipaRelativePath != signedIPARelativePath,
+              pendingSignedSnapshot == nil, replacesInstalledAppID == nil,
+              signedArtifactStatus != .awaitingVerification else { return false }
+        return true
+    }
+
+    func requiresTeamChangeConfirmation(to team: String) -> Bool {
+        guard !isSeal, belongsInInstalledList, usesImportedSigningCertificate,
+              let installedTeam = effectiveSigningTeamID else { return false }
+        return installedTeam.caseInsensitiveCompare(team) != .orderedSame
     }
 
     var canBatchDeletePendingIPA: Bool {

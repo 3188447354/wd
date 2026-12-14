@@ -36,7 +36,9 @@ struct AppSigningSheet: View {
     @State private var certificateChecks: [String: PaidCertificateCheck] = [:]
     @State private var checkingCertificates = false
     @State private var selectedCertificateID: String?
-    @State private var paidBundleIDDraft: String?
+    private var paidBundleIDDraft: String? {
+        BundleIDPolicy.isEditable(workingApp) ? workingApp.certificateBundleIDDraft : nil
+    }
     private var importedCertificate: ImportedSigningCertificate? {
         selectableCertificates.first { $0.id == selectedCertificateID }
     }
@@ -45,8 +47,8 @@ struct AppSigningSheet: View {
     @State private var hasManuallySelectedCredential = false
     @State private var targetBundleID = ""
     @State private var hasUserEditedBundleID = false
-    @State private var prefersSavedBundleID = true
     @State private var isBundleIDEditorPresented = false
+    @State private var editingCertificateID = false
     @State private var loadedCredentials = false
     @State private var certificateReadFailed = false
     @State private var isNameEditorPresented = false
@@ -67,6 +69,18 @@ struct AppSigningSheet: View {
     @State private var selectedExtensionProfileStrategy: AppExtensionProfileStrategy?
 
     @State private var showsPluginManager = false
+    @State private var teamChange: TeamChange?
+    private struct TeamChange: Identifiable {
+        let id: String
+        let originalTeam: String?
+    }
+
+    private var pluginSourceKey: String {
+        let record = workingApp
+        return [record.id.uuidString, record.ipaRelativePath, record.signedIPARelativePath ?? "",
+                record.signedIPASHA256 ?? "", String(record.importedAt.timeIntervalSince1970),
+                String(record.canManageSigningPlugins), String(record.belongsInSignedList)].joined(separator: "|")
+    }
     @State private var pluginPaths: [String]?
     @State private var pluginPathsLoadFailed = false
     @State private var memoryLimitMode: MemoryLimitPreference.Mode = .automatic
@@ -84,6 +98,9 @@ struct AppSigningSheet: View {
                         viewModel.signingSession = nil
                     }
                 )
+            } else if SignedArtifactSnapshot.shouldWaitForSubmittedOTA(workingApp) {
+                ProgressView("正在核对安装状态")
+                    .task { viewModel.resumeSubmittedOTA(for: workingApp) }
             } else if let distributionAction {
                 distributionUpdateDrawer(action: distributionAction)
             } else {
@@ -98,6 +115,8 @@ struct AppSigningSheet: View {
         .onChange(of: viewModel.signingSession?.app.id, initial: true) { _, sessionAppID in
             if sessionAppID == app.id {
                 hasEnteredSigningProgress = true
+            } else if sessionAppID == nil && workingApp.signedArtifactStatus == .available {
+                hasEnteredSigningProgress = false
             }
         }
         .task(id: app.id) {
@@ -130,7 +149,21 @@ struct AppSigningSheet: View {
                 _ = viewModel.consumeSourceInstallRequest(for: app.id)
                 return
             }
+            guard !SignedArtifactSnapshot.shouldWaitForSubmittedOTA(workingApp) else {
+                _ = viewModel.consumeSourceInstallRequest(for: app.id)
+                return
+            }
             await startRequestedSourceInstallation()
+        }
+        .onChange(of: installsExistingSignedArtifact) { wasCached, reuse in
+            guard wasCached, !reuse, loadedCredentials, !selectableCertificates.isEmpty,
+                  !isShowingSigningProgress, !checkingCertificates else { return }
+            Task { await checkCertificates() }
+        }
+        .onChange(of: selectedCertificateID) { _, id in
+            guard hasManuallySelectedCredential, let id, !installsExistingSignedArtifact,
+                  certificateChecks[id] == nil, !checkingCertificates else { return }
+            Task { await checkCertificates() }
         }
         .onChange(of: viewModel.verifiedAccounts) { _ in
             selectDefaultCredential()
@@ -152,13 +185,12 @@ struct AppSigningSheet: View {
         }
         .sheet(isPresented: $isBundleIDEditorPresented) {
             if BundleIDPolicy.isEditable(workingApp) {
-                BundleIDEditorSheet(initialValue: displayBundleIdentifier, allowsEmoji: useImportedCertificate || usesLockedCertificate) { value in
-                    if useImportedCertificate || usesLockedCertificate {
-                        paidBundleIDDraft = value
-                        return true
-                    }
-                    let saved = await viewModel.updatePreferredBundleIdentifier(for: workingApp, value: value)
-                    if saved {
+                BundleIDEditorSheet(initialValue: displayBundleIdentifier, allowsEmoji: editingCertificateID) { value in
+                    let forCertificate = editingCertificateID
+                    let saved = await viewModel.updatePreferredBundleIdentifier(
+                        for: workingApp, value: value, forCertificate: forCertificate
+                    )
+                    if saved && !forCertificate {
                         targetBundleID = value
                         hasUserEditedBundleID = true
                     }
@@ -177,34 +209,49 @@ struct AppSigningSheet: View {
                 isIconActionsPresented = false
             }
         }
-        .task(id: "\(workingApp.id.uuidString)|\(workingApp.ipaRelativePath)|\(workingApp.canEditPlugins)") {
+        .task(id: pluginSourceKey) {
             let target = workingApp
-            guard target.canEditPlugins else {
-                pluginPaths = nil
-                pluginPathsLoadFailed = false
-                return
-            }
+            let key = pluginSourceKey
             pluginPaths = nil
             pluginPathsLoadFailed = false
             do {
-                let items = try await viewModel.pluginPlan(for: target)
-                // `pluginPlan` runs as a detached shared scan. SwiftUI may cancel this
-                // view task while a child drawer is presented; still publish the result
-                // when the same pending IPA is current, so the signing row gets its count.
-                guard workingApp.id == target.id,
-                      workingApp.ipaRelativePath == target.ipaRelativePath,
-                      workingApp.canEditPlugins else { return }
-                pluginPaths = items.libraries.filter { !items.plan.removals.contains($0.path) }.map(\.path)
-                    + items.plan.additions.map(\.name)
+                let paths: [String]
+                if target.canManageSigningPlugins {
+                    let items = try await viewModel.pluginPlan(for: target)
+                    paths = items.libraries.filter { !items.plan.removals.contains($0.path) }.map(\.path)
+                        + items.plan.additions.map(\.name)
+                } else if target.belongsInSignedList {
+                    paths = try await viewModel.signedPluginPaths(for: target)
+                } else if target.belongsInUnsignedList {
+                    guard !target.ipaRelativePath.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+                    let items = try await viewModel.pluginPlan(for: target)
+                    paths = items.libraries.map(\.path)
+                } else { return }
+                guard key == pluginSourceKey else { return }
+                pluginPaths = paths
             } catch {
-                guard workingApp.id == target.id,
-                      workingApp.ipaRelativePath == target.ipaRelativePath,
-                      workingApp.canEditPlugins else { return }
+                guard key == pluginSourceKey else { return }
                 pluginPathsLoadFailed = true
             }
         }
         .sheet(isPresented: $showsPluginManager) {
-            IPAPluginManagerSheet(app: workingApp, viewModel: viewModel, paths: $pluginPaths)
+            if workingApp.canManageSigningPlugins {
+                IPAPluginManagerSheet(app: workingApp, viewModel: viewModel, paths: $pluginPaths)
+            } else {
+                NavigationStack {
+                    List(pluginPaths ?? [], id: \.self) { path in
+                        Text(IPAPluginEdit.displayName(path))
+                    }
+                    .navigationTitle("插件")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showsPluginManager = false }
+                        }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
         }
         .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { item in
@@ -234,6 +281,16 @@ struct AppSigningSheet: View {
         }
         .alert(item: $viewModel.alertFailure) { failure in
             standardAlert(failure)
+        }
+        .alert(item: $teamChange) { change in
+            Alert(title: Text("更换签名团队？"),
+                  message: Text("新证书可能无法覆盖安装。请先备份应用数据。"),
+                  primaryButton: .cancel(Text("返回选择")),
+                  secondaryButton: .default(Text("继续签名")) {
+                      guard importedCertificate?.id == change.id,
+                            workingApp.effectiveSigningTeamID == change.originalTeam else { return }
+                      startSigning(completionMode: .signAndInstall, confirmedTeamChange: true)
+                  })
         }
         .confirmationDialog("删除更新包？", isPresented: $isUpdatePackageDeleteConfirmPresented, titleVisibility: .visible) {
             Button("取消", role: .cancel) {}
@@ -386,7 +443,7 @@ struct AppSigningSheet: View {
         }
     }
 
-    private func startSigning(completionMode: SigningCompletionMode) {
+    private func startSigning(completionMode: SigningCompletionMode, confirmedTeamChange: Bool = false) {
         // 点击瞬间再校验一次记录仍在：靠旧快照回落放行正是连点 404 的入口。
         guard isWorkingRecordMissing == false else {
             dismiss()
@@ -394,6 +451,10 @@ struct AppSigningSheet: View {
         }
         guard !primaryDisabled, footerStatus == nil else { return }
         if useImportedCertificate, let importedCertificate {
+            if !confirmedTeamChange, workingApp.requiresTeamChangeConfirmation(to: importedCertificate.team) {
+                teamChange = TeamChange(id: importedCertificate.id, originalTeam: workingApp.effectiveSigningTeamID)
+                return
+            }
             viewModel.startSigningWithImportedCertificate(
                 workingApp, identity: importedCertificate,
                 displayName: importedCertificate.displayName(in: importedCertificates),
@@ -416,7 +477,7 @@ struct AppSigningSheet: View {
                     accountID: selectedAccountID,
                     requestedBundleIdentifier: requestedBundleIDForSigning,
                     completionMode: completionMode,
-                    requiresFullReinstall: isPendingUpdate && isPendingInstall && hasManuallySelectedCredential
+                    requiresFullReinstall: isPendingInstall && !installsExistingSignedArtifact
                 )
             }
         } else {
@@ -480,7 +541,7 @@ struct AppSigningSheet: View {
                 Divider().padding(.leading, 14)
             }
 
-            if isRenewal == false {
+            if !isRenewal && canCustomizePackage {
                 Button { isNameEditorPresented = true } label: {
                     summaryRow(title: "App 名称", value: workingApp.displayName, showsDisclosure: true)
                 }
@@ -519,7 +580,8 @@ struct AppSigningSheet: View {
             .tint(.primary)
             Divider().padding(.leading, 14)
             summaryRow(title: "扩展", value: extensionSummary)
-            if workingApp.canEditPlugins {
+            if workingApp.canManageSigningPlugins || isPendingInstall || workingApp.belongsInUnsignedList {
+                let canOpen = workingApp.canManageSigningPlugins || pluginPaths?.isEmpty == false
                 Divider().padding(.leading, 14)
                 Button {
                     showsPluginManager = true
@@ -528,11 +590,12 @@ struct AppSigningSheet: View {
                         title: "插件",
                         value: pluginPaths.map { "\($0.count) 个" }
                             ?? (pluginPathsLoadFailed ? "读取失败" : "读取中…"),
-                        showsDisclosure: true
+                        showsDisclosure: canOpen
                     )
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!canOpen)
             }
         }
         .padding(.horizontal, 14)
@@ -567,11 +630,8 @@ struct AppSigningSheet: View {
                         let credentialChanged = useImportedCertificate || selectedAccountID != account.id
                         hasManuallySelectedCredential = true
                         selectedCertificateID = nil
-                        paidBundleIDDraft = nil
                         selectedAccountID = account.id
                         if credentialChanged && !isPendingUpdate && BundleIDPolicy.isEditable(workingApp) {
-                            hasUserEditedBundleID = false
-                            prefersSavedBundleID = false
                             regenerateBundleIDForAccountChange(account: account)
                         }
                         Task { await viewModel.selectActiveAccount(id: account.id) }
@@ -651,7 +711,10 @@ struct AppSigningSheet: View {
     @ViewBuilder
     private var bundleIDSummaryRows: some View {
         if BundleIDPolicy.isEditable(workingApp) {
-            Button { isBundleIDEditorPresented = true } label: {
+            Button {
+                editingCertificateID = useImportedCertificate || usesLockedCertificate
+                isBundleIDEditorPresented = true
+            } label: {
                 bundleIDRow(title: "Bundle ID", value: displayBundleIdentifier, showsDisclosure: true)
             }
             .buttonStyle(.plain)
@@ -814,8 +877,7 @@ struct AppSigningSheet: View {
         // 未签名且用户未手动编辑：
         // - 有 preferredBundleIdentifier → 用已保存的
         // - 否则按当前账号生成可编辑的 Team 后缀默认值
-        if prefersSavedBundleID,
-           let preferred = workingApp.preferredBundleIdentifier,
+        if let preferred = workingApp.preferredBundleIdentifier,
            !preferred.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !workingApp.isUnsignedAfterUninstall || preferred != workingApp.mappedBundleIdentifier {
             targetBundleID = preferred
@@ -909,9 +971,13 @@ struct AppSigningSheet: View {
     }
 
     private var installsExistingSignedArtifact: Bool {
-        guard isPendingInstall, !requiresMemoryResign else { return false }
+        guard isPendingInstall, !requiresMemoryResign,
+              SignedArtifactSnapshot.canReuseCustomization(workingApp) else { return false }
         let signed = SignedArtifactSnapshot.installationValidationRecord(from: workingApp)
-        if let requested = paidBundleIDDraft, requested != signed.mappedBundleIdentifier { return false }
+        if useImportedCertificate, let requested = paidBundleIDDraft, requested != signed.mappedBundleIdentifier { return false }
+        if !signed.usesImportedSigningCertificate, !useImportedCertificate,
+           BundleIDPolicy.isEditable(workingApp), let requested = workingApp.preferredBundleIdentifier,
+           !requested.isEmpty, requested != signed.mappedBundleIdentifier { return false }
         guard hasManuallySelectedCredential else { return true }
         if let importedCertificate {
             return signed.usesImportedSigningCertificate
@@ -982,7 +1048,7 @@ struct AppSigningSheet: View {
         if !loadedCredentials { return "读取中…" }
         if let action = footerStatus?.action { return action }
         if let selectionPrompt { return selectionPrompt }
-        if usesLockedCertificate, !useImportedCertificate, !isPendingInstall {
+        if usesLockedCertificate, !useImportedCertificate {
             return "前往签名证书"
         }
         if useImportedCertificate { return isRenewal || isPendingUpdate ? "重新签名并安装" : "签名并安装" }
@@ -993,7 +1059,13 @@ struct AppSigningSheet: View {
     }
 
     private var drawerTitle: String {
+        if isRenewal && workingApp.usesImportedSigningCertificate { return "重新签名" }
         return isPendingUpdate ? "更新 \(workingApp.displayName)" : isRenewal ? "正在续签" : "签名"
+    }
+
+    private var canCustomizePackage: Bool {
+        workingApp.signedArtifactStatus != .awaitingVerification && !workingApp.needsIPAImport
+            && !workingApp.ipaRelativePath.isEmpty && workingApp.ipaRelativePath != workingApp.signedIPARelativePath
     }
 
     private var requiresMemoryResign: Bool {
@@ -1536,7 +1608,7 @@ private struct IPAPluginManagerSheet: View {
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         if !selecting {
-                            Text("保存后，分享的 IPA 会包含这些插件改动")
+                            Text(app.belongsInInstalledList ? "重新签名并安装后生效" : "保存后，分享的 IPA 会包含这些插件改动")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 4)

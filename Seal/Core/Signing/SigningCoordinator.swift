@@ -1757,6 +1757,7 @@ actor SigningCoordinator {
             }
             if installAfterSigning, mayUsePending, (!forceResign || app.pendingSignedSnapshot?.identity != nil),
                (!isInstalledRenewal || allowsFullReinstall), !requiresFullReinstall,
+               SignedArtifactSnapshot.canReuseCustomization(app),
                MemoryLimitPreference.cachedArtifactMatchesPreference(for: app),
                let cachedInstall = try await installCachedSignedIPAIfPossible(
                 app: app,
@@ -3267,6 +3268,7 @@ actor SigningCoordinator {
               identity.expires > Date() else {
             throw ImportedSigningCertificate.failure("应用记录不可用或证书已过期。")
         }
+        if SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) { return app }
         let reader = ProvisioningProfileReader()
         let profiles = identity.profiles.compactMap { data in
             (try? reader.binding(from: data)).map { (data, $0) }
@@ -3787,7 +3789,6 @@ actor SigningCoordinator {
         usesCellularLoopback: Bool = false,
         expectedArtifactSHA256: String? = nil,
         resumingAttempt: InstallRecoveryJournalEntry? = nil,
-        requestsSystemInstallationAgain: Bool = false,
         usePublicOTA: Bool = false,
         onInstallProgress: @escaping @Sendable (Double) async -> Void = { _ in },
         progress: @escaping @Sendable (SigningStageUpdate) async -> Void
@@ -3809,6 +3810,9 @@ actor SigningCoordinator {
         }
         if let expectedArtifactSHA256, app.signedIPASHA256 != expectedArtifactSHA256 {
             throw Self.cellularRenewalFailure("本轮签名的 IPA 已变化，请重新选择安装。")
+        }
+        guard SignedArtifactSnapshot.canReuseCustomization(app) else {
+            throw Self.failure(reason: "应用名称或图标已修改。", recovery: "重新签名", code: "SEAL-INSTALL-719")
         }
         if resumingAttempt == nil { app = try await recoverUnsubmittedInstall(app) }
         if resumingAttempt == nil, Self.mayHavePendingNativeInstall(app) {
@@ -3852,8 +3856,8 @@ actor SigningCoordinator {
             }
         }
         // The local server's in-memory handoff disappears on relaunch. The
-        // persisted pending state still requires verification or an explicit retry.
-        if usesOTA, SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app, explicitRetry: requestsSystemInstallationAgain) {
+        // persisted pending state still requires verification or confirmed cancellation.
+        if usesOTA, SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) {
             await progress(.init(stage: .verifying, app: app,
                                  detail: SigningStageUpdate.waitingForInstallConfirmation))
             return app
@@ -3987,6 +3991,8 @@ actor SigningCoordinator {
             app.lastInstallFailureCode = nil
             app.lastInstallFailureReason = nil
             app.pendingSignedSnapshot?.installAttemptID = attemptID
+            app.pendingSignedSnapshot?.otaSubmittedAt = Date()
+            app.pendingSignedSnapshot?.usesPublicOTA = usePublicOTA
             app.pendingSignedSnapshot?.wasInstalledBeforeAttempt = baseline != nil
             // An already-declared marker proves these exact signed bytes are
             // installed as well. Keep it so retrying the same artifact can settle.

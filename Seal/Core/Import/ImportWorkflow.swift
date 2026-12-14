@@ -620,6 +620,7 @@ actor ImportWorkflow {
             ipaRelativePath: files.ipaRelativePath,
             signedIPARelativePath: nil,
             preferredBundleIdentifier: preferredBundleIdentifier,
+            certificateBundleIDDraft: existing?.certificateBundleIDDraft,
             preferredDisplayName: preferredDisplayName,
             preferredIconRelativePath: preferredIconRelativePath,
             isSeal: false,

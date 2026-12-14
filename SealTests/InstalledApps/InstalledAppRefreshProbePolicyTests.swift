@@ -5,6 +5,16 @@ import Testing
 @Suite("已安装页设备查询预算")
 struct InstalledAppRefreshProbePolicyTests {
     @Test
+    func recentRemovalDoesNotLetLocalRecoveryImmediatelyRestoreTheOldRow() async {
+        let removed = RecentUninstalls()
+        await removed.record("com.example.App", now: 10)
+        let current = await removed.identifiers(now: 11)
+        #expect(current == ["com.example.app"])
+        let expired = await removed.identifiers(now: 10 + InstalledAppRefreshProbePolicy.postInstallVisibilityGrace)
+        #expect(expired.isEmpty)
+    }
+
+    @Test
     func cellularInventoryProbeRequiresAnIdleForegroundAndAnExistingTunnel() {
         func allowed(candidates: Bool = true, foreground: Bool = true, busy: Bool = false, tunnel: Bool = true) -> Bool {
             InstalledAppRefreshProbePolicy.canProbeUnresolvedInventory(

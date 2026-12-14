@@ -62,6 +62,7 @@ struct AppsRootView: View {
     /// 删除成功震动触发器（计数递增即震一次，见删除确认按钮）。
     @State private var deleteSuccessTrigger = 0
     @State private var installedActionApp: AppRecord?
+    @State private var installedRowIntent: InstalledRowIntent?
     @State private var operationAppID: UUID?
     /// 系统通知点进来时，SwiftUI 的 sheet host 可能尚未挂载。先等根视图出现，
     /// 再在下一次主循环请求结果抽屉，避免状态已锁住列表而系统 sheet 没有呈现。
@@ -138,9 +139,9 @@ struct AppsRootView: View {
             viewModel.recheckLocalOTAInstallations()
             viewModel.scheduleAutomaticStorageCleanup()
             Task {
-                await viewModel.prewarmSigningChannelAtLaunch()
-                await viewModel.syncSelfRecordOnLaunch()
+                await viewModel.syncSelfRecordOnLaunch(postNotification: false)
                 await viewModel.reloadSelfRecordSnapshot()
+                Task { await viewModel.prewarmSigningChannelAtLaunch() }
                 await viewModel.refreshInstalledApps(
                     userInitiated: false,
                     retryDeviceRecordRecovery: true
@@ -166,9 +167,8 @@ struct AppsRootView: View {
         }
     }
 
-    var body: some View {
-        NavigationStack {
-            pageWithLifecycle
+    private var pageWithArbitration: some View {
+        pageWithLifecycle
             .onChange(of: viewModel.isBatchRefreshSheetPresented) { isPresented in
                 guard isPresented else { return }
                 // 普通结果不打断更新提示；通知点击是明确的“打开这轮结果”请求，
@@ -230,6 +230,28 @@ struct AppsRootView: View {
                     break
                 }
             }
+    }
+
+    private func handleSheetTransition(from previous: ArbitratedSheet?, to current: ArbitratedSheet?) {
+        if current == nil {
+            presentInstalledRowIfReady()
+            // 恢复失败释放的空结果不能立即再次认领，等待下一次业务事件。
+            if previous != .batchResult && sheetArbiter.isIdle {
+                requestSettledBackgroundBatchResultPresentation()
+            }
+        } else if current == .batchResult {
+            if !isFlushingBackgroundResultPresentation && !viewModel.isBatchRefreshSheetPresented {
+                // 排队时结果有效，交接时可能已经被另一进程消费。
+                flushSettledBackgroundBatchResultPresentationIfPossible()
+                if !isFlushingBackgroundResultPresentation {
+                    _ = sheetArbiter.sheetDidDismiss(.batchResult)
+                }
+            }
+        }
+    }
+
+    private var pageWithRowNavigation: some View {
+        pageWithArbitration
             .onChange(of: hasPendingBackgroundRenewalNotificationTap) { hasPendingTap in
                 // 通知 delegate 只写持久化标记、不触碰 UIKit/SwiftUI；由前台场景观察
                 // 标记，再在 scenePhase 稳定后呈现结果，避免通知回调重入场景恢复事务。
@@ -239,15 +261,14 @@ struct AppsRootView: View {
             .onChange(of: backgroundRenewalNotificationTapRevision) { _, _ in
                 requestSettledBackgroundBatchResultPresentation()
             }
-            .onChange(of: sheetArbiter.current) { current in
-                if current == nil || current == .batchResult {
-                    requestSettledBackgroundBatchResultPresentation()
-                }
+            .onChange(of: sheetArbiter.current) { previous, current in
+                handleSheetTransition(from: previous, to: current)
             }
             .onChange(of: isActiveTab) { _, isActive in
                 // 根层从“我的”切回“应用”后重试；前一次若在后台或 tab 不可见时到达，
                 // 通知标记仍保留，直到结果抽屉实际出现才清除。
                 guard isActive else {
+                    installedRowIntent = nil
                     cancelPendingIPAShare()
                     if !isDeletingPendingApps { endPendingAppSelection() }
                     return
@@ -255,11 +276,17 @@ struct AppsRootView: View {
                 requestSettledBackgroundBatchResultPresentation()
             }
             .onChange(of: mode) { _, newMode in
+                if newMode != .installed { installedRowIntent = nil }
                 if newMode != .unsigned {
                     cancelPendingIPAShare()
                     if !isDeletingPendingApps { endPendingAppSelection() }
                 }
             }
+    }
+
+    var body: some View {
+        NavigationStack {
+            pageWithRowNavigation
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 Task { @MainActor in
                     // The shortcut can finish in another process. Re-read its
@@ -369,6 +396,21 @@ struct AppsRootView: View {
                 viewModel.refreshInstalledRecordsAfterSigningIdentityChange()
             }
             .id(input.id)
+        }
+        .confirmationDialog(
+            "请检查「Seal 自动续签」",
+            isPresented: Binding(
+                get: { isActiveTab && sheetArbiter.isIdle && viewModel.showsRenewalShortcutSetup },
+                set: { if !$0 { viewModel.showsRenewalShortcutSetup = false } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("添加 Seal 自动续签") {
+                isAddingRenewalShortcut = true
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("添加或替换「Seal 自动续签」，在「连接」和「断开」两处选择同一个回环 VPN，按提示允许访问「设置」。")
         }
         .sheet(isPresented: $isAddingRenewalShortcut, onDismiss: onPageModalDismissed) {
             AutomaticRenewalShortcutImportView()
@@ -1143,9 +1185,7 @@ struct AppsRootView: View {
                         .contextMenu {
                             if pageMode == .installed {
                                 Button("查看详情") {
-                                    if sheetArbiter.request(.detail) == .present(.detail) {
-                                        detailApp = app
-                                    }
+                                    requestInstalledRow(app, destination: .detail)
                                 }
                             }
                             if pageMode == .unsigned && !isSelectingPendingApps && !isPreparingPendingShare {
@@ -1246,27 +1286,44 @@ struct AppsRootView: View {
             operationAppID = app.id
             viewModel.presentOperation(for: app)
         case .installed:
+            requestInstalledRow(app, destination: .actions)
+        }
+    }
+
+    private func requestInstalledRow(_ app: AppRecord, destination: InstalledRowIntent.Destination) {
+        guard installedActionApp == nil, detailApp == nil else { return }
+        installedRowIntent = InstalledRowIntent(id: app.id, destination: destination)
+        guard sheetArbiter.isIdle else { return }
+        // 有真实、可恢复的批次结果时先交给它；失效的通知不能一直拦截点击。
+        if isActiveTab, scenePhase == .active, isResultPresentationHostReady,
+           hasNoBlockingModalForBackgroundResult,
+           viewModel.hasSettledBackgroundBatchResultReadyForPresentation(
+               roundID: BackgroundRenewalNotificationRoute.hasPendingTap
+                   ? BackgroundRenewalNotificationRoute.pendingRoundID : nil
+           ) {
+            hasPendingBackgroundResultPresentation = true
+            flushSettledBackgroundBatchResultPresentationIfPossible()
+            if !sheetArbiter.isIdle { return }
+        }
+        presentInstalledRowIfReady()
+    }
+
+    private func presentInstalledRowIfReady() {
+        guard let intent = installedRowIntent, isActiveTab, mode == .installed,
+              intent.canPresent(in: sheetArbiter, batchVisible: viewModel.isBatchRefreshSheetPresented)
+        else { return }
+        installedRowIntent = nil
+        guard let app = viewModel.installedApps.first(where: { $0.id == intent.id }) else { return }
+        switch intent.destination {
+        case .detail:
+            if sheetArbiter.request(.detail) == .present(.detail) { detailApp = app }
+        case .actions:
             if let pending = viewModel.unsignedReplacement(for: app) {
                 operationAppID = pending.id
                 viewModel.presentOperation(for: pending)
-                return
+            } else if sheetArbiter.request(.installedAction) == .present(.installedAction) {
+                installedActionApp = app
             }
-            // 通知进入时可能恰好还没有完成启动任务；先恢复已结算结果，不能让一次
-            // 列表点击把应用操作抽屉与结果抽屉并发打开。
-            if viewModel.hasSettledBackgroundBatchResultReadyForPresentation() {
-                requestSettledBackgroundBatchResultPresentation()
-                return
-            }
-            guard BatchResultPresentationPolicy.allowsInstalledAppAction(
-                hasBatchResultSheet: viewModel.isBatchRefreshSheetPresented
-            ) else {
-                return
-            }
-            // 先向仲裁登记，台上已有抽屉时不硬开第二张。
-            guard sheetArbiter.request(.installedAction) == .present(.installedAction) else {
-                return
-            }
-            installedActionApp = app
         }
     }
 
@@ -1342,7 +1399,13 @@ struct AppsRootView: View {
         }
         isFlushingBackgroundResultPresentation = true
         Task { @MainActor in
-            defer { isFlushingBackgroundResultPresentation = false }
+            defer {
+                isFlushingBackgroundResultPresentation = false
+                // 恢复途中载荷失效时没有真正的 sheet，也就不会收到 onDismiss。
+                if sheetArbiter.current == .batchResult && !viewModel.isBatchRefreshSheetPresented {
+                    _ = sheetArbiter.sheetDidDismiss(.batchResult)
+                }
+            }
             await Task.yield()
             guard BatchResultPresentationPolicy.shouldFlushPendingResultPresentation(
                 hasPendingRequest: hasPendingBackgroundResultPresentation,
@@ -1595,18 +1658,6 @@ struct AppsRootView: View {
         }
         .accessibilityLabel(title)
         .disabled(viewModel.isLaunchingRenewalShortcut)
-        .confirmationDialog(
-            "未能启动 Seal 自动续签",
-            isPresented: $viewModel.showsRenewalShortcutSetup,
-            titleVisibility: .visible
-        ) {
-            Button("添加 Seal 自动续签") {
-                isAddingRenewalShortcut = true
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("请添加名为「Seal 自动续签」的快捷指令，再返回 Seal 重试。")
-        }
     }
 
     private func isExpired(_ app: AppRecord, now: Date = Date()) -> Bool {

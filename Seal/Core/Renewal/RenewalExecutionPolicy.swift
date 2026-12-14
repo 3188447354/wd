@@ -16,6 +16,14 @@ enum RenewalExecutionPolicy {
         failures > 0 && failures <= limit && elapsed < .seconds(120)
     }
 
+    /// The cellular connection already retries the local service inside its 30 s window.
+    /// Only start a second connection after an early failure, never after a full timeout.
+    /// Does not limit profile writes, transfers or a submitted installation.
+    static func mayRetryConnection(failures: Int, elapsed: Duration, stagedCellular: Bool) -> Bool {
+        if stagedCellular { return failures == 1 && elapsed < .seconds(12) }
+        return mayRetry(failures: failures, elapsed: elapsed)
+    }
+
     /// Prefer the ordinary applications even when Seal needs only a profile
     /// and the other apps require full reinstallation.
     static func shouldInstallFirst(

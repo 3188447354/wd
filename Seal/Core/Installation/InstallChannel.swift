@@ -12,6 +12,7 @@ enum DeviceConnectionLogContext {
     @TaskLocal static var id: String?
     @TaskLocal static var resetSource: String?
     @TaskLocal static var batchesPairingLogs = false
+    @TaskLocal static var handlesExternalVPN = false
 }
 
 protocol InstallChannel: Actor {

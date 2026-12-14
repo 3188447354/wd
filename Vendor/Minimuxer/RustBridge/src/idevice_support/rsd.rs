@@ -491,7 +491,7 @@ mod listener_tests {
             delayed_identity(Some(generation.wrapping_add(1))),
             delayed_identity(None),
         );
-        assert_eq!(live.unwrap(), 7);
+        assert!(matches!(live, Ok(7)));
         for other in [stale, unverified] {
             assert!(matches!(other, Err(IdeviceError::Socket(e)) if e.kind() == io::ErrorKind::TimedOut));
         }
@@ -500,7 +500,7 @@ mod listener_tests {
 
     #[tokio::test]
     async fn phone_probe_preserves_immediate_success_rejection_and_remaining_deadline() {
-        assert_eq!(with_phone_probe_timeout(1_000, async { Ok(7) }).await.unwrap(), 7);
+        assert!(matches!(with_phone_probe_timeout(1_000, async { Ok(7) }).await, Ok(7)));
         let denied = with_phone_probe_timeout::<()>(1_000, async { Err(IdeviceError::InvalidHostID) }).await;
         assert!(matches!(denied, Err(IdeviceError::InvalidHostID)));
         let timed = with_phone_probe_timeout(30, async {

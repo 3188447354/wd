@@ -246,6 +246,8 @@ struct ImportedAppRow: View {
     /// 返回 nil 表示无待安装（不显示标签）。
     private static func pendingUpdateKind(_ app: AppRecord) -> ProfileOnlyRenewalPolicy.PendingUpdateKind? {
         if app.isSeal {
+            if app.belongsInInstalledList && !app.hasPendingSelfUpdateSource &&
+                app.pendingUpdateSourceFingerprint == nil { return nil }
             // 问题3修复：build 号一致不直接隐藏，继续走指纹判断。
             // 同 build 异包导入时，记录 build 已被写成新包的，靠指纹才能区分"已装"和"待装"。
             let runningVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String

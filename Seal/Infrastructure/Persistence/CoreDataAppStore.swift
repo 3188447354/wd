@@ -263,7 +263,12 @@ actor CoreDataAppStore: AppStore {
         guard let legacyModel = candidateLegacyModels.first(where: {
             $0.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata)
         }) else {
-            throw AppStoreError.invalidConfiguration
+            throw ImportFailure(
+                title: "本地数据版本不兼容",
+                reason: "请保留当前 Seal，不要卸载或清除数据。",
+                recovery: "使用原签名身份和应用标识，覆盖安装上次可用版本或更新版",
+                code: "SEAL-APP-006"
+            )
         }
 
         let mapping = try NSMappingModel.inferredMappingModel(

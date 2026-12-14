@@ -44,6 +44,19 @@ if $libs_present; then
 fi
 
 if [[ -n "$stored" && "$current" == "$stored" ]] && $libs_present; then
+  # Validate the actual slices too. A copied fingerprint cannot make an old AFC bridge safe.
+  check_stage_symbols() {
+    local symbols
+    symbols="$(xcrun nm --no-llvm-bc -arch "$1" -gU "$2" 2>/dev/null)" || return 1
+    grep -Eq '[[:space:]]_rust_bridge_afc_stage_ipa$' <<<"$symbols" || return 1
+    if grep -Eq '[[:space:]]_rust_bridge_afc_(remove|file_write|mkdir)$' <<<"$symbols"; then
+      echo "ERROR: unsafe legacy AFC bridge in $2 ($1)." >&2
+      return 1
+    fi
+  }
+  check_stage_symbols arm64 "$DEVICE_LIB"
+  check_stage_symbols arm64 "$UNIVERSAL_SIM_LIB"
+  check_stage_symbols x86_64 "$UNIVERSAL_SIM_LIB"
   # Git omits the empty Headers directories declared by xcodebuild. The
   # RustBridge Makefile intentionally uses empty directories for both slices.
   mkdir -p "${DEVICE_LIB%/*}/Headers" "${UNIVERSAL_SIM_LIB%/*}/Headers"

@@ -488,7 +488,16 @@ public class RustIdevice {
 		return String(cString: pointer)
 	}
 
+	// Prevent truncation before Rust checks the complete path component.
+	private static func validateStagingBundle(_ bundleId: String) throws {
+		if bundleId.utf8.contains(0) {
+			throw NSError(domain: "minimuxer", code: -911,
+			              userInfo: [NSLocalizedDescriptionKey: "AFCUnsafeStaging"])
+		}
+	}
+
 	public static func yeetAppAfc(bundleId: String, ipaBytes: Data) throws {
+		try validateStagingBundle(bundleId)
 		let ipaLength = try rustIdeviceCheckedLength(ipaBytes.count)
 		let error = ipaBytes.withUnsafeBytes { buffer in
 			_rust_bridge_idevice_yeet_app_afc(
@@ -502,6 +511,7 @@ public class RustIdevice {
 	}
 
 	public static func installIpa(bundleId: String) throws {
+		try validateStagingBundle(bundleId)
 		try rustIdeviceThrowIfNeeded(_rust_bridge_idevice_install_ipa(bundleId))
 	}
 
@@ -509,6 +519,7 @@ public class RustIdevice {
 	/// 上传与安装必须共用同一条缓存的隧道会话（shim afcd 暂存视图绑定会话，
 	/// 跨会话暂存包对 installd 不可见 → MissingPackagePath）。
 	public static func stageAndInstall(bundleId: String, ipaBytes: Data) throws {
+		try validateStagingBundle(bundleId)
 		let ipaLength = try rustIdeviceCheckedLength(ipaBytes.count)
 		let error = ipaBytes.withUnsafeBytes { buffer in
 			_rust_bridge_idevice_stage_and_install(
@@ -527,6 +538,7 @@ public class RustIdevice {
 		ipaBytes: Data,
 		progress: @escaping (Double) -> Void
 	) throws {
+		try validateStagingBundle(bundleId)
 		let ipaLength = try rustIdeviceCheckedLength(ipaBytes.count)
 		let box = ProgressCallbackBox(handler: progress)
 		let ctx = Unmanaged.passRetained(box).toOpaque()

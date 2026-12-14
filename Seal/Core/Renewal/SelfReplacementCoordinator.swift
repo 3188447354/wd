@@ -185,6 +185,7 @@ actor SelfReplacementCoordinator: SelfReplacing {
         }
         let id = UUID()
         let candidate = try ipaIdentityReader.read(ipaData: ipaData, transactionID: id)
+        try SealReplacementVersion.validate(candidate.version, running: running.version)
         if let mismatch = candidate.mainAppAccessMismatch(from: running, verifyTemplate: SealKeychainAccessGroup.verifiedAccess) {
             try? await logStore?.append(category: .installation, level: .error,
                 message: "Seal 安装前核验未通过：\(mismatch.rawValue)", code: "SEAL-SELF-117")
@@ -304,6 +305,7 @@ actor SelfReplacementCoordinator: SelfReplacing {
             validateDistributionProfiles: true,
             deviceIdentifier: deviceIdentifier
         )
+        try SealReplacementVersion.validate(candidate.version, running: running.version)
         guard running.isComplete, SelfReplacementPolicy.shapeMismatch(running: running, candidate: candidate) == nil,
               candidate.targets.allSatisfy({ target in
                   guard let current = running.targets.first(where: {

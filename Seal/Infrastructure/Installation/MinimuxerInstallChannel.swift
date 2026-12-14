@@ -669,9 +669,14 @@ actor MinimuxerInstallChannel: InstallChannel {
             }
             return identifier
         }
+        // HardTimeout detaches work. Preserve the caller's request for a
+        // bounded VPN check across the detached diagnostic.
+        let handlesVPN = DeviceConnectionLogContext.handlesExternalVPN
         let task = Task { () -> String in
             try await withHardTimeout(seconds: timeout) {
-                try await self.startOnceOrReuseCachedSession(routePreference: routePreference, allowsTunnelRecovery: allowsTunnelRecovery)
+                try await DeviceConnectionLogContext.$handlesExternalVPN.withValue(handlesVPN) {
+                    try await self.startOnceOrReuseCachedSession(routePreference: routePreference, allowsTunnelRecovery: allowsTunnelRecovery)
+                }
             }
         }
         inFlightStartRoute = routePreference
@@ -845,6 +850,15 @@ actor MinimuxerInstallChannel: InstallChannel {
                 level: .warning,
                 code: "SEAL-VPN-008"
             )
+            // A stale tunnel can pass the port probe and then lose the device
+            // service. Exhaust direct and alternate routes before asking to reconnect.
+            if allowsTunnelRecovery, routePreference == .automatic,
+               DeviceConnectionLogContext.handlesExternalVPN,
+               !SealVPNRoutePolicy.usesBuiltInTunnel, !SealVPNRoutePolicy.promptsToEnableBuiltInVPN,
+               DeviceChannelTransientPolicy.needsExternalVPN(failure),
+               await DeviceTunnelLink.hasUsableWiFi() {
+                throw Self.externalVPNRequired
+            }
             throw failure
         }
         guard let deviceIdentifier = diagnostics.deviceIdentifier else {
@@ -999,15 +1013,15 @@ actor MinimuxerInstallChannel: InstallChannel {
             }
             if !portChanged {
                 try Task.checkCancellation()
-                let reachable = if SealVPNRoutePolicy.usesBuiltInTunnel {
-                    await onDemandActivator.reconnectTunnel()
+                if SealVPNRoutePolicy.usesBuiltInTunnel {
+                    _ = await onDemandActivator.reconnectTunnel()
                 } else {
-                    await onDemandActivator.ensureTunnel()
-                }
-                if !reachable {
-                    await log("回环隧道暂未恢复，将重新验证当前本机设备服务。", level: .warning)
+                    // An external VPN is controlled by its owner. The long ensureTunnel loop
+                    // can consume the entire cellular window before a second identity check.
+                    try await Task.sleep(for: .milliseconds(500))
                 }
             }
+            await log("蜂窝连接恢复：保留当前配对，重新验证回环隧道和本机服务")
             try Task.checkCancellation()
             await resetConnection(reason: #function)
             let recovered = await diagnoseAttempt(routePreference: routePreference, requiresInstallationService: requiresInstallationService)
@@ -1458,6 +1472,16 @@ actor MinimuxerInstallChannel: InstallChannel {
                 return fail(.vpnTunnel, Self.vpnTunnelUnavailableFailure)
             }
 
+            // Direct Wi-Fi routes and the current tunnel have already been tried.
+            // The signing owner or an already running shortcut handles the VPN.
+            if !deviceRouteReachable, allowsTunnelRecovery, requiresInstallationService,
+               routePreference == .automatic, !SealVPNRoutePolicy.usesBuiltInTunnel,
+               (await DeviceTunnelLink.shortcutTunnelSnapshot())?.isEmpty == true
+                   || DeviceConnectionLogContext.handlesExternalVPN,
+               await DeviceTunnelLink.hasUsableWiFi() {
+                return fail(.vpnTunnel, Self.externalVPNRequired)
+            }
+
             if !deviceRouteReachable, allowsTunnelRecovery {
                 await log(
                     "设备端点暂不可达；接口=\(DeviceTunnelLink.interfaceSummary)，候选地址=\(candidateHosts.count)，服务端口=\(Minimuxer.isRemotePairing ? Minimuxer.remotePairingPort : UInt16(62078))，正在恢复回环隧道",
@@ -1474,7 +1498,11 @@ actor MinimuxerInstallChannel: InstallChannel {
                         return fail(.minimuxer, failure)
                     }
                 }
-                _ = await onDemandActivator.ensureTunnel()
+                // In the cellular workflow the shortcut has already requested its VPN.
+                // Use the short probes below while data is paused, including on recovery.
+                if routePreference != .cellularOffline || SealVPNRoutePolicy.usesBuiltInTunnel {
+                    _ = await onDemandActivator.ensureTunnel()
+                }
                 if routePreference == .cellularDeveloperService, DeviceTunnelLink.isInterfacePresent {
                     // The iPhone may advertise a new local port only after the tunnel comes up.
                     await adoptDiscoveredRemotePairingPort(reason: "无 Wi-Fi 定位：回环隧道已出现")
@@ -2225,7 +2253,24 @@ actor MinimuxerInstallChannel: InstallChannel {
         )
     }
 
+    // A connection can be re-established before staging. Once AFC starts touching
+    // the filesystem, an ambiguous error must not trigger another upload.
+    static func isStagingFileFailure(_ detail: String) -> Bool {
+        let lower = detail.lowercased()
+        if lower.contains("rwafc") || lower.contains("afcunsafestaging") { return true }
+        if lower.contains("yeet/") && !lower.contains("yeet/连接afc") { return true }
+        return lower.contains("afc(") && !lower.contains("afc(servicenotconnected)")
+            && !lower.contains("afc(optimeout)") && !lower.contains("afc(muxerror)")
+    }
+
+    private static func requireUploadCapacity(_ size: Int) throws {
+        let required = SealStorageBudget.required(expanded: 0, package: UInt64(size))
+        try SealStorageBudget.check(available: SealStorageBudget.available(at: FileManager.default.temporaryDirectory),
+                                    required: required, code: "SEAL-INSTALL-702s")
+    }
+
     static func isTerminalInstallError(_ detail: String) -> Bool {
+        if isStagingFileFailure(detail) { return true }
         let lower = detail.lowercased()
         if coordinatedInstallConflict(detail) != nil || hasInstalledIdentityConflict(detail) || isDeviceStorageExhaustion(detail)
             || lower.contains("invalidcompanionappbundleidentifier")
@@ -2268,7 +2313,6 @@ actor MinimuxerInstallChannel: InstallChannel {
             || lower.contains("afc(servicenotconnected)")
             || lower.contains("afc(optimeout)")
             || lower.contains("afc(muxerror)")
-            || (detail.contains("打开") && lower.contains("afc(internalerror)"))
             || DeviceChannelVPNDropPolicy.isVPNDrop(detail: lower)
     }
 
@@ -2456,6 +2500,7 @@ actor MinimuxerInstallChannel: InstallChannel {
         var lastError: Error?
         for attempt in 1...maxAttempts {
             try Task.checkCancellation()
+            try Self.requireUploadCapacity(ipaData.count)
             do {
                 let pushOutcome = await offThread(seconds: pushTimeout) {
                     try Minimuxer.yeetAppAfc(bundleId: bundleID, ipaBytes: ipaData)
@@ -2466,7 +2511,8 @@ actor MinimuxerInstallChannel: InstallChannel {
             } catch {
                 lastError = error
                 await noteVPNDropIfNeeded(error)
-                guard attempt < maxAttempts else { break }
+                guard !Self.isTerminalInstallError(Self.errorDetail(error)),
+                      !Self.isTimeoutInstallError(error), attempt < maxAttempts else { break }
                 if attempt == 1 {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                 } else {
@@ -2530,7 +2576,8 @@ actor MinimuxerInstallChannel: InstallChannel {
             } catch {
                 lastError = error
                 await noteVPNDropIfNeeded(error)
-                guard attempt < 3 else { break }
+                guard !Self.isTerminalInstallError(Self.errorDetail(error)),
+                      !Self.isTimeoutInstallError(error), attempt < 3 else { break }
                 // 自替换被闸门拒绝：重试只会被同一个闸门再拒一次，
                 // 且重试前的 reset 会把可能仍在跑的安装连接拆掉 —— 原样抛出。
                 if Self.isSelfReplacementBusyError(error) {
@@ -2609,6 +2656,7 @@ actor MinimuxerInstallChannel: InstallChannel {
         while true {
             try Task.checkCancellation()
             attempt += 1
+            try Self.requireUploadCapacity(ipaData.count)
             let enteredNativeSubmission = OSAllocatedUnfairLock(initialState: false)
             do {
                 try await requireReady()
@@ -3115,6 +3163,20 @@ actor MinimuxerInstallChannel: InstallChannel {
             )
         }
 
+        if isStagingFileFailure(detail) {
+            return ImportFailure(
+                title: "已停止安装",
+                reason: "请重新连接设备后再安装。",
+                recovery: "知道了",
+                code: "SEAL-INSTALL-702a",
+                condition: .unexpected,
+                action: .waitThenRetry,
+                retryDisposition: .manual,
+                operation: .install,
+                origin: .installer
+            )
+        }
+
         // 2) 免费账号设备级应用上限。只有上限词才给“卸载一个应用”的动作；
         // `ApplicationVerificationFailed` 本身并不等于上限，不能借它猜用户该卸载什么。
         if (lower.contains("maximum") || lower.contains("limit"))
@@ -3329,6 +3391,17 @@ actor MinimuxerInstallChannel: InstallChannel {
         operation: .install,
         origin: .deviceChannel
     )
+
+    private static var externalVPNRequired: ImportFailure {
+        ImportFailure(
+            title: "请开启回环 VPN",
+            reason: "请在「Seal 自动续签」中选择回环 VPN，或手动开启后重试。",
+            recovery: "开启回环 VPN 后重试",
+            code: "SEAL-VPN-011",
+            condition: .tunnelUnavailable, action: .retry, retryDisposition: .manual,
+            operation: .install, origin: .deviceChannel
+        )
+    }
 
     private static var vpnTunnelUnavailableFailure: ImportFailure {
         SealVPNRoutePolicy.unavailableFailure

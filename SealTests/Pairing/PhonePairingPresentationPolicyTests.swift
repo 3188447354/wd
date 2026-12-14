@@ -51,15 +51,35 @@ struct PhonePairingPresentationPolicyTests {
         #expect(try Data(contentsOf: identity) == corrupt)
     }
 
-    @Test
-    func onlySuggestRepairOnStableWiFiAndTunnel() {
-        for code in ["SEAL-INSTALL-706t", "SEAL-INSTALL-709", "SEAL-INSTALL-710"] {
-            #expect(PairingRecoveryHint.isCandidate(code: code, wifi: true, hasTunnel: true, sameRoute: true))
-            #expect(!PairingRecoveryHint.isCandidate(code: code, wifi: false, hasTunnel: true, sameRoute: true))
-            #expect(!PairingRecoveryHint.isCandidate(code: code, wifi: true, hasTunnel: false, sameRoute: true))
-            #expect(!PairingRecoveryHint.isCandidate(code: code, wifi: true, hasTunnel: true, sameRoute: false))
+    @Test @MainActor
+    func transientFailuresKeepVerifiedPairingAndOfferConnectionChecks() {
+        for code in ["SEAL-INSTALL-701", "SEAL-INSTALL-705", "SEAL-INSTALL-706b",
+                     "SEAL-INSTALL-706t", "SEAL-INSTALL-707", "SEAL-INSTALL-708",
+                     "SEAL-INSTALL-709", "SEAL-INSTALL-710", "SEAL-PAIR-212"] {
+            let failure = ImportFailure(title: "连接失败", reason: "", recovery: "", code: code)
+            let action = SigningDeviceRecovery(failure)
+            #expect(action?.showsConnectionDiagnostic == true)
+            for phone in [true, false] {
+                let message = action?.steps(usesPhonePairing: phone) ?? ""
+                #expect(!message.contains("重新配对"))
+                #expect(!message.contains("导入"))
+            }
+            #expect(SettingsViewModel.phonePairingStateAfterAutomaticCheck(
+                diagnosticState: .failed(failure), isPaired: true
+            ) == .idle)
         }
-        #expect(!PairingRecoveryHint.isCandidate(code: "SEAL-INSTALL-701", wifi: true, hasTunnel: true, sameRoute: true))
+        for code in ["SEAL-PAIR-211", "SEAL-INSTALL-703"] {
+            let failure = ImportFailure(title: "拒绝配对", reason: "", recovery: "", code: code)
+            #expect(SigningDeviceRecovery(failure) == .repairPairing)
+        }
+    }
+
+    @Test
+    func stagedCellularDoesNotStackLongTimeouts() {
+        #expect(RenewalExecutionPolicy.mayRetryConnection(failures: 1, elapsed: .seconds(5), stagedCellular: true))
+        #expect(!RenewalExecutionPolicy.mayRetryConnection(failures: 1, elapsed: .seconds(30), stagedCellular: true))
+        #expect(!RenewalExecutionPolicy.mayRetryConnection(failures: 2, elapsed: .seconds(8), stagedCellular: true))
+        #expect(RenewalExecutionPolicy.mayRetryConnection(failures: 2, elapsed: .seconds(30), stagedCellular: false))
     }
 
     @Test @MainActor

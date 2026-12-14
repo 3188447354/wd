@@ -61,7 +61,7 @@ struct LogViewerView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                Text("最近 20 条操作结果 · 可导出完整日志")
+                Text("本版最近 \(LogViewerPolicy.maximumVisibleEntries) 条操作结果 · 可导出完整日志")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -144,11 +144,11 @@ struct LogViewerView: View {
                 }
             }
         }
-        .alert("清空日志？", isPresented: $showClearConfirm) {
+        .alert("清空当前版本的日志？", isPresented: $showClearConfirm) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { Task { await clearLogs() } }
         } message: {
-            Text("将删除所有本地日志，此操作不可恢复。")
+            Text("日志清空后无法恢复，版本记录会保留。")
         }
         .alert(item: $exportFailure) { failure in
             Alert(

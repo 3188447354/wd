@@ -189,7 +189,8 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
         guard let applications = await InstalledAppScanner().scanAllSnapshot(
             allowPartialForRecovery: true
         ) else { return nil }
-        return applications.map { application in
+        let removed = await RecentUninstalls.shared.identifiers()
+        return applications.filter { !removed.contains($0.bundleIdentifier.lowercased()) }.map { application in
             DeviceInstalledApplicationSummary(
                 bundleIdentifier: application.bundleIdentifier,
                 displayName: application.name,

@@ -157,6 +157,7 @@ actor AppRecordRecovery {
         // LaunchServices 是本机系统清单，不依赖 Wi-Fi / LocalDevVPN。恢复只会新增已确认
         // 安装的记录，不会据此清理，因此可安全接收部分系统枚举源的结果。
         let scannedApplications: [DeviceInstalledApplicationSummary]?
+        var pairedIDs = Set<String>()
         let profileSummaries: [DeviceProvisioningProfileSummary]?
         if installationsOnly {
             scannedApplications = nil
@@ -171,6 +172,9 @@ actor AppRecordRecovery {
             async let localScan = deviceScanner.scanLocalApplications()
             async let pairedScan = deviceScanner.scanUserApplications()
             let (localApplications, pairedApplications) = await (localScan, pairedScan)
+            pairedIDs = Set((pairedApplications ?? []).map {
+                InstalledRecordRecoveryPolicy.normalizedBundleIdentifier($0.bundleIdentifier)
+            })
             scannedApplications = InstalledRecordRecoveryPolicy.mergeInstalledApplications(
                 local: localApplications,
                 paired: pairedApplications
@@ -580,7 +584,10 @@ actor AppRecordRecovery {
                 installationReceipts[key] = receipt
             }
         }
+        // 本机清单读取以后还要等图标和签名资料。期间确认的卸载不能被旧清单恢复。
+        let recentRemovals = await RecentUninstalls.shared.identifiers()
         let dismissedBundleIDs = DismissedInstalledRecordTombstones.all()
+            .union(recentRemovals.subtracting(pairedIDs))
         for application in installedApplications {
             let bundleID = InstalledRecordRecoveryPolicy.normalizedBundleIdentifier(application.bundleIdentifier)
             guard !dismissedBundleIDs.contains(bundleID),
@@ -792,18 +799,22 @@ actor AppRecordRecovery {
                   let iconPath = try? await fileStore.storeIcon(data: iconData, appID: record.id) else {
                 continue
             }
+            let original = record
             record.iconRelativePath = iconPath
             do {
-                try await appStore.save(record)
+                guard try await appStore.saveReconciled(record, ifCurrent: original) else { continue }
                 summary.iconsUpdated += 1
                 await InstalledAppRecoveryReceipt.preserveInstalled(record, fileStore: fileStore)
             } catch {
                 continue
             }
         }
+        let removedDuringIconScan = await RecentUninstalls.shared.identifiers()
+        let newlyRemoved = removedDuringIconScan.subtracting(recentRemovals)
         for draft in drafts {
             let recordID = UUID()
             let normalizedBundleID = InstalledRecordRecoveryPolicy.normalizedBundleIdentifier(draft.bundleIdentifier)
+            guard !newlyRemoved.contains(normalizedBundleID) else { continue }
             let receipt = installationReceipts[normalizedBundleID]
             var record = InstalledRecordRecoveryPolicy.makeRecord(from: draft, accountID: nil, id: recordID, receipt: receipt)
             InstalledRecordRecoveryPolicy.restoreSigningSource(
@@ -992,7 +1003,7 @@ actor AppRecordRecovery {
                 var updated = record
                 updated.iconRelativePath = iconPath
                 do {
-                    try await appStore.save(updated)
+                    guard try await appStore.saveReconciled(updated, ifCurrent: record) else { continue }
                     records[index] = updated
                     updatedCount += 1
                     continue
@@ -1024,7 +1035,7 @@ actor AppRecordRecovery {
             var updated = records[index]
             updated.iconRelativePath = iconPath
             do {
-                try await appStore.save(updated)
+                guard try await appStore.saveReconciled(updated, ifCurrent: records[index]) else { continue }
                 records[index] = updated
                 updatedCount += 1
                 await InstalledAppRecoveryReceipt.preserveInstalled(updated, fileStore: fileStore)

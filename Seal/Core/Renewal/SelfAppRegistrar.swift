@@ -85,6 +85,32 @@ actor SelfAppRegistrar {
             )
         }
 
+        // OTA 可能不留下自替换事务。只结算当前实例中唯一指向旧安装、且与
+        // 正在运行的版本及构建一致的记录。同版本重新导入仍需安装凭据。
+        if let previous = existing, previous.belongsInInstalledList,
+           previous.version != metadata.version || previous.buildNumber != metadata.buildNumber {
+            let matched = records.filter {
+                $0.replacesInstalledAppID == previous.id &&
+                $0.version == metadata.version && $0.buildNumber == metadata.buildNumber &&
+                SelfAppRecordSelection.matchesSealBundleIdentifier(metadata.bundleIdentifier, record: $0)
+            }
+            if matched.count == 1, let source = matched.first,
+               !source.ipaRelativePath.isEmpty, try await fileStore.exists(relativePath: source.ipaRelativePath) {
+                try await reconcileSealRecordFromRunningBundleIfNeeded(
+                    existing: source, metadata: metadata, accounts: accounts
+                )
+                guard var installed = try await appStore.fetchAll().first(where: { $0.id == source.id }),
+                      installed.replacesInstalledAppID == previous.id else { return }
+                installed.state = .installed
+                installed.signedArtifactStatus = .installed
+                installed.replacesInstalledAppID = nil
+                installed.installedFingerprint = installed.pendingUpdateSourceFingerprint ?? installed.installedFingerprint
+                installed.pendingUpdateSourceFingerprint = nil
+                try await appStore.commitInstalledReplacement(installed, replacing: previous.id)
+                return
+            }
+        }
+
         // 已导入、待下次安装生效的自更新源（hasPendingSelfUpdateSource）：
         // 其版本通常比当前运行中的 Bundle 新。此窗口内 App 若重启，仍运行旧版，
         // 绝不能用当前旧 metadata 覆盖这条待安装记录与文件，否则更新源丢失。
@@ -444,7 +470,11 @@ actor SelfAppRegistrar {
             let settled = try await selfReplacement.settle()
             if let existing {
                 let recordToPromote = settled.distributionSourceRelativePath == nil
-                    ? SelfAppRecordSelection.importedReplacement(for: existing, in: allRecords) ?? existing
+                    ? SelfAppRecordSelection.importedReplacement(for: existing, in: allRecords.filter {
+                        $0.version == settled.installedIdentity.version &&
+                        $0.buildNumber == settled.installedIdentity.buildNumber &&
+                        SelfAppRecordSelection.matchesSealBundleIdentifier(metadata.bundleIdentifier, record: $0)
+                    }) ?? existing
                     : existing
                 try await atomicallyApplyInstalledIdentity(
                     settled.installedIdentity,

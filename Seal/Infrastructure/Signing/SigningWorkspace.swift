@@ -6,6 +6,53 @@ import CodeSignKit
 import ZIPFoundation
 import MachO
 
+/// Check the volume that hosts this operation. Unreadable capacity is never a pass.
+enum SealStorageBudget {
+    static let reserve: UInt64 = 2 * 1024 * 1024 * 1024
+
+    static func adding(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let sum = a.addingReportingOverflow(b)
+        return sum.overflow ? .max : sum.partialValue
+    }
+
+    static func required(expanded: UInt64, package: UInt64) -> UInt64 {
+        adding(reserve, adding(expanded, package))
+    }
+
+    static func available(at url: URL) -> UInt64? {
+        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path),
+              let bytes = (attrs[.systemFreeSize] as? NSNumber)?.int64Value, bytes >= 0 else { return nil }
+        return UInt64(bytes)
+    }
+
+    static func permits(available: UInt64?, required: UInt64) -> Bool {
+        guard let available, required != .max else { return false }
+        return available >= required
+    }
+
+    static func snapshot(available: UInt64?, required: UInt64) -> String {
+        let free = available.map { "\($0 / 1_048_576) MiB" } ?? "读取失败"
+        return "可用储存空间 \(free)，含系统预留需 \(required / 1_048_576) MiB"
+    }
+
+    static func check(available: UInt64?, required: UInt64, code: String) throws {
+        guard !permits(available: available, required: required) else { return }
+        let install = code.hasPrefix("SEAL-INSTALL")
+        let unknown = available == nil
+        throw ImportFailure(
+            title: unknown ? "请检查储存空间" : "储存空间不足",
+            reason: unknown ? "请在设置中确认剩余储存空间后重试。" : "请留出至少 \((required - 1) / 1_073_741_824 + 1) GB 可用空间后重试。",
+            recovery: "设置 → 通用 → iPhone 储存空间",
+            code: code,
+            condition: unknown ? .unexpected : .deviceStorageFull,
+            action: .freeDeviceStorage,
+            retryDisposition: .manual,
+            operation: install ? .install : .sign,
+            origin: .fileStore
+        )
+    }
+}
+
 struct SigningWorkspace: Sendable {
 
     /// `prepare` 的**用途** —— 决定要不要做那些「只为让产物能装能跑」的重活（2026-09-26）。
@@ -233,11 +280,10 @@ struct SigningWorkspace: Sendable {
         // 那个字段在本仓从未被使用过，无法确认这个 ZIPFoundation 版本有没有它）。
         let ipaBytes = ((try? fileManager.attributesOfItem(atPath: ipaURL.path))?[.size] as? NSNumber)
             .map { UInt64(max(0, $0.int64Value)) } ?? 0
-        try validateFreeSpace(
-            expandedBytes: expandedBytes,
-            ipaBytes: ipaBytes,
-            at: workspaceRoot
-        )
+        let required = Self.requiredTemporarySpace(expandedBytes: expandedBytes, ipaBytes: ipaBytes)
+        let free = SealStorageBudget.available(at: workspaceRoot)
+        onProgress?("解压前：" + SealStorageBudget.snapshot(available: free, required: required))
+        try SealStorageBudget.check(available: free, required: required, code: "SEAL-SIGN-406")
         // ⚠️ **解压单独计时**（2026-09-18 真机，构建 133）：抖音的 `prepare` 整体 **118 秒**，
         // 而它内部有**四次全树遍历**（解压 / 结构改写 / 瘦身 arm64e / 归一化）
         // ⇒ 不拆开就不知道 118 秒花在哪一段，「优化大包签名」只能靠猜。
@@ -270,6 +316,10 @@ struct SigningWorkspace: Sendable {
                     onProgress: onProgress
                 )
             try Task.checkCancellation()
+            let outputBudget = SealStorageBudget.required(expanded: 0, package: purpose == .signing ? ipaBytes : 0)
+            let remaining = SealStorageBudget.available(at: workspaceRoot)
+            onProgress?("解压后：" + SealStorageBudget.snapshot(available: remaining, required: outputBudget))
+            try SealStorageBudget.check(available: remaining, required: outputBudget, code: "SEAL-SIGN-406")
             let unzipSeconds = Date().timeIntervalSince(unzipStartedAt)
 
             let payloadURL = workspaceRoot.appending(
@@ -887,42 +937,9 @@ struct SigningWorkspace: Sendable {
         return expandedSize
     }
 
-    /// 解压**之前**按「解压后」体积判可用空间（2026-09-18，2026-10-16 修正）。
-    ///
-    /// 原先只有签名服务里那道 `IPA × 4 + 200MB`，用的是**压缩**体积。它对抖音这种
-    /// 「压缩比 ≈1.9×」的包偏保守（780MB ⇒ 门槛 3.32GB，实测峰值 ≈3.0GB）；
-    /// 但**对高压缩比的包会严重低估** —— 例：100MB 压缩 → 1.5GB 解压，
-    /// 实际峰值 ≈ 100 + 1500 + 100 = 1700MB，而那道门槛只有 600MB
-    /// ⇒ 可能在**签名中途写满磁盘**，比「直接拒绝」更糟（工作区停在半成品状态）。
-    ///
-    /// 这里逐项校验 IPA 并累计解压后总量，顺手拿它判一次真实空间。
-    /// **必须排在真正解压之前**，否则就变成「解压到一半没空间」。
-    ///
-    /// ## 峰值的真实构成（2026-10-16 按真机日志修正）
-    ///
-    /// 打包时同时存在的只有三样：
-    ///   1. 解压产物 `expanded`（必须在，边读边打包）；
-    ///   2. **输出包 ≈ `ipa`**（压缩后写入）；
-    ///   3. 原包 `ipa`（在 Documents/Caches，**不在工作区内**，但同样占设备空闲空间）。
-    ///
-    /// ⇒ `expanded + ipa + ipa`。
-    ///
-    /// ⚠️ 旧实现是 `expanded + 2 × ipa + 200MB` —— **把 `ipa` 算了两遍**，
-    /// 而输出的那一份是**压缩**体积（本文件 `compressionMethod(forEntry:)` 对已压过的
-    /// 载荷用 store、其余 deflate），不是解压体积。真机证据：日志报「约需 3.2GB」，
-    /// 而实际已用约 2.3GB。
-    ///
-    /// 这个高估有真实代价：手机剩余空间介于「真实峰值」与「高估门槛」之间时，
-    /// 签名会被直接拒绝（`SEAL-SIGN-405` / `SEAL-SIGN-406`），
-    /// 用户清理到远超所需的程度才能签 —— 而免费账号常见的场景恰恰是快满的机器。
-    ///
-    /// 余量从 200MB 提到 300MB：少算的那一份 `ipa` 是压缩体积，与真实输出之间的
-    /// 偏差有界，300MB 足够覆盖元数据重写（Info.plist / 签名块）带来的膨胀。
+    // Source IPA is already on disk. Budget extraction, output, and system headroom.
     static func requiredTemporarySpace(expandedBytes: UInt64, ipaBytes: UInt64) -> UInt64 {
-        let (required, requiredOverflow) = expandedBytes.addingReportingOverflow(ipaBytes)
-        guard requiredOverflow == false else { return expandedBytes }
-        let (total, totalOverflow) = required.addingReportingOverflow(300 * 1024 * 1024)
-        return totalOverflow ? required : total
+        SealStorageBudget.required(expanded: expandedBytes, package: ipaBytes)
     }
 
     /// 按**解压后**体积估算签名这个 IPA 需要的临时空间（2026-09-18）。
@@ -952,27 +969,9 @@ struct SigningWorkspace: Sendable {
         ipaBytes: UInt64,
         at workspaceRoot: URL
     ) throws {
-        guard expandedBytes > 0 else { return }
         let total = Self.requiredTemporarySpace(expandedBytes: expandedBytes, ipaBytes: ipaBytes)
-
-        // 读不到可用空间就**放行**（宁可让后面的写入失败，也不要因为读不到属性就拒绝签名）。
-        guard let attributes = try? FileManager.default.attributesOfFileSystem(
-            forPath: workspaceRoot.path
-        ),
-        let freeBytes = (attributes[.systemFreeSize] as? NSNumber)?.int64Value,
-        freeBytes > 0,
-        UInt64(freeBytes) < total else {
-            return
-        }
-        func gigabytes(_ bytes: UInt64) -> String {
-            String(format: "%.1fGB", Double(bytes) / 1_000_000_000)
-        }
-        throw Self.signingFailure(
-            reason: "解压这个 IPA 需要约 \(gigabytes(total)) 空间（按**解压后**体积算："
-                + "解压产物 \(gigabytes(expandedBytes))，加一份压缩输出包与原包，另留 300MB 余量），"
-                + "当前剩余 \(gigabytes(UInt64(freeBytes)))。",
-            code: "SEAL-SIGN-406"
-        )
+        try SealStorageBudget.check(available: SealStorageBudget.available(at: workspaceRoot),
+                                    required: total, code: "SEAL-SIGN-406")
     }
 
     private func appExtensionURLs(in appURL: URL) throws -> [URL] {

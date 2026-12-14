@@ -4,20 +4,6 @@ import Foundation
 import UIKit
 @preconcurrency import AltSign
 
-/// This affects the recovery action only. A route failure cannot revoke a verified pairing.
-enum PairingRecoveryHint {
-    static func isCandidate(code: String, wifi: Bool, hasTunnel: Bool, sameRoute: Bool) -> Bool {
-        guard wifi, hasTunnel, sameRoute else { return false }
-        switch code {
-        case "SEAL-INSTALL-705", "SEAL-INSTALL-706b", "SEAL-INSTALL-706t",
-             "SEAL-INSTALL-708", "SEAL-INSTALL-709", "SEAL-INSTALL-710":
-            return true
-        default:
-            return false
-        }
-    }
-}
-
 enum SettingsRoute: Hashable {
     case account
     case addAccount
@@ -183,7 +169,7 @@ final class SettingsViewModel: ObservableObject {
     enum SavedDeviceConnectionCheck {
         case deferred
         case verified
-        case retryableFailure(deviceServiceUnavailable: Bool)
+        case retryableFailure
         case terminalFailure
     }
 
@@ -201,12 +187,10 @@ final class SettingsViewModel: ObservableObject {
     private var pairingCredentialsRevision = 0 {
         didSet {
             if foregroundDeviceConnection != nil { foregroundDeviceConnection = nil }
-            if suggestsPairingRecovery { suggestsPairingRecovery = false }
         }
     }
     // Foreground connection sampling is shared with the device page.
     @Published private(set) var foregroundDeviceConnection: VerifiedDeviceConnection?
-    @Published private(set) var suggestsPairingRecovery = false
     @Published private(set) var phoneTunnelStatus: PhoneTunnelStatus = .unchecked
     @Published private(set) var isCancellingPhonePairing = false
     @Published private(set) var installDiagnostics: InstallChannelDiagnostics = .empty
@@ -649,7 +633,6 @@ final class SettingsViewModel: ObservableObject {
         var nextCheck: ContinuousClock.Instant?
         var retryDelay: Int64 = 8
         var wasVerified = false
-        var deviceServiceFailedOnCurrentRoute = false
         while !Task.isCancelled {
             let (route, signature) = await DeviceTunnelLink.foregroundRouteSnapshot()
             guard !Task.isCancelled else { return }
@@ -669,14 +652,10 @@ final class SettingsViewModel: ObservableObject {
                 nextCheck = clock.now
                 retryDelay = 8
                 wasVerified = false
-                deviceServiceFailedOnCurrentRoute = false
-                if suggestsPairingRecovery { suggestsPairingRecovery = false }
             }
             if let pairing = pairingRecord,
                pairing.validationStatus == .unverified || pairing.isPaired {
                 if let connection {
-                    deviceServiceFailedOnCurrentRoute = false
-                    if suggestsPairingRecovery { suggestsPairingRecovery = false }
                     if connection.needsRecheck {
                         nextCheck = nextCheck ?? clock.now
                     } else {
@@ -711,38 +690,9 @@ final class SettingsViewModel: ObservableObject {
                             wasVerified = refreshed != nil
                             retryDelay = 8
                             nextCheck = wasVerified ? nil : clock.now
-                            deviceServiceFailedOnCurrentRoute = false
                         case .terminalFailure:
                             nextCheck = nil
-                            deviceServiceFailedOnCurrentRoute = false
-                            if suggestsPairingRecovery { suggestsPairingRecovery = false }
-                        case let .retryableFailure(deviceServiceUnavailable):
-                            let usesDesktopPairing = PhonePairingPresentationPolicy(
-                                majorOSVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-                            ).showsDesktopAssistant
-                            let latestSignature = await DeviceTunnelLink.foregroundRouteSnapshot().signature
-                            guard !Task.isCancelled else { return }
-                            let eligible = pairingRecord?.isPaired == true
-                                || (usesDesktopPairing && pairingRecord?.validationStatus == .unverified)
-                            let code: String
-                            if case let .failed(failure) = diagnosticState {
-                                code = failure.code
-                            } else {
-                                code = ""
-                            }
-                            let failedOnPairingRoute = eligible && deviceServiceUnavailable
-                                && pairingCredentialsRevision == observedCredentialsRevision
-                                && PairingRecoveryHint.isCandidate(
-                                    code: code, wifi: wifi, hasTunnel: !route.isEmpty,
-                                    sameRoute: latestSignature == signature
-                                )
-                            if failedOnPairingRoute && deviceServiceFailedOnCurrentRoute && !suggestsPairingRecovery {
-                                suggestsPairingRecovery = true
-                                recordCurrentNetworkStep("设备连接重试未通过，已提供重新配对入口", route: route)
-                            } else if !failedOnPairingRoute && suggestsPairingRecovery {
-                                suggestsPairingRecovery = false
-                            }
-                            deviceServiceFailedOnCurrentRoute = failedOnPairingRoute
+                        case .retryableFailure:
                             nextCheck = clock.now.advanced(by: .seconds(retryDelay))
                             retryDelay = min(retryDelay * 2, 30)
                         case .deferred:
@@ -860,7 +810,7 @@ final class SettingsViewModel: ObservableObject {
             if checksCellularLoopback, pairingRecord?.isPaired == true {
                 // A passive probe cannot prove the tunnel is disconnected. The actual
                 // operation has its own connection recovery and device verification.
-                return .retryableFailure(deviceServiceUnavailable: false)
+                return .retryableFailure
             }
             if isValidatingNewCredentials, Self.shouldRollbackPairing(after: failure) {
                 await finishInstallChannelCheckWithFailure(
@@ -884,7 +834,7 @@ final class SettingsViewModel: ObservableObject {
             let deviceServiceUnavailable = error is HardTimeout.TimeoutError
                 || DeviceChannelTransientPolicy.isTransientChannelFailure(error)
             if deviceServiceUnavailable || failure.code == "SEAL-PAIR-212" {
-                return .retryableFailure(deviceServiceUnavailable: deviceServiceUnavailable)
+                return .retryableFailure
             }
             return .terminalFailure
         }
@@ -3749,24 +3699,17 @@ final class SettingsViewModel: ObservableObject {
             await SealPacketTunnelController.shared.prepareForDeviceWork()
         }
         let revision = pairingCredentialsRevision
-        let checkedPath = await DeviceTunnelLink.foregroundRouteSnapshot()
         await runInstallChannelCheck(
             successMessage: "设备连接已验证", prefersCellularLoopback: useCellular
         )
         if case .ready = diagnosticState {
-            suggestsPairingRecovery = false
             phoneTunnelStatus = .ready
             foregroundDeviceConnection = await verifiedDeviceConnectionSnapshot()
             recordCurrentNetworkStep("设备连接手动检查通过")
         } else if case .failed(let failure) = diagnosticState {
             phoneTunnelStatus = .verificationFailed
-            let latestPath = await DeviceTunnelLink.foregroundRouteSnapshot()
             guard !Task.isCancelled, revision == pairingCredentialsRevision else { return nil }
             foregroundDeviceConnection = nil
-            suggestsPairingRecovery = pairingRecord?.isPaired == true && PairingRecoveryHint.isCandidate(
-                code: failure.code, wifi: hasWiFi, hasTunnel: !checkedPath.route.isEmpty,
-                sameRoute: checkedPath.signature == latestPath.signature
-            )
             recordCurrentNetworkStep("设备连接手动检查未通过（\(failure.code)）")
         } else {
             phoneTunnelStatus = .unchecked
@@ -3821,7 +3764,7 @@ final class SettingsViewModel: ObservableObject {
                 let failure = Self.failure(
                     title: "配对验证失败",
                     reason: "无法保存设备配对的验证结果。",
-                    recovery: "重新配对设备",
+                    recovery: "请稍后重新检测",
                     code: "SEAL-PAIR-206"
                 )
                 diagnosticState = .failed(failure)
@@ -3879,7 +3822,7 @@ final class SettingsViewModel: ObservableObject {
                         Self.failure(
                             title: "配对验证失败",
                             reason: "无法保存当前设备的配对验证结果。",
-                            recovery: "重新配对设备",
+                            recovery: "请稍后重新检测",
                             code: "SEAL-PAIR-207b"
                         ),
                         diagnostics: diagnostics,
@@ -3980,7 +3923,7 @@ final class SettingsViewModel: ObservableObject {
                 alertFailure = Self.failure(
                     title: "配对状态保存失败",
                     reason: "设备隧道检测失败后，配对状态没能保存到本机。",
-                    recovery: "重新配对设备后再检测",
+                    recovery: "请稍后重新检测",
                     code: "SEAL-PAIR-208b"
                 )
             }
@@ -4000,7 +3943,6 @@ final class SettingsViewModel: ObservableObject {
     }
 
     private func markPhoneConnectionVerified(_ deviceIdentifier: String) {
-        if suggestsPairingRecovery { suggestsPairingRecovery = false }
         switch phonePairingState {
         case .waitingForLocalDevVPN:
             phonePairingState = .completed

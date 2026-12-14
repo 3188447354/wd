@@ -229,7 +229,7 @@ actor SigningCoordinator {
         let token = UUID().uuidString
         var settled: [CellularRenewalItem] = []
         guard let device = await installChannel.storedDeviceIdentifier(), !device.isEmpty else {
-            throw Self.cellularRenewalFailure("请先完成这台设备的配对。")
+            throw Self.cellularRenewalFailure("请到「我的」→「设备」检查配对状态后重试。")
         }
         let previousToken = (try? readLegacyCellularBatch())?.token
         let apps = try await appStore.fetchAll()
@@ -421,7 +421,7 @@ actor SigningCoordinator {
         try await acquireCellularMutation()
         defer { cellularMutationInFlight = false }
         guard let device = await installChannel.storedDeviceIdentifier(), !device.isEmpty else {
-            throw Self.cellularRenewalFailure("请先完成这台设备的配对。")
+            throw Self.cellularRenewalFailure("请到「我的」→「设备」检查配对状态后重试。")
         }
         guard stagedCellularRestorationToken() == nil else {
             throw Self.cellularRenewalFailure("请先恢复上次续签关闭的蜂窝数据。")
@@ -1302,6 +1302,9 @@ actor SigningCoordinator {
     ) async throws -> AppRecord? {
         for attempt in 1...SignRecordReadinessPolicy.maxAttempts {
             if let record = try await appStore.fetchAll().first(where: { $0.id == appID }) {
+                if record.isSeal && !record.isStandaloneSealCopy {
+                    try SealReplacementVersion.validate(record.version, installedRenewal: record.belongsInInstalledList)
+                }
                 return record
             }
             guard SignRecordReadinessPolicy.shouldRecheck(afterAttempt: attempt) else {
@@ -1348,6 +1351,7 @@ actor SigningCoordinator {
         signingNetworkRoute: OperationNetworkRoute? = nil,
         prefetchedRenewalProfile: PreparedRenewalProfile? = nil,
         pauseCellularForInstallation: (@Sendable () async -> Bool)? = nil,
+        connectWiFiVPN: (@Sendable () async -> Bool)? = nil,
         onCellularInstallationFinished: @Sendable () async -> Void = {},
         // 阶段信号**自带主体**（见 `SigningStageUpdate`）：证书轮换子流程推进的是
         // **另一个** App 的阶段，调用方不能假定它等于会话主体。
@@ -1647,7 +1651,7 @@ actor SigningCoordinator {
         if let deferredDevice {
             connectPrepared = {
                 try await self.connectPreparedAppleIDInstallation(
-                    deferredDevice, pauseCellular: pauseCellularForInstallation
+                    deferredDevice, pauseCellular: pauseCellularForInstallation, connectWiFiVPN: connectWiFiVPN
                 )
             }
         } else {
@@ -1665,15 +1669,15 @@ actor SigningCoordinator {
                 deviceIdentifier = deferredDevice
             } else if installAfterSigning {
                 await progress(.init(stage: .waitingForChannel, subject: signingSubject))
-                deviceIdentifier = try await startInstallChannelInCurrentRound()
+                deviceIdentifier = try await startInstallChannelInCurrentRound(connectWiFiVPN: connectWiFiVPN)
             } else if let storedDeviceIdentifier = await installChannel.storedDeviceIdentifier(),
                       !storedDeviceIdentifier.isEmpty {
                 deviceIdentifier = storedDeviceIdentifier
             } else {
                 throw Self.failure(
-                    reason: "签名前需要先完成一次设备配对，以便按设备生成描述文件。",
-                    recovery: "先完成设备配对后重试",
-                    code: "SEAL-PAIR-211"
+                    reason: "请到「我的」→「设备」检查配对状态。",
+                    recovery: "检查设备连接",
+                    code: "SEAL-PAIR-203b"
                 )
             }
             if deferredDevice == nil && installAfterSigning {
@@ -2216,7 +2220,7 @@ actor SigningCoordinator {
             }
             if didPersistNewSignedArtifact || reported.code.hasPrefix("SEAL-INSTALL-") {
                 app.state = originalState == .installed ? .installed : .signed
-                app.signedArtifactStatus = ["SEAL-CELL-SIGN-001", "SEAL-CELL-SIGN-002"].contains(reported.code)
+                app.signedArtifactStatus = ["SEAL-CELL-SIGN-001", "SEAL-CELL-SIGN-002", "SEAL-VPN-011"].contains(reported.code)
                     ? .available : .installFailed
                 app.lastInstallFailureCode = reported.code
                 app.lastInstallFailureReason = reported.reason
@@ -3693,7 +3697,8 @@ actor SigningCoordinator {
 
     private func connectPreparedAppleIDInstallation(
         _ deviceIdentifier: String,
-        pauseCellular: (@Sendable () async -> Bool)?
+        pauseCellular: (@Sendable () async -> Bool)?,
+        connectWiFiVPN: (@Sendable () async -> Bool)? = nil
     ) async throws -> OperationNetworkRoute? {
         let cellularOnly: Bool? = if pauseCellular != nil {
             try? await RequiresCellularRenewalIntent.resolveNetwork()
@@ -3709,11 +3714,11 @@ actor SigningCoordinator {
                 route = .cellular
             } catch let failure as ImportFailure where failure.code == "SEAL-CELL-SIGN-002" {
                 guard await DeviceTunnelLink.hasUsableWiFi() else { throw failure }
-                connectedDevice = try await startInstallChannelInCurrentRound()
+                connectedDevice = try await startInstallChannelInCurrentRound(connectWiFiVPN: connectWiFiVPN)
                 route = .wifi
             }
         } else {
-            connectedDevice = try await startInstallChannelInCurrentRound()
+            connectedDevice = try await startInstallChannelInCurrentRound(connectWiFiVPN: connectWiFiVPN)
             route = cellularOnly == false ? .wifi : nil
         }
         guard connectedDevice.caseInsensitiveCompare(deviceIdentifier) == .orderedSame else {
@@ -3730,7 +3735,7 @@ actor SigningCoordinator {
             throw ImportFailure(
                 title: "无法切换蜂窝网络",
                 reason: "快捷指令没有完成蜂窝网络切换。",
-                recovery: "添加「Seal 自动续签」后重试安装。",
+                recovery: "重新添加「Seal 自动续签」，选择回环 VPN 后重试安装。",
                 code: "SEAL-CELL-SIGN-002",
                 condition: .tunnelUnavailable,
                 action: .reinstallFromSignedArtifact,
@@ -3743,7 +3748,8 @@ actor SigningCoordinator {
     }
 
     private func startInstallChannelInCurrentRound(
-        stagedCellular: Bool = false, after initialError: Error? = nil
+        stagedCellular: Bool = false, after initialError: Error? = nil,
+        connectWiFiVPN: (@Sendable () async -> Bool)? = nil
     ) async throws -> String {
         var attempt = initialError == nil ? 0 : 1
         var recoveryError = initialError
@@ -3761,13 +3767,28 @@ actor SigningCoordinator {
                 return if stagedCellular {
                     try await installChannel.startForCellularInstallation(briefly: false)
                 } else {
-                    try await installChannel.start()
+                    try await DeviceConnectionLogContext.$handlesExternalVPN.withValue(connectWiFiVPN != nil) {
+                        try await installChannel.start()
+                    }
                 }
             } catch {
+                if !stagedCellular, (error as? ImportFailure)?.code == "SEAL-VPN-011",
+                   let connectWiFiVPN {
+                    try Task.checkCancellation()
+                    let ready = await connectWiFiVPN()
+                    try Task.checkCancellation()
+                    guard ready else { throw error }
+                    // One new handshake, never relaunch the shortcut in this loop.
+                    return try await DeviceConnectionLogContext.$handlesExternalVPN.withValue(true) {
+                        try await installChannel.startForLocalInstallation()
+                    }
+                }
                 let mayRetry = DeviceChannelTransientPolicy.isTransientChannelFailure(error)
                     || (recoveryError != nil && error is HardTimeout.TimeoutError)
                 guard mayRetry,
-                      RenewalExecutionPolicy.mayRetry(failures: attempt + 1, elapsed: retryStart.duration(to: .now)),
+                      RenewalExecutionPolicy.mayRetryConnection(
+                          failures: attempt + 1, elapsed: retryStart.duration(to: .now), stagedCellular: stagedCellular
+                      ),
                       await Self.canContinueCurrentRound() else { throw error }
                 // Retain the original reset reason if a shared recovery times out.
                 if !(error is HardTimeout.TimeoutError) { recoveryError = error }
@@ -3786,6 +3807,7 @@ actor SigningCoordinator {
         appID: UUID,
         showsConnectionStage: Bool = true,
         pauseCellularForInstallation: (@Sendable () async -> Bool)? = nil,
+        connectWiFiVPN: (@Sendable () async -> Bool)? = nil,
         usesCellularLoopback: Bool = false,
         expectedArtifactSHA256: String? = nil,
         resumingAttempt: InstallRecoveryJournalEntry? = nil,
@@ -3913,6 +3935,12 @@ actor SigningCoordinator {
                 throw ImportFailure(title: "安装前验证失败", reason: "签名包不是有效的 IPA。",
                                     recovery: "重新签名后再安装", code: "SEAL-INSTALL-721")
             }
+            let packageSize = try ipaURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            guard let packageSize, packageSize > 0 else {
+                throw ImportFailure(title: "安装前验证失败", reason: "请重新签名后安装。",
+                                    recovery: "重新签名", code: "SEAL-INSTALL-721")
+            }
+            try await checkInstallStorage(archive, packageBytes: UInt64(packageSize))
             // Older records may lack the expiry. Read it for the install receipt
             // when possible, but leave profile authorization to iOS.
             let expirationDate = recordedExpirationDate ?? validationApp.effectiveSigningExpirationDate
@@ -3934,6 +3962,10 @@ actor SigningCoordinator {
             guard let info = SignedArtifactBundleIDReader.mainInfoDictionary(in: archive),
                   let build = info["CFBundleVersion"] as? String else {
                 throw SealLocalOTAInstaller.failure("签名包缺少构建号。")
+            }
+            if Bundle.main.bundleIdentifier?.caseInsensitiveCompare(bundleIdentifier) == .orderedSame {
+                try SealReplacementVersion.validate(info["CFBundleShortVersionString"] as? String,
+                                                    installedRenewal: app.belongsInInstalledList)
             }
             let handoff: SealLocalOTAInstaller.Handoff?
             let publicURL: URL?
@@ -4084,7 +4116,7 @@ actor SigningCoordinator {
         } else if let resumingAttempt {
             try await startNativeRecoveryChannel(resumingAttempt)
         } else {
-            try await startInstallChannelInCurrentRound(stagedCellular: usesCellularLoopback)
+            try await startInstallChannelInCurrentRound(stagedCellular: usesCellularLoopback, connectWiFiVPN: connectWiFiVPN)
         }
         // 三入口共用校验：**逐个 target** 核对（主程序 + 每个扩展）。
         // 此前这里只查主 target，于是「主 profile 有效、扩展 profile 已过期」的包
@@ -4882,6 +4914,16 @@ actor SigningCoordinator {
         return nil
     }
 
+    private func checkInstallStorage(_ archive: Archive, packageBytes: UInt64) async throws {
+        let expanded = archive.reduce(UInt64(0)) { SealStorageBudget.adding($0, $1.uncompressedSize) }
+        let required = SealStorageBudget.required(expanded: expanded, package: packageBytes)
+        let free = SealStorageBudget.available(at: FileManager.default.temporaryDirectory)
+        try? await logStore?.append(category: .installation,
+            level: SealStorageBudget.permits(available: free, required: required) ? .info : .warning,
+            message: "安装前：" + SealStorageBudget.snapshot(available: free, required: required))
+        try SealStorageBudget.check(available: free, required: required, code: "SEAL-INSTALL-702s")
+    }
+
     private func installSignedIPA(
         app: AppRecord,
         signedPath: String,
@@ -4945,12 +4987,17 @@ actor SigningCoordinator {
             )
         }
 
+        try await checkInstallStorage(sharedArchive, packageBytes: UInt64(signedData.count))
         // 对齐官方 idevice：安装/校验以「成品包内 Info.plist 的真实 Bundle ID」为准，
         // 外部计算值仅在包内回读失败时回退，消除暂存路径 / ClientOptions / 包内 ID 不一致。
         let mainInfoDictionary = SignedArtifactBundleIDReader.mainInfoDictionary(in: sharedArchive)
         let packageBundleIdentifier = mainInfoDictionary?["CFBundleIdentifier"] as? String
         let effectiveBundleID = packageBundleIdentifier.flatMap { $0.isEmpty ? nil : $0 }
             ?? bundleIdentifier
+        if Bundle.main.bundleIdentifier?.caseInsensitiveCompare(effectiveBundleID) == .orderedSame {
+            try SealReplacementVersion.validate(mainInfoDictionary?["CFBundleShortVersionString"] as? String,
+                                                installedRenewal: app.belongsInInstalledList)
+        }
         let installedAppMarkerVersion = mainInfoDictionary.flatMap {
             SealInstalledAppMarker.markerVersion(in: $0, for: effectiveBundleID)
         }

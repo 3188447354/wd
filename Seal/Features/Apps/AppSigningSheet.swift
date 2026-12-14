@@ -612,7 +612,7 @@ struct AppSigningSheet: View {
             signed.usesImportedSigningCertificate
                 ? ImportedSigningCertificate.matching(signed, in: selectableCertificates) : nil
         } else { importedCertificate }
-        if loadedCredentials && (certificateReadFailed || (importedCertificates.isEmpty && ImportedSigningCertificate.previouslyHadCertificates)) {
+        if loadedCredentials && selectableAccounts.isEmpty && (certificateReadFailed || (importedCertificates.isEmpty && ImportedSigningCertificate.previouslyHadCertificates)) {
             Button {
                 viewModel.openSettings(route: .certificates)
                 dismiss()
@@ -1103,7 +1103,8 @@ struct AppSigningSheet: View {
     }
 
     private var usesLockedCertificate: Bool {
-        if hasManuallySelectedCredential { return false }
+        // 新导入的普通 IPA 只看本次选择，旧证书标记不能限制 Apple ID。
+        if isNewImport || hasManuallySelectedCredential { return false }
         if isPendingInstall && workingApp.signedArtifactUsesImportedCertificate { return true }
         return previousSigningRecord?.usesImportedSigningCertificate ?? workingApp.usesImportedSigningCertificate
     }
@@ -1115,7 +1116,8 @@ struct AppSigningSheet: View {
     }
 
     private var selectableAccounts: [AppleAccountRecord] {
-        if isRenewal || (usesLockedCertificate && !isPendingUpdate) { return [] }
+        if isRenewal { return [] }
+        if workingApp.isSeal && usesLockedCertificate && !isPendingUpdate { return [] }
         if let team = updateSigningTeamID, !team.isEmpty {
             return viewModel.verifiedAccounts.filter { $0.teamID.caseInsensitiveCompare(team) == .orderedSame }
         }
@@ -1142,6 +1144,7 @@ struct AppSigningSheet: View {
         if isPendingInstall, workingApp.signedArtifactUsesImportedCertificate {
             let signed = SignedArtifactSnapshot.installationValidationRecord(from: workingApp)
             selectedCertificateID = ImportedSigningCertificate.matching(signed, in: selectableCertificates)?.id
+            // 已签名成品仍可直接安装。需要重签时允许手动切换到 Apple ID。
             selectedAccountID = nil
         } else if let previous = previousSigningRecord {
             let certificate = previous.accountID == nil

@@ -88,6 +88,11 @@ struct AppContainer {
             )
             try CompleteFileProtector().protect(sealDirectory)
 
+            // 先按运行构建切换日志。即使数据库初始化失败，也能保留本次启动的版本。
+            let logStore = SealLogStore(
+                fileURL: sealDirectory.appending(path: AppConfiguration.Paths.sealLogFile),
+                launchBuildLabel: SealLogTextFormatter.currentBuildLabel
+            )
             let appStore = try Self.makeAppStore(in: sealDirectory)
             let fileStore = try AppFileStore.live()
             let certificateRecoveryJournal = CertificateRecoveryJournalStore(
@@ -111,9 +116,6 @@ struct AppContainer {
             // logStore 必须先于 anisetteProvider / installChannel 构造：
             // anisette 链路与安装链路（尤其自替换）现在都会写全量操作日志。
             // 在这之前它一行日志都没有 —— 真机卡住时只剩「签名产物核验通过」然后一片空白。
-            let logStore = SealLogStore(
-                fileURL: sealDirectory.appending(path: AppConfiguration.Paths.sealLogFile)
-            )
             Task {
                 await appStore.configureWidgetLogging(logStore)
                 await appStore.scheduleWidgetRefresh()
@@ -165,7 +167,7 @@ struct AppContainer {
                 runningSealUsesDistributionCertificate: ProvisioningProfileReader.runningSealDistribution != nil
             )
             // 启动即创建/更新 Documents/Seal-log.txt，让文件 App 中的 Seal 目录始终可见。
-            // flush 会先加载已有日志，不会因本次镜像而清空历史。
+            // 同一构建先加载本版已有日志，再更新可导出的副本。
             Task { await logStore.flush() }
             // 自替换事务与旧版 handoff 共用同一文件路径；新事务存取器在读取时
             // 自动把遗留 handoff 记录迁移成事务，无需保留旧存取器实例。

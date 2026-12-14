@@ -100,7 +100,7 @@ extension View {
 }
 
 enum SealPairingGuide {
-    static let connectionRequirements = "开始前，请连接 Wi‑Fi 并开启回环工具。"
+    static let connectionRequirements = "首次配对请连接 Wi‑Fi 并开启回环工具。"
 
     static let computerSteps = [
         "用数据线连接 iPhone 和电脑，解锁手机。出现「信任此电脑」时点「信任」。",
@@ -155,7 +155,7 @@ enum SigningGuideCatalog {
         "在「连接」和「断开」两处选同一个回环 VPN。",
         "解锁手机，运行一次，按提示允许访问「设置」。"
     ], answers: [
-        .init("续签后想保留 VPN？", "关掉指令顶部的「续签成功后自动断开 VPN」。默认开启，全部成功后才会断开。"),
+        .init("签名或续签后想保留 VPN？", "关掉指令顶部的「签名或续签成功后自动断开 VPN」。默认开启，确认安装成功或全部续签成功后才会断开。"),
         .init("只有蜂窝网络？", "指令会暂时关闭蜂窝数据。中途停止后，记得检查蜂窝数据是否已恢复。")
     ], keywords: "捷径 自动断开VPN 回环工具", addsShortcut: true)
 
@@ -248,7 +248,14 @@ enum SigningGuideCatalog {
                     "添加时，点「添加插件」或「添加」，选择插件文件。",
                     "移除时，点「选择」，勾选插件后点「移除」。",
                     "点「保存」，再点「签名并安装」。"
-                ], keywords: "注入插件 删除插件 dylib deb")
+                ], keywords: "注入插件 删除插件 dylib deb"),
+                .init("提取插件", [
+                    "在「待安装」点开未签名的应用，点「插件」。",
+                    "长按一个插件，点「提取」。批量提取时，点「选择」，勾选多个插件后点「提取」。",
+                    "在分享菜单中点「存储到“文件”」，或分享到其他应用。"
+                ], answers: [
+                    .init("已安装的应用怎么提取？", "用付费证书签名的应用，如果还保留着原始 IPA，可在「已安装」点开应用，点「重新签名」→「插件」。提取后无需重新签名。")
+                ], keywords: "导出插件 批量提取 保存插件 dylib framework bundle zip")
             ]),
             .init("续签与自动化", [
                 .init("手动续签", answers: [
@@ -297,9 +304,9 @@ enum SigningGuideCatalog {
                     "点「重新验证 Apple ID」，按提示完成验证。"
                 ], keywords: "去验证 双重认证 验证码"),
                 .init("已配对却连不上设备", [
-                    "连接 Wi-Fi，重新连接回环 VPN。",
-                    "回到「我的」→「设备」，检查「回环隧道」。",
-                    "仍然连不上，点「重新配对」，按提示操作。"
+                    "配对成功后，可用蜂窝数据签名和续签。",
+                    "重新连接回环 VPN，回到应用页重试。",
+                    "仅在设备页提示「需要重新配对」时重新配对。"
                 ], keywords: "无法连接设备 配对失败 超时"),
                 .init("签名或续签失败", answers: [
                     .init("提示 Bundle ID 冲突", "要多开就换一个 Bundle ID。要更新原应用就选覆盖安装。"),

@@ -210,3 +210,74 @@ struct ShortcutVPNRunTests {
         #expect(!approved(3, 3, 0, 0, 1))
     }
 }
+
+struct InstallationVPNRunTests {
+    @Test
+    func anEarlyReturnPreventsALateDisconnect() {
+        let id = UUID(), app = UUID()
+        var run = InstallationVPNRun(id: id, appID: app, path: .wifi)
+        run.markReturned()
+        run.finish(app: app, installed: true, cancelled: false)
+        #expect(run.verified == false)
+        let decision = run.consume(request: id, mode: "disconnect", ticket: "install-connect")
+        #expect(!decision)
+    }
+
+    @Test
+    func eachInstallChecksTheSwitchExactlyOnce() {
+        for mode in ["disconnect", "keep"] {
+            let id = UUID(), app = UUID()
+            var run = InstallationVPNRun(id: id, appID: app, path: .cellular)
+            run.finish(app: app, installed: true, cancelled: false)
+            let stale = run.consume(request: UUID(), mode: mode, ticket: "install-connect")
+            let first = run.consume(request: id, mode: mode, ticket: "install-connect")
+            let second = run.consume(request: id, mode: "disconnect", ticket: "install-connect")
+            #expect(!stale)
+            #expect(first == (mode == "disconnect"))
+            #expect(!second)
+        }
+    }
+
+    @Test
+    func onlyVerifiedCurrentInstallMayDisconnect() {
+        for path in [InstallationVPNRun.Path.wifi, .cellular] {
+            let id = UUID(), app = UUID()
+            var run = InstallationVPNRun(id: id, appID: app, path: path)
+            run.finish(app: UUID(), installed: true, cancelled: false)
+            #expect(run.verified == nil)
+            #expect(!run.shouldDisconnect(request: id, mode: "disconnect", ticket: "install-connect"))
+            run.finish(app: app, installed: true, cancelled: false)
+            for ticket in ["install-connect", "install-keep"] {
+                #expect(run.shouldDisconnect(request: id, mode: "disconnect", ticket: ticket))
+                #expect(!run.shouldDisconnect(request: id, mode: "keep", ticket: ticket))
+                #expect(!run.shouldDisconnect(request: id, mode: "", ticket: ticket))
+                #expect(!run.shouldDisconnect(request: UUID(), mode: "disconnect", ticket: ticket))
+            }
+            for ticket in ["install-internal", "install-cleanup", ""] {
+                #expect(!run.shouldDisconnect(request: id, mode: "disconnect", ticket: ticket))
+            }
+        }
+    }
+
+    @Test
+    func failedOrCancelledInstallCannotBeOverriddenByLateSuccess() {
+        for cancelled in [true, false] {
+            let id = UUID(), app = UUID()
+            var run = InstallationVPNRun(id: id, appID: app, path: .cellular)
+            run.finish(app: app, installed: cancelled, cancelled: cancelled)
+            run.finish(app: app, installed: true, cancelled: false)
+            #expect(run.verified == false)
+            #expect(!run.shouldDisconnect(request: id, mode: "disconnect", ticket: "install-connect"))
+        }
+    }
+
+    @Test
+    func previouslyConnectedWiFiUsesOnlyItsOwnCleanupTicket() {
+        let id = UUID(), app = UUID()
+        var run = InstallationVPNRun(id: id, appID: app, path: .cleanup)
+        run.finish(app: app, installed: true, cancelled: false)
+        #expect(run.shouldDisconnect(request: id, mode: "disconnect", ticket: "install-cleanup"))
+        #expect(!run.shouldDisconnect(request: id, mode: "keep", ticket: "install-cleanup"))
+        #expect(!run.shouldDisconnect(request: id, mode: "disconnect", ticket: "install-connect"))
+    }
+}

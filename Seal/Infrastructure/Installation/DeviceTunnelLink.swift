@@ -190,7 +190,13 @@ enum DeviceTunnelLink {
             guard let available else { return "待检测" }
             return available ? "已连接" : "未连接"
         }
-        let tunnelStatus = route.isEmpty ? "未检测到接口" : "已检测到接口"
+        let hasCandidate = route.split(separator: ";").contains { record in
+            let fields = record.split(separator: "|", omittingEmptySubsequences: false)
+            guard fields.count == 4 else { return false }
+            return fields[1] != "-" || !fields[3].isEmpty ||
+                fields[2].split(separator: ",").contains { !$0.lowercased().hasPrefix("fe80:") }
+        }
+        let tunnelStatus = hasCandidate ? "检测到候选地址" : "未检测到有效地址"
         let interfaces = route.split(separator: ";").map { record in
             let fields = record.split(separator: "|", omittingEmptySubsequences: false)
             guard fields.count == 4 else { return String(record) }
@@ -222,6 +228,15 @@ enum DeviceTunnelLink {
         return active.map { record in
             "\(record.name)(对端 \(record.peer ?? "未公布"))"
         }.joined(separator: ", ")
+    }
+
+    // A 10.7.x.x address by itself can belong to an unrelated VPN.
+    static func hasStandardLoopbackRoute() async -> Bool {
+        await Task.detached(priority: .utility) {
+            records(includingRoutes: true).contains {
+                $0.peers.contains("10.7.0.1") || $0.routedPeers.contains("10.7.0.1")
+            }
+        }.value
     }
 
     /// 返回某个候选地址对应的隧道接口，供路由日志定位地址来自哪条 utun。

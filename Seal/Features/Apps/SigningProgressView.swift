@@ -16,6 +16,7 @@ struct SigningProgressView: View {
     /// 再由 Seal 触发系统级回主屏，避免「静止数秒后瞬间消失」被误读成闪退。
     @State private var isReturningHome = false
     @State private var isCertificatePickerPresented = false
+    @State private var addingRenewalShortcut = false
     @State private var deviceRecovery: SigningDeviceRecovery?
     @State private var verifiedDeviceRecovery: VerifiedRecovery?
     @State private var isCheckingRecoveryRetry = false
@@ -51,7 +52,7 @@ struct SigningProgressView: View {
                 if let session,
                    case .failed(let failure) = session.status,
                    CertificateRequestFailurePolicy.recoveryEligibleCodes.contains(failure.code)
-                    || offersPublicInstall(failure) {
+                    || needsShortcutSetup(failure) || offersPublicInstall(failure) {
                     EmptyView()
                 } else if let session {
                     signingRuntimeCard(session)
@@ -80,6 +81,9 @@ struct SigningProgressView: View {
         .task(id: scenePhase == .active ? verifiedDeviceRecovery : nil) {
             guard scenePhase == .active, let verifiedDeviceRecovery else { return }
             await monitorDeviceRecovery(verifiedDeviceRecovery)
+        }
+        .sheet(isPresented: $addingRenewalShortcut) {
+            AutomaticRenewalShortcutImportView()
         }
         .sheet(isPresented: $isCertificatePickerPresented) {
             if let session {
@@ -582,7 +586,24 @@ struct SigningProgressView: View {
                 .sealPrimaryAction(cornerRadius: 14)
 
         case .failed(let failure):
-            if offersPublicInstall(failure), let session {
+            if needsShortcutSetup(failure) {
+                Button("添加「Seal 自动续签」") { addingRenewalShortcut = true }
+                    .sealPrimaryAction(cornerRadius: 14)
+                Button("重试") {
+                    Task {
+                        guard let session, case .failed(let current) = session.status,
+                              current.id == failure.id else { return }
+                        let reuse = await viewModel.hasReusableSignedPackage(for: session)
+                        guard viewModel.signingSession?.id == session.id else { return }
+                        if reuse || session.isInstallationOnly {
+                            await viewModel.retryInstallationForCurrentSigningSession(expectedSessionID: session.id)
+                        } else {
+                            viewModel.retrySigning()
+                        }
+                    }
+                }
+                .sealOutlineAction(cornerRadius: 14)
+            } else if offersPublicInstall(failure), let session {
                 Button(session.usesPublicOTA ? "重试公网安装" : "改用公网安装") {
                     showsPublicInstallConsent = true
                 }
@@ -877,6 +898,10 @@ struct SigningProgressView: View {
         if session?.stageDetail == SealPublicOTAInstaller.uploadStage {
             return SealPublicOTAInstaller.uploadStage
         }
+        if stage == .waitingForChannel, let detail = session?.stageDetail,
+           detail == SigningStageUpdate.connectingWiFiLoopback || detail == SigningStageUpdate.verifyingWiFiDevice {
+            return detail
+        }
         if let title = installationHandoffTitle(for: stage) { return title }
         if session?.isInstallationOnly == true, stage == .preparingBundle {
             return "正在校验签名包"
@@ -956,7 +981,9 @@ struct SigningProgressView: View {
         if isCertificateFailure(failure) { return retryOperationTitle }
         if isAppIDLimitFailure(failure) { return "知道了" }
         if isAppIDFailure(failure) || failure.code.hasPrefix("SEAL-BUNDLE-") { return "返回修改" }
-        if isPairingFailure(failure) { return "重新配对设备" }
+        if isPairingFailure(failure) {
+            return SigningDeviceRecovery(failure) == .repairPairing ? "重新配对设备" : "检查设备连接"
+        }
         return retryOperationTitle
     }
 
@@ -1080,7 +1107,17 @@ struct SigningProgressView: View {
         failure.userMessage
     }
 
+    private func needsShortcutSetup(_ failure: ImportFailure) -> Bool {
+        failure.code == "SEAL-VPN-011" || failure.code == "SEAL-CELL-SIGN-002"
+    }
+
     private func operationRecoverySteps(_ failure: ImportFailure) -> String? {
+        if needsShortcutSetup(failure) {
+            if SealVPNRoutePolicy.usesBuiltInTunnel {
+                return "在「我的」→「设备」确认内置回环已连接。添加或替换「Seal 自动续签」，按提示允许访问「设置」后重试。"
+            }
+            return "添加或替换「Seal 自动续签」。点指令右上角的「…」，在「连接」和「断开」两处选同一个回环 VPN，再返回重试。"
+        }
         if failure.isTwoFactorInterruption {
             return "到「我的」重新验证当前 Apple ID，返回后继续签名"
         }
@@ -1183,9 +1220,7 @@ struct SigningProgressView: View {
         failure.code == "SEAL-APPID-301" || failure.code == "SEAL-APPID-304"
     }
 
-    /// 配对族。`SEAL-INSTALL-703` / `707` 用的是 `SEAL-INSTALL-` 前缀，
-    /// 但它们的 recovery 文案是「重新配对 / 重新连接手机并完成配对后重试」
-    /// ⇒ 必须给「重新配对设备」按钮，而不是落到 `isInstallChannelFailure` 的「重新安装」。
+    /// 配对页面也处理连接检查。只有明确的配对拒绝才显示重新配对。
     private func isPairingFailure(_ failure: ImportFailure) -> Bool {
         failure.code.hasPrefix("SEAL-PAIR-")
             || InstallFailureActionPolicy.pairingCodes.contains(failure.code)
@@ -1278,9 +1313,7 @@ enum SigningDeviceRecovery: String, Identifiable {
         case .checkLoopback:
             "设备页 → 检查回环 → 重试连接"
         case .checkConnection:
-            usesPhonePairing
-                ? "设备页 → 重新检测，仍无法连接请重新配对"
-                : "设备页 → 重新检测，仍无法连接请重新导入配对文件"
+            "检查回环 VPN → 设备页 → 重新检测"
         }
     }
 

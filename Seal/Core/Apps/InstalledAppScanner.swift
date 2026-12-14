@@ -50,12 +50,41 @@ final class InstalledAppScanner: Sendable {
             var identifiers = Set<String>()
             for list in lists {
                 for proxy in list {
+                    guard !Self.isUninstalled(proxy) else { continue }
                     if let id = InstalledAppRefreshProbePolicy.normalizedBundleIdentifier(
                         Self.stringValue("bundleIdentifier", on: proxy)
                     ) { identifiers.insert(id) }
                 }
             }
             return identifiers.isEmpty ? nil : identifiers
+        }.value
+    }
+
+    /// 两个本机视图均能看到当前 Seal 时才核对缺失项。保留卸载保留数据的占位应用。
+    func confirmedMissingApplications(_ ids: [String], firstSnapshot: Set<String>) async -> Set<String> {
+        guard !ids.isEmpty, let control = Bundle.main.bundleIdentifier,
+              firstSnapshot.contains(control.lowercased()) else { return [] }
+        return await Task.detached(priority: .utility) { () -> Set<String> in
+            guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+                  let workspace = type.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject,
+                  let lists = Self.installedApplicationProxyLists(from: workspace), lists.count == 2 else { return [] }
+            let snapshots = lists.map { list in
+                Set(list.compactMap { proxy -> String? in
+                    guard !Self.isUninstalled(proxy) else { return nil }
+                    return InstalledAppRefreshProbePolicy.normalizedBundleIdentifier(
+                        Self.stringValue("bundleIdentifier", on: proxy)
+                    )
+                })
+            }
+            guard snapshots.allSatisfy({ $0.count > 1 && $0.contains(control.lowercased()) }) else { return [] }
+            return Set(ids.filter { id in
+                guard !firstSnapshot.contains(id.lowercased()),
+                      snapshots.allSatisfy({ !$0.contains(id.lowercased()) }) else { return false }
+                if let proxy = Self.applicationProxy(for: id) {
+                    return Self.isUninstalled(proxy)
+                }
+                return !SealInstalledAppMarker.isDeclared(for: id)
+            })
         }.value
     }
 
@@ -151,7 +180,8 @@ final class InstalledAppScanner: Sendable {
         // the compatibility selector is not silently omitted.
         for applications in appLists {
             for application in applications {
-                guard let bundleIdentifier = application.value(forKey: "bundleIdentifier") as? String else {
+                guard !isUninstalled(application),
+                      let bundleIdentifier = application.value(forKey: "bundleIdentifier") as? String else {
                     continue
                 }
                 let normalized = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -250,6 +280,11 @@ final class InstalledAppScanner: Sendable {
         let selector = NSSelectorFromString("infoDictionary")
         guard application.responds(to: selector) else { return nil }
         return application.perform(selector)?.takeUnretainedValue() as? [String: Any]
+    }
+
+    private static func isUninstalled(_ proxy: NSObject) -> Bool {
+        guard booleanValue("isInstalled", on: proxy) == false else { return false }
+        return booleanValue("isPlaceholder", on: proxy) == false
     }
 
     private static func applicationProxy(for bundleIdentifier: String) -> NSObject? {

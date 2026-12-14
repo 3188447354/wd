@@ -286,7 +286,6 @@ struct PairingSettingsView: View {
            [.fileUnreadable, .deviceMismatch, .credentialsRejected].contains(status) {
             return .repair
         }
-        if shouldSuggestPairingRecovery { return .repair }
         if case .failed(let failure) = viewModel.diagnosticState, failure.action == .repairPairing {
             return .repair
         }
@@ -488,12 +487,6 @@ struct PairingSettingsView: View {
                 } else {
                     acquisitionGuide
                     pairingFileImportButton(isPrimary: true)
-                }
-                if shouldSuggestPairingRecovery, !phoneHostIsActive,
-                   viewModel.phonePairingState != .savingCredentials, !viewModel.isImportingPairingFile {
-                    Button("再检查一次连接") { manualCheckRequest = UUID() }
-                        .sealOutlineAction(cornerRadius: 12)
-                        .disabled(isCheckingConnection)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -847,9 +840,6 @@ struct PairingSettingsView: View {
         let isSaving = viewModel.phonePairingState == .savingCredentials
         if !phoneHostIsActive, !isSaving, connectionRecovery == .repair {
             let detail = connectionWarning ?? "请重新配对这台 iPhone"
-            if shouldSuggestPairingRecovery {
-                return ("设备连接未就绪", detail, "exclamationmark.triangle.fill", .sealWarning)
-            }
             return ("需要重新配对", detail, "exclamationmark.triangle.fill", .sealDanger)
         }
         if hasStablePairing {
@@ -981,13 +971,6 @@ struct PairingSettingsView: View {
         hasStablePairing && prefersCellularLoopback && (tunnelInterfacePresent == true || hasVerifiedLoopback)
     }
 
-    private var shouldSuggestPairingRecovery: Bool {
-        let isCheckingImportedFile = presentationPolicy.showsDesktopAssistant
-            && viewModel.pairingRecord?.validationStatus == .unverified
-        return (hasStablePairing || isCheckingImportedFile) && !canUseCurrentConnection
-            && wifiAvailable == true && tunnelInterfacePresent == true && viewModel.suggestsPairingRecovery
-    }
-
     private func networkStatusText(_ available: Bool?) -> String {
         guard let available else { return "检查中" }
         return available ? "已连接" : "未连接"
@@ -1109,7 +1092,6 @@ struct PairingSettingsView: View {
     private var connectionWarning: String? {
         let pairingInstruction = presentationPolicy.usesPhonePairing
             ? "请重新配对这台 iPhone" : "请重新导入这台 iPhone 的配对文件"
-        if shouldSuggestPairingRecovery { return pairingInstruction }
         switch viewModel.pairingRecord?.validationStatus {
         case .credentialsRejected, .fileUnreadable, .deviceMismatch:
             return pairingInstruction
@@ -1224,7 +1206,6 @@ struct PairingSettingsView: View {
     }
 
     private var heroIcon: String {
-        if shouldSuggestPairingRecovery { return "exclamationmark.triangle.fill" }
         guard let status = viewModel.pairingRecord?.validationStatus else {
             return "iphone.badge.exclamationmark"
         }
@@ -1238,7 +1219,6 @@ struct PairingSettingsView: View {
     }
 
     private var heroColor: Color {
-        if shouldSuggestPairingRecovery { return .sealWarning }
         guard let status = viewModel.pairingRecord?.validationStatus else { return .sealWarning }
         switch status {
         case .verified:
@@ -1251,7 +1231,6 @@ struct PairingSettingsView: View {
 
     private var heroTitle: String {
         if viewModel.isImportingPairingFile { return "正在导入" }
-        if shouldSuggestPairingRecovery { return "设备连接未就绪" }
         return phonePairingStatusText
     }
 

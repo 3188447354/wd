@@ -481,6 +481,9 @@ final class AppsViewModel: ObservableObject {
         var finished = false
         var returned = false
     }
+    private var installationVPN: InstallationVPNRun?
+    var requiresWiFiVPNReconnect: Bool { wifiVPNRequest != nil }
+    private var wifiVPNRequest: (id: UUID, result: AsyncStream<Bool>.Continuation)?
     private var cellularInstallationHandoff: CellularInstallationHandoff?
     private struct CellularInstallationReceipt: Codable {
         let id: UUID
@@ -524,7 +527,8 @@ final class AppsViewModel: ObservableObject {
         }
     }
     private var waitingWiFiShortcut: (
-        roundID: UUID, result: BatchRefreshResult?, events: AsyncStream<Void>.Continuation
+        roundID: UUID, result: BatchRefreshResult?, events: AsyncStream<Void>.Continuation,
+        connectionFailure: ImportFailure?
     )?
     var cellularShortcutRetries = CellularShortcutRetries()
     /// 后台快捷指令也会建立批量会话以汇总结果，但它不能自动抢占前台抽屉。
@@ -570,6 +574,10 @@ final class AppsViewModel: ObservableObject {
     @Published private(set) var signingChannelStatus: SigningChannelStatus = .idle
     @Published private(set) var installingCachedPackageAppID: UUID?
     private var installedAppRefreshPendingAfterOperation = false
+    private var pendingInventoryPull = false
+    private var lastInventoryPathUsedWiFi: Bool?
+    private var pendingWiFiVerification = false
+    private var inventoryGraceTask: Task<Void, Never>?
     private var installedRecordRecoveryPendingAfterOperation = false
     private var pendingNativeInstallRecoveryTask: Task<Void, Never>?
     private var installedRecordRecoveryRetryArmed = false
@@ -1121,6 +1129,9 @@ final class AppsViewModel: ObservableObject {
                 let signature = Self.makeDeviceChannelPathSignature(for: path)
                 let routeChanged = self.deviceChannelPathSignature.map { $0 != signature } ?? false
                 self.deviceChannelPathSignature = signature
+                let onWiFi = path.status == .satisfied && path.usesInterfaceType(.wifi)
+                let returnedToWiFi = self.lastInventoryPathUsedWiFi == false && onWiFi
+                self.lastInventoryPathUsedWiFi = onWiFi
                 if routeChanged {
                     self.markSigningChannelUnavailableIfIdle()
                 }
@@ -1131,6 +1142,16 @@ final class AppsViewModel: ObservableObject {
                 // The signing or renewal operation owns routing during a cellular switch.
                 guard !self.hasActiveBackgroundKeepAliveWork, !self.isLaunchingRenewalShortcut else { return }
                 await self.prewarmSigningChannelAtLaunch()
+                if returnedToWiFi, self.isApplicationForeground, !self.hasActiveBackgroundKeepAliveWork,
+                   !self.isLaunchingRenewalShortcut {
+                    self.lastDeviceInventoryFailureAt = nil
+                    if self.installedAppRefreshInProgressCount == 0 {
+                        await self.refreshInstalledApps(retryDeviceRecordRecovery: true)
+                    } else {
+                        self.installedAppRefreshPendingAfterOperation = true
+                        self.pendingWiFiVerification = true
+                    }
+                }
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.mjorb.seal.device-channel-path"))
@@ -1255,6 +1276,7 @@ final class AppsViewModel: ObservableObject {
     /// 由启动流程在空闲时单独执行。
     func load(force: Bool = false, settleOTAOnLoad: Bool = false) async {
         guard force || hasLoaded == false, let appStore else { return }
+        await synchronizeBeforeFirstSnapshot()
         let isInitialListLoad = hasLoaded == false
         let loadStartedAt = ProcessInfo.processInfo.systemUptime
         if isInitialListLoad {
@@ -1404,6 +1426,7 @@ final class AppsViewModel: ObservableObject {
     /// 自替换后的通知不能走渐进式 `load()`：记录先发布、钥匙串派生状态后发布时，
     /// 用户可在两者之间打开抽屉并看到过期的“需重新签名”。
     func reloadSelfRecordSnapshot() async {
+        await synchronizeBeforeFirstSnapshot()
         guard let appStore else { return }
         loadGeneration += 1
         let loadToken = loadGeneration
@@ -1476,15 +1499,23 @@ final class AppsViewModel: ObservableObject {
     /// **每个非 `.completed` 的结果都要留痕**：真机日志里「设备端旧描述文件清理」一次都没出现过
     /// （`AppMaintenanceJob` 那条日志是**无条件**写的），而 `.skipped` 原先只有一句 `break`、
     /// `.failed` 只弹窗不写日志 —— 于是「profile 为什么一直在堆」完全无法归因。
-    @discardableResult
     /// Seal 自注册：启动时无条件调用，不受空闲门禁限制。
     /// 自安装重启后必须立即同步记录，否则"有新版本待安装"标签不消失。
+    private var synchronizedFirstSnapshot = false
+
+    private func synchronizeBeforeFirstSnapshot() async {
+        guard !synchronizedFirstSnapshot else { return }
+        await syncSelfRecordOnLaunch(postNotification: false)
+    }
+
     func syncSelfRecordOnLaunch(postNotification: Bool = true) async {
         await maintenanceJob?.syncSelfRecord(postNotification: postNotification)
+        synchronizedFirstSnapshot = maintenanceJob != nil
     }
 
     /// 启动关键路径只读取本机 LaunchServices 清单，不等待配对设备或 Apple 服务。
     /// 远端描述文件补充在列表显示后单独运行。
+    @discardableResult
     func runEssentialMaintenanceIfIdle() async -> Bool {
         guard let maintenanceJob else { return false }
         switch await maintenanceJob.restoreLocalRecords() {
@@ -1892,7 +1923,9 @@ final class AppsViewModel: ObservableObject {
     ) async {
         if operationCoordinator?.blockingLease(for: .updatingApp)?.kind == .maintainingStorage {
             installedAppRefreshPendingAfterOperation = true
+            pendingInventoryPull = pendingInventoryPull || isPullToRefresh
             if retryDeviceRecordRecovery {
+                pendingWiFiVerification = true
                 installedRecordRecoveryPendingAfterOperation = true
                 installedRecordRecoveryRequiresDeviceFallback = true
             }
@@ -1908,21 +1941,30 @@ final class AppsViewModel: ObservableObject {
         await load(force: true)
         let duplicateChanged = await removeDuplicateInstalledRecords(installedApps)
         if duplicateChanged { await load(force: true) }
-        let (unresolved, missingAfterObservation) = await reconcileInstalledAppsFromLocalSnapshot()
+        schedulePostInstallInventoryCheck()
+        var verifyListedApps = isPullToRefresh || userInitiated
+        if !verifyListedApps && retryDeviceRecordRecovery && lastInventoryPathUsedWiFi == true {
+            verifyListedApps = await permitsAutomaticDeviceMaintenance()
+        }
+        let (unresolved, missingAfterObservation) = await reconcileInstalledAppsFromLocalSnapshot(
+            verifyListedApps: verifyListedApps
+        )
         var locallyChanged = false
         for app in missingAfterObservation {
             guard !Task.isCancelled, operationCoordinator?.hasDeviceSessionConflict != true else {
                 installedAppRefreshPendingAfterOperation = true
+                pendingInventoryPull = pendingInventoryPull || isPullToRefresh
                 break
             }
             if await markMissingOnDevice(app) { locallyChanged = true }
         }
+        if locallyChanged { await load(force: true) }
         // Pull-to-refresh is an explicit device query, even when its errors are silent.
         if !userInitiated && !isPullToRefresh {
             guard await permitsAutomaticDeviceMaintenance() else {
                 // Wi-Fi 预热、描述文件扫描仍不允许在蜂窝上自动发起。仅有未决记录时，
                 // 用已有回环做一次只读清单核验，失败或阳性对照缺失都保留原记录。
-                var changed = locallyChanged
+                var changed = false
                 if !unresolved.isEmpty, installedAppScanner != nil, isApplicationForeground,
                    !hasActiveBackgroundKeepAliveWork, !isLaunchingRenewalShortcut,
                    lastDeviceInventoryFailureAt.map({ Date().timeIntervalSince($0) >= Self.deviceInventoryFailureCooldown }) ?? true {
@@ -1953,15 +1995,16 @@ final class AppsViewModel: ObservableObject {
         } else {
             // 设备清单不可用时不要「失败 → 立即重排 → 再失败」地紧循环。
             // 真机日志（1.0.3.106）曾在 1 秒内重复写 1609 次 SEAL-INSTALL-707。
-            if !retryDeviceRecordRecovery, let lastFailure = lastDeviceInventoryFailureAt,
+            if !retryDeviceRecordRecovery, !userInitiated, !isPullToRefresh, let lastFailure = lastDeviceInventoryFailureAt,
                Date().timeIntervalSince(lastFailure) < Self.deviceInventoryFailureCooldown {
                 changed = duplicateChanged
             } else {
                 let deviceChanged = await reconcileInstalledAppsWithDevice(userInitiated: userInitiated, records: unresolved)
+                if isPullToRefresh && installedAppRefreshPendingAfterOperation { pendingInventoryPull = true }
                 changed = duplicateChanged || deviceChanged
             }
         }
-        if changed || locallyChanged {
+        if changed {
             await load(force: true)
         }
         // 每次刷新都做本机轻量恢复，补齐“只丢了部分记录”的情况；它不走设备隧道。
@@ -2038,8 +2081,12 @@ final class AppsViewModel: ObservableObject {
             installedAppRefreshPendingAfterOperation = false
             Task { [weak self] in
                 await Task.yield()
-                // An automatic replay must still respect the inventory failure cooldown.
-                await self?.refreshInstalledApps(userInitiated: false)
+                guard let self else { return }
+                let pull = self.pendingInventoryPull
+                self.pendingInventoryPull = false
+                let verify = self.pendingWiFiVerification
+                self.pendingWiFiVerification = false
+                await self.refreshInstalledApps(userInitiated: false, retryDeviceRecordRecovery: verify, isPullToRefresh: pull)
             }
             return
         }
@@ -2339,13 +2386,38 @@ final class AppsViewModel: ObservableObject {
         "\(bundleID.lowercased())|\(installedAt?.timeIntervalSinceReferenceDate ?? 0)"
     }
 
-    /// A missing marker only counts for an installation whose marker was observed on this device.
-    private func reconcileInstalledAppsFromLocalSnapshot() async -> (unresolved: [AppRecord], missingAfterObservation: [AppRecord]) {
+    // 在安装保护期内卸载后，保护期结束主动复查一次，避免只能靠下一次前台事件刷新。
+    private func schedulePostInstallInventoryCheck() {
+        guard inventoryGraceTask == nil else { return }
+        let now = Date()
+        let remaining = installedApps.compactMap { app -> TimeInterval? in
+            guard !app.isSeal, let installed = app.lastInstalledAt else { return nil }
+            let age = now.timeIntervalSince(installed)
+            guard age >= 0, age < InstalledAppRefreshProbePolicy.postInstallVisibilityGrace else { return nil }
+            return InstalledAppRefreshProbePolicy.postInstallVisibilityGrace - age
+        }.min()
+        guard let remaining else { return }
+        inventoryGraceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(remaining + 0.2))
+            guard let self else { return }
+            self.inventoryGraceTask = nil
+            guard !Task.isCancelled, self.isApplicationForeground else { return }
+            await self.refreshInstalledApps()
+        }
+    }
+
+    private func reconcileInstalledAppsFromLocalSnapshot(verifyListedApps: Bool) async -> (unresolved: [AppRecord], missingAfterObservation: [AppRecord]) {
         let scanner = InstalledAppScanner()
         let installedBundleIdentifiers = await scanner.installedIdentifiers() ?? []
         let candidates = reconcileInstalledAppsFromMarkers(
-            installedApps, installedBundleIdentifiers: installedBundleIdentifiers
+            installedApps, installedBundleIdentifiers: installedBundleIdentifiers, verifyListedApps: verifyListedApps
         )
+        let absentIDs = candidates.compactMap { app -> String? in
+            guard let id = installedBundleIdentifier(for: app),
+                  !installedBundleIdentifiers.contains(id.lowercased()) else { return nil }
+            return id
+        }
+        let confirmed = await scanner.confirmedMissingApplications(absentIDs, firstSnapshot: installedBundleIdentifiers)
         guard !candidates.isEmpty, let sealBundleID = Bundle.main.bundleIdentifier,
               (installedBundleIdentifiers.contains(sealBundleID.lowercased()) ||
                SealInstalledAppMarker.isDeclared(for: sealBundleID)),
@@ -2358,8 +2430,8 @@ final class AppsViewModel: ObservableObject {
         for app in candidates {
             guard app.pendingSignedSnapshot == nil,
                   let bundleID = installedBundleIdentifier(for: app),
-                  observed[app.id.uuidString] == Self.installMarkerObservation(bundleID: bundleID, installedAt: app.lastInstalledAt),
-                  !SealInstalledAppMarker.isDeclared(for: bundleID) else {
+                  !InstalledAppRefreshProbePolicy.contains(bundleID, in: installedBundleIdentifiers),
+                  confirmed.contains(bundleID) || missingObservedMarker(app, bundleIdentifier: bundleID, observed: observed) else {
                 unresolved.append(app)
                 continue
             }
@@ -2368,15 +2440,21 @@ final class AppsViewModel: ObservableObject {
         return (unresolved, missing)
     }
 
+    private func missingObservedMarker(_ app: AppRecord, bundleIdentifier: String, observed: [String: String]) -> Bool {
+        observed[app.id.uuidString] == Self.installMarkerObservation(bundleID: bundleIdentifier, installedAt: app.lastInstalledAt)
+            && !SealInstalledAppMarker.isDeclared(for: bundleIdentifier)
+    }
+
     private func reconcileInstalledAppsFromMarkers(
-        _ records: [AppRecord], installedBundleIdentifiers: Set<String>
+        _ records: [AppRecord], installedBundleIdentifiers: Set<String>, verifyListedApps: Bool
     ) -> [AppRecord] {
         records.filter { app in
             guard app.isSeal == false,
                   InstalledAppRefreshProbePolicy.canReconcileAbsence(lastInstalledAt: app.lastInstalledAt),
                   let bundleIdentifier = installedBundleIdentifier(for: app) else { return false }
-            return !InstalledAppRefreshProbePolicy.contains(bundleIdentifier, in: installedBundleIdentifiers)
-                && !SealInstalledAppMarker.isDeclared(for: bundleIdentifier)
+            guard app.pendingSignedSnapshot == nil, app.signedArtifactStatus != .awaitingVerification else { return false }
+            // 两种签名共用同一套核验。注册标记可能滞后，不能据此跳过设备清单。
+            return verifyListedApps || !InstalledAppRefreshProbePolicy.contains(bundleIdentifier, in: installedBundleIdentifiers)
         }
     }
 
@@ -2518,7 +2596,7 @@ final class AppsViewModel: ObservableObject {
                 alertFailure = ImportFailure(
                     title: "\u{65E0}\u{6CD5}\u{5237}\u{65B0}\u{5DF2}\u{5B89}\u{88C5}\u{5E94}\u{7528}",
                     reason: "\u{672A}\u{80FD}\u{4ECE}\u{8BBE}\u{5907}\u{8BFB}\u{53D6}\u{771F}\u{5B9E}\u{5DF2}\u{5B89}\u{88C5}\u{5E94}\u{7528}\u{72B6}\u{6001}\u{3002}",
-                    recovery: "\u{91CD}\u{65B0}\u{8FDE}\u{63A5}\u{624B}\u{673A}\u{5E76}\u{5B8C}\u{6210}\u{914D}\u{5BF9}\u{540E}\u{91CD}\u{8BD5}",
+                    recovery: "请检查回环连接后重试",
                     code: "SEAL-INSTALL-707"
                 )
             }
@@ -2579,6 +2657,9 @@ final class AppsViewModel: ObservableObject {
                     _ = try? await appStore.saveReconciled(app, ifCurrent: updated)
                     throw error
                 }
+            }
+            if let id = installedBundleIdentifier(for: app) {
+                await RecentUninstalls.shared.record(id)
             }
             let outcomeMessage: String
             if hasResignableSource {
@@ -5395,7 +5476,7 @@ final class AppsViewModel: ObservableObject {
             return false
         }
         let events = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        waitingWiFiShortcut = (roundID, nil, events.continuation)
+        waitingWiFiShortcut = (roundID, nil, events.continuation, nil)
         defer {
             events.continuation.finish()
             waitingWiFiShortcut = nil
@@ -5693,7 +5774,11 @@ final class AppsViewModel: ObservableObject {
             pauseCellular = nil
         }
         if let sessionToResume, !canRetryInstallation(in: sessionToResume) { return false }
-        defer { if useCellularHandoff { finishCellularInstallationHandoff() } }
+        installationVPN = nil
+        defer {
+            installationVPN?.finish(app: app.id, installed: false, cancelled: Task.isCancelled)
+            if useCellularHandoff { finishCellularInstallationHandoff() }
+        }
         var session = SigningSession(
             app: app,
             account: signingAccount,
@@ -5730,6 +5815,9 @@ final class AppsViewModel: ObservableObject {
             let installed = try await signingCoordinator.installSignedArtifact(
                 appID: app.id,
                 pauseCellularForInstallation: pauseCellular,
+                connectWiFiVPN: { [weak self] in
+                    await self?.connectWiFiVPNForInstallation(appID: app.id) ?? false
+                },
                 expectedArtifactSHA256: app.signedIPASHA256,
                 usePublicOTA: usePublicOTA,
                 onInstallProgress: { [weak self] progress in
@@ -5743,6 +5831,11 @@ final class AppsViewModel: ObservableObject {
             )
             try Task.checkCancellation()
             guard signingSession?.id == session.id else { return false }
+            if !validationApp.usesImportedSigningCertificate {
+                await confirmInstallationVPN(appID: app.id, installed: installed)
+                try Task.checkCancellation()
+                guard signingSession?.id == session.id else { return false }
+            }
             let awaitingConfirmation = (installed.isSeal || installed.signedArtifactUsesImportedCertificate)
                 && installed.signedArtifactStatus == .awaitingVerification
             if !awaitingConfirmation || !installed.signedArtifactUsesImportedCertificate {
@@ -6022,11 +6115,86 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
+    // A status poll or an x-callback-url success only means the action ended.
+    // The install channel must have verified the app before we allow Disconnect.
+    private func confirmInstallationVPN(appID: UUID, installed: AppRecord) async {
+        guard !Task.isCancelled, installed.id == appID, installed.state == .installed,
+              installed.signedArtifactStatus == .installed, installed.pendingSignedSnapshot == nil,
+              !installed.signedArtifactUsesImportedCertificate else { return }
+        if installationVPN?.appID == appID {
+            installationVPN?.finish(app: appID, installed: true, cancelled: Task.isCancelled)
+            return
+        }
+        // Wi-Fi may have succeeded through an already running external tunnel.
+        // Only Shortcuts knows the user's switch. Do not reconnect or run a renewal.
+        guard installationVPN == nil, !SealVPNRoutePolicy.usesBuiltInTunnel,
+              UIApplication.shared.applicationState == .active,
+              let connection = await installChannel?.verifiedConnectionSnapshot(),
+              connection.usesTunnel, !connection.usedCellularRoute,
+              await DeviceTunnelLink.hasUsableWiFi(), !Task.isCancelled,
+              installationVPN == nil, !isLaunchingRenewalShortcut else { return }
+        let id = UUID()
+        guard let url = AutomaticRenewalShortcut.runURL(id: id, includesRequestID: true) else { return }
+        var run = InstallationVPNRun(id: id, appID: appID, path: .cleanup)
+        run.finish(app: appID, installed: true, cancelled: Task.isCancelled)
+        installationVPN = run
+        if !(await UIApplication.shared.open(url)), installationVPN?.id == id {
+            installationVPN = nil
+            showsRenewalShortcutSetup = true
+        }
+    }
+
+    func consumeInstallationVPN(id: UUID, mode: String, ticket: String) async -> Bool {
+        // Cellular data is restored before signing can finish its bookkeeping.
+        // Give the result time to arrive without holding the device offline.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while installationVPN?.id == id, installationVPN?.verified == nil,
+              !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        guard !Task.isCancelled, installationVPN?.id == id, installationVPN?.decided == false,
+              installationVPN?.returned == false else { return false }
+        let close = installationVPN?.consume(request: id, mode: mode, ticket: ticket) == true
+        try? await logStore?.append(category: .installation,
+            message: close ? "安装已核验，请求断开指定 VPN。" : "本轮安装保留 VPN 连接。")
+        return close && !Task.isCancelled && installationVPN?.id == id && installationVPN?.returned == false
+    }
+
+    private func connectWiFiVPNForInstallation(appID: UUID) async -> Bool {
+        guard !Task.isCancelled, UIApplication.shared.applicationState == .active,
+              !isLaunchingRenewalShortcut, wifiVPNRequest == nil, installationVPN?.path != .wifi,
+              cellularInstallationHandoff?.finished != false,
+              await DeviceTunnelLink.hasUsableWiFi(), !Task.isCancelled else { return false }
+        let id = UUID()
+        guard let url = AutomaticRenewalShortcut.runURL(id: id, includesRequestID: true) else { return false }
+        let (events, result) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
+        installationVPN = InstallationVPNRun(id: id, appID: appID, path: .wifi)
+        wifiVPNRequest = (id, result)
+        defer {
+            result.finish()
+            if wifiVPNRequest?.id == id { wifiVPNRequest = nil }
+        }
+        updateSigningStage(.waitingForChannel, detail: SigningStageUpdate.connectingWiFiLoopback)
+        try? await logStore?.append(category: .installation, message: "Wi-Fi 直连未就绪，请求快捷指令连接回环。")
+        guard !Task.isCancelled, await UIApplication.shared.open(url) else { return false }
+        let ready = (try? await HardTimeout.run(seconds: 25) {
+            var iterator = events.makeAsyncIterator()
+            return await iterator.next() ?? false
+        }) ?? false
+        guard ready, !Task.isCancelled, await DeviceTunnelLink.hasUsableWiFi() else {
+            try? await logStore?.append(category: .installation, level: .warning,
+                message: "Wi-Fi 回环连接未完成，已停止等待。")
+            return false
+        }
+        updateSigningStage(.waitingForChannel, detail: SigningStageUpdate.verifyingWiFiDevice)
+        return true
+    }
+
     private func pauseCellularForInstallation(appID: UUID) async -> Bool {
         if await requestCellularInstallationPause(appID: appID) { return true }
         guard !Task.isCancelled,
               let handoff = cellularInstallationHandoff, handoff.appID == appID,
-              !handoff.returned, let receipt = readCellularInstallationReceipt(), receipt.id == handoff.id,
+              !handoff.finished, !handoff.returned, let receipt = readCellularInstallationReceipt(), receipt.id == handoff.id,
               !receipt.askedToPauseCellular else { return false }
         // A retry is safe only before the previous shortcut was told to change network settings.
         finishCellularInstallationHandoff()
@@ -6056,6 +6224,7 @@ final class AppsViewModel: ObservableObject {
         }
         let (events, readiness) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
         defer { readiness.finish() }
+        installationVPN = InstallationVPNRun(id: id, appID: appID, path: .cellular)
         cellularInstallationHandoff = CellularInstallationHandoff(
             id: id,
             appID: appID,
@@ -6081,12 +6250,60 @@ final class AppsViewModel: ObservableObject {
         return paused
     }
 
-    func cellularInstallationShortcutStep(token: String, step: String) async -> String {
-        if step == "inspect" {
+    func cellularInstallationShortcutStep(
+        token: String, step: String, supportsInstallationResult: Bool = false
+    ) async -> String {
+        // Wi-Fi never pauses cellular data. A legacy shortcut must not treat
+        // the new cleanup-only request as a request to renew every app.
+        if let run = installationVPN, run.id == UUID(uuidString: token) {
+            if run.expired || run.returned || run.decided { return "finish" }
+            if step == "plan", !supportsInstallationResult { showsRenewalShortcutSetup = true }
+            if run.path == .cleanup {
+                return step == "plan" && supportsInstallationResult ? "cleanup" : "finish"
+            }
+            if run.path == .wifi, step == "status" {
+                if run.verified == nil { try? await Task.sleep(for: .milliseconds(500)) }
+                return !Task.isCancelled && installationVPN?.id == run.id &&
+                    installationVPN?.verified == nil ? "wait" : "finish"
+            }
+        }
+        if let request = wifiVPNRequest {
+            guard UUID(uuidString: token) == request.id else { return "finish" }
+            if step == "plan" { return "install" }
+            if step == "inspect" {
+                let ready = await InstallationVPN.waitForRoute()
+                guard wifiVPNRequest?.id == request.id else { return "finish" }
+                request.result.yield(ready)
+                return ready ? "online" : "finish"
+            }
+            return "finish"
+        }
+        if step == "plan" || step == "inspect" {
             if token.isEmpty { return inspectRenewalShortcut(input: nil) }
             if let id = UUID(uuidString: token),
                (renewalShortcutHandoff ?? inspectedRenewalSelection())?.id == id {
                 return inspectRenewalShortcut(input: id)
+            }
+            guard let id = UUID(uuidString: token),
+                  let receipt = readCellularInstallationReceipt(), receipt.id == id,
+                  !receipt.askedToPauseCellular, receipt.recoveryFinished != true else { return "finish" }
+            if let current = cellularInstallationHandoff {
+                guard current.id == id, !current.finished, !current.accepted else { return "finish" }
+            } else {
+                guard !hasActiveSigningWork, signingTask == nil,
+                      let hash = receipt.artifactSHA256,
+                      let app = try? await appStore?.fetchAll().first(where: { $0.id == receipt.appID }),
+                      app.signedIPASHA256 == hash, app.pendingSignedSnapshot != nil else { return "finish" }
+            }
+            // The plan never marks data as paused. Only inspect may authorize that action.
+            if step == "plan" { return "install" }
+            guard await InstallationVPN.waitForRoute(), !Task.isCancelled else {
+                if cellularInstallationHandoff?.id == id {
+                    finishCellularInstallationHandoff()
+                }
+                try? await logStore?.append(category: .installation, level: .warning,
+                    message: "蜂窝安装：回环未就绪，保留蜂窝数据。请检查「Seal 自动续签」的连接 VPN 动作。")
+                return "finish"
             }
         }
         if step == "status", let id = UUID(uuidString: token), recoveringCellularInstallationID == id {
@@ -6114,7 +6331,8 @@ final class AppsViewModel: ObservableObject {
         }
         switch step {
         case "inspect":
-            guard !handoff.accepted, var receipt = readCellularInstallationReceipt(), receipt.id == handoff.id else {
+            guard !handoff.accepted, var receipt = readCellularInstallationReceipt(), receipt.id == handoff.id,
+                  !receipt.askedToPauseCellular, receipt.recoveryFinished != true else {
                 return "finish"
             }
             receipt.askedToPauseCellular = true
@@ -6126,16 +6344,9 @@ final class AppsViewModel: ObservableObject {
                 return "finish"
             }
         case "install":
-            guard var receipt = readCellularInstallationReceipt(), receipt.id == handoff.id else { return "finish" }
-            if !receipt.askedToPauseCellular {
-                receipt.askedToPauseCellular = true
-                do {
-                    try saveCellularInstallationReceipt(receipt)
-                } catch {
-                    handoff.readiness.yield(false)
-                    return "finish"
-                }
-            }
+            guard !handoff.accepted, let receipt = readCellularInstallationReceipt(),
+                  receipt.id == handoff.id, receipt.askedToPauseCellular,
+                  receipt.recoveryFinished != true else { return "finish" }
             cellularInstallationHandoff?.accepted = true
             handoff.readiness.yield(true)
             return "wait"
@@ -6199,9 +6410,15 @@ final class AppsViewModel: ObservableObject {
               let signingCoordinator, let appStore, !hasActiveSigningWork, signingTask == nil,
               cachedPackageInstallTask == nil else { return false }
         recoveringCellularInstallationID = receipt.id
+        if installationVPN == nil {
+            installationVPN = InstallationVPNRun(id: receipt.id, appID: receipt.appID, path: .cellular)
+        }
         recoveringCellularInstallationTask = Task { [weak self] in
             guard let self else { return }
             defer {
+                if self.installationVPN?.id == receipt.id {
+                    self.installationVPN?.finish(app: receipt.appID, installed: false, cancelled: Task.isCancelled)
+                }
                 self.recoveringCellularInstallationID = nil
                 self.recoveringCellularInstallationTask = nil
             }
@@ -6229,6 +6446,10 @@ final class AppsViewModel: ObservableObject {
                 if var latest = self.readCellularInstallationReceipt(allowExpired: true), latest.id == receipt.id {
                     latest.recoveryFinished = true
                     try self.saveCellularInstallationReceipt(latest)
+                }
+                if let record = await self.confirmedCellularInstallation(appID: receipt.appID, startedAt: receipt.startedAt),
+                   record.signedIPASHA256 == hash, self.installationVPN?.id == receipt.id {
+                    self.installationVPN?.finish(app: receipt.appID, installed: true, cancelled: Task.isCancelled)
                 }
                 await self.load(force: true, settleOTAOnLoad: true)
             } catch {
@@ -6373,6 +6594,16 @@ final class AppsViewModel: ObservableObject {
               let id = items.first(where: { $0.name == "id" })?.value.flatMap({ UUID(uuidString: $0) }),
               let rawOutcome = items.first(where: { $0.name == "outcome" })?.value,
               let outcome = AutomaticRenewalShortcut.Outcome(rawValue: rawOutcome) else { return }
+        if let run = installationVPN, run.id == id, !run.returned {
+            installationVPN?.markReturned()
+            if outcome == .error && (run.decided || run.path == .cleanup) {
+                showsRenewalShortcutSetup = true
+            }
+        }
+        if let request = wifiVPNRequest, request.id == id {
+            request.result.finish()
+            return
+        }
         if let installation = cellularInstallationHandoff, installation.id == id {
             // Shortcuts may return as soon as the device install has been verified,
             // a moment before the signing task publishes its terminal UI state.
@@ -6489,8 +6720,26 @@ final class AppsViewModel: ObservableObject {
                 message: appIDs == nil ? "快捷指令在后台触发「续签全部应用」（未打开 App）" : "快捷指令仅续签本轮选中的应用",
                 code: "SEAL-BACKGROUND-006"
             )
+            let startedAt = Date()
             await self.installChannel?.clearFailureCooldown()
             await self.awaitDeviceChannelBeforeBackgroundRenewal()
+            if let activityID {
+                // Cancelling the waiting shortcut also cancels admission, never
+                // turn an abandoned selection into an unattended batch.
+                guard let waiter = self.waitingWiFiShortcut, waiter.roundID.uuidString == activityID else {
+                    self.backgroundTriggerAdmissionPending = false
+                    return
+                }
+                if let failure = waiter.connectionFailure {
+                    self.showsRenewalShortcutSetup = true
+                    await self.recordShortcutRenewalFailure(
+                        failure, source: .shortcut, startedAt: startedAt, roundID: waiter.roundID, networkRoute: .wifi
+                    )
+                    self.backgroundTriggerAdmissionPending = false
+                    waiter.events.finish()
+                    return
+                }
+            }
             // 同一批任务已由逐 App 租约处理；这里仅避免重复启动另一批。
             guard self.batchRefreshTask == nil else {
                 if let activityID, self.waitingWiFiShortcut?.roundID.uuidString == activityID {
@@ -6571,9 +6820,18 @@ final class AppsViewModel: ObservableObject {
         )
     }
 
-    /// 已验证的配对身份可直接准备续签，只有没有验证记录时才提前连接以取得 UDID。
+    /// 快捷指令已执行过连接动作。即使有配对记录，也要在整批准备前确认设备服务可用。
     private func awaitDeviceChannelBeforeBackgroundRenewal() async {
-        guard let installChannel, await installChannel.verifiedDeviceIdentifier() == nil else { return }
+        guard let installChannel else { return }
+        let round = waitingWiFiShortcut?.roundID
+        let checksVPN = round != nil && !SealVPNRoutePolicy.usesBuiltInTunnel
+            && !SealVPNRoutePolicy.promptsToEnableBuiltInVPN
+        let needsIdentity = await installChannel.verifiedDeviceIdentifier() == nil
+        if !needsIdentity {
+            guard checksVPN, let records = try? await appStore?.fetchAll() else { return }
+            let selection = (renewalShortcutHandoff ?? inspectedRenewalSelection())?.appIDs
+            guard !RefreshPlanner.cellularCandidates(records, appIDs: selection).isEmpty else { return }
+        }
         let startedAt = Date()
         try? await logStore?.append(
             category: .renewal,
@@ -6582,9 +6840,21 @@ final class AppsViewModel: ObservableObject {
         )
         let failureDetail: String?
         do {
-            _ = try await installChannel.start()
+            try await DeviceConnectionLogContext.$handlesExternalVPN.withValue(checksVPN) {
+                _ = try await installChannel.start()
+            }
             failureDetail = nil
         } catch {
+            if let round, checksVPN, waitingWiFiShortcut?.roundID == round,
+               let failure = error as? ImportFailure, DeviceChannelTransientPolicy.needsExternalVPN(failure) {
+                waitingWiFiShortcut?.connectionFailure = failure
+                try? await logStore?.append(
+                    category: .renewal, level: .warning,
+                    message: "Wi-Fi 续签前未能连接设备，本轮未开始。请核对快捷指令中选择的回环 VPN。",
+                    code: failure.code
+                )
+                return
+            }
             failureDetail = DeviceChannelTransientPolicy.diagnostic(error)
         }
         let waited = Int(Date().timeIntervalSince(startedAt))
@@ -7875,7 +8145,9 @@ final class AppsViewModel: ObservableObject {
         guard let signingCoordinator else { return }
         var deferredSigningDeviceIdentifier: String?
         var signingNetworkRoute: OperationNetworkRoute?
+        installationVPN = nil
         defer {
+            installationVPN?.finish(app: app.id, installed: false, cancelled: Task.isCancelled)
             if cellularInstallationHandoff?.appID == app.id { finishCellularInstallationHandoff() }
             signingTask = nil
         }
@@ -7929,6 +8201,9 @@ final class AppsViewModel: ObservableObject {
                 deferredSigningDeviceIdentifier: deferredSigningDeviceIdentifier,
                 signingNetworkRoute: signingNetworkRoute
             )
+            if completionMode == .signAndInstall {
+                await confirmInstallationVPN(appID: app.id, installed: completed)
+            }
             let awaitingConfirmation = completed.signedArtifactStatus == .awaitingVerification
             // 先让列表接收已经落盘的安装结果，再展示成功；日志、钥匙串和清理不应挡住列表。
             loadGeneration &+= 1
@@ -8098,6 +8373,9 @@ final class AppsViewModel: ObservableObject {
                     signingNetworkRoute: signingNetworkRoute,
                     pauseCellularForInstallation: { [weak self] in
                         await self?.pauseCellularForInstallation(appID: app.id) ?? false
+                    },
+                    connectWiFiVPN: { [weak self] in
+                        await self?.connectWiFiVPNForInstallation(appID: app.id) ?? false
                     },
                     onCellularInstallationFinished: { [weak self] in
                         await self?.restoreCellularAfterInstallation(appID: app.id)

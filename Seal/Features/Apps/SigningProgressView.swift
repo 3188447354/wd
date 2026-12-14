@@ -587,8 +587,6 @@ struct SigningProgressView: View {
 
         case .failed(let failure):
             if needsShortcutSetup(failure) {
-                Button("添加「Seal 自动续签」") { addingRenewalShortcut = true }
-                    .sealPrimaryAction(cornerRadius: 14)
                 Button("重试") {
                     Task {
                         guard let session, case .failed(let current) = session.status,
@@ -601,6 +599,17 @@ struct SigningProgressView: View {
                             viewModel.retrySigning()
                         }
                     }
+                }
+                .sealPrimaryAction(cornerRadius: 14)
+                Menu {
+                    if let url = AutomaticRenewalShortcut.editorURL {
+                        Button("编辑「Seal 自动续签」") { UIApplication.shared.open(url) }
+                    }
+                    Button("添加或替换指令") { addingRenewalShortcut = true }
+                } label: {
+                    Text("检查快捷指令")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .sealOutlineAction(cornerRadius: 14)
             } else if offersPublicInstall(failure), let session {
@@ -1114,9 +1123,9 @@ struct SigningProgressView: View {
     private func operationRecoverySteps(_ failure: ImportFailure) -> String? {
         if needsShortcutSetup(failure) {
             if SealVPNRoutePolicy.usesBuiltInTunnel {
-                return "在「我的」→「设备」确认内置回环已连接。添加或替换「Seal 自动续签」，按提示允许访问「设置」后重试。"
+                return "在「我的」→「设备」开启内置回环。确认指令名为「Seal 自动续签」，末尾不带数字，按提示允许访问「设置」后重试。"
             }
-            return "添加或替换「Seal 自动续签」。点指令右上角的「…」，在「连接」和「断开」两处选同一个回环 VPN，再返回重试。"
+            return AutomaticRenewalShortcut.setupHelp
         }
         if failure.isTwoFactorInterruption {
             return "到「我的」重新验证当前 Apple ID，返回后继续签名"

@@ -82,6 +82,32 @@ struct AutomaticRenewalShortcutImportTests {
 }
 
 struct ShortcutVPNRunTests {
+    @Test
+    func editorOpensExactShortcutWithoutStartingWork() throws {
+        let url = try #require(AutomaticRenewalShortcut.editorURL)
+        let parts = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        #expect(parts.scheme == "shortcuts")
+        #expect(parts.host == "open-shortcut")
+        #expect(parts.queryItems == [URLQueryItem(name: "name", value: AutomaticRenewalShortcut.name)])
+    }
+
+    @Test(arguments: [true, false])
+    func overlappingEmptyPreflightPreservesOnlyOriginalDecision(enabled: Bool) {
+        var run = ShortcutVPNRun()
+        let original = run.prepare(hasWork: true, active: [], firstUse: false, mode: enabled ? "disconnect" : "keep")
+        run.observedConnectAction(original)
+        let empty = run.prepare(hasWork: false, active: [], firstUse: false, mode: "disconnect")
+        #expect(!run.shouldConnect(empty))
+        run.finish(empty, verified: true)
+        let ignored = run.consumePlan(empty)
+        #expect(ignored == .expired)
+        run.finish(original, verified: true)
+        let result = run.consumePlan(original)
+        #expect(result == (enabled ? .disconnect : .disabled))
+        let repeated = run.consumePlan(original)
+        #expect(repeated == .expired)
+    }
+
     @Test(arguments: [true, false])
     func singleAppWithoutVPNConnectsBeforeClaimingOnlyThatApp(disconnect: Bool) throws {
         let now = Date()

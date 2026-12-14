@@ -277,8 +277,8 @@ struct AppsRootView: View {
             }
             .onChange(of: mode) { _, newMode in
                 if newMode != .installed { installedRowIntent = nil }
+                cancelPendingIPAShare()
                 if newMode != .unsigned {
-                    cancelPendingIPAShare()
                     if !isDeletingPendingApps { endPendingAppSelection() }
                 }
             }
@@ -376,7 +376,7 @@ struct AppsRootView: View {
                             openApp(selected, in: mode)
                         })
                         .id(selected.id)
-                        .disabled(isPreparingPendingShare && mode == .unsigned)
+                        .disabled(isPreparingPendingShare)
                     } else {
                         Text("暂无应用").foregroundStyle(.secondary)
                     }
@@ -405,12 +405,15 @@ struct AppsRootView: View {
             ),
             titleVisibility: .visible
         ) {
-            Button("添加 Seal 自动续签") {
+            if let url = AutomaticRenewalShortcut.editorURL {
+                Button("编辑「Seal 自动续签」") { UIApplication.shared.open(url) }
+            }
+            Button("添加或替换指令") {
                 isAddingRenewalShortcut = true
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("添加或替换「Seal 自动续签」，在「连接」和「断开」两处选择同一个回环 VPN，按提示允许访问「设置」。")
+            Text(AutomaticRenewalShortcut.setupHelp)
         }
         .sheet(isPresented: $isAddingRenewalShortcut, onDismiss: onPageModalDismissed) {
             AutomaticRenewalShortcutImportView()
@@ -1027,8 +1030,8 @@ struct AppsRootView: View {
         }
     }
 
-    private func startPendingIPAShare(_ items: [IPAExportService.Request]) {
-        guard !items.isEmpty, !isPreparingPendingShare, !isDeletingPendingApps,
+    private func startPendingIPAShare(_ items: [IPAExportService.Request], from sourceMode: ListMode = .unsigned) {
+        guard mode == sourceMode, !items.isEmpty, !isPreparingPendingShare, !isDeletingPendingApps,
               pendingShareBatch == nil, sheetArbiter.isIdle else { return }
         pendingShareStatus = "正在准备分享"
         pendingShareTask = Task { @MainActor in
@@ -1043,7 +1046,9 @@ struct AppsRootView: View {
             do {
                 for (index, item) in items.enumerated() {
                     try Task.checkCancellation()
-                    guard let latest = viewModel.unsignedApps.first(where: { $0.id == item.app.id }),
+                    let candidates = sourceMode == .installed ? viewModel.installedApps : viewModel.unsignedApps
+                    guard let latest = candidates.first(where: { $0.id == item.app.id }),
+                          latest.ipaRelativePath == item.app.ipaRelativePath,
                           let request = IPAExportService.Request(app: latest) else {
                         throw CocoaError(.fileNoSuchFile)
                     }
@@ -1054,7 +1059,7 @@ struct AppsRootView: View {
                     preparedURLs.append(try await IPAExportService.prepareIPA(request))
                 }
                 try Task.checkCancellation()
-                guard isActiveTab, mode == .unsigned, sheetArbiter.isIdle else {
+                guard isActiveTab, mode == sourceMode, sheetArbiter.isIdle else {
                     throw CancellationError()
                 }
                 pendingShareCleanupURLs = preparedURLs
@@ -1149,7 +1154,7 @@ struct AppsRootView: View {
                 ForEach(apps) { app in
                     VStack(spacing: 0) {
                         Button {
-                            guard pageMode != .unsigned || !isPreparingPendingShare else { return }
+                            guard !isPreparingPendingShare else { return }
                             if pageMode == .unsigned && isSelectingPendingApps {
                                 guard app.canBatchDeletePendingIPA, !isDeletingPendingApps else { return }
                                 if selectedPendingAppIDs.remove(app.id) == nil { selectedPendingAppIDs.insert(app.id) }
@@ -1186,6 +1191,13 @@ struct AppsRootView: View {
                             if pageMode == .installed {
                                 Button("查看详情") {
                                     requestInstalledRow(app, destination: .detail)
+                                }
+                                if !isPreparingPendingShare, let request = IPAExportService.Request(app: app) {
+                                    Button {
+                                        startPendingIPAShare([request], from: .installed)
+                                    } label: {
+                                        Label("分享 IPA", systemImage: "square.and.arrow.up")
+                                    }
                                 }
                             }
                             if pageMode == .unsigned && !isSelectingPendingApps && !isPreparingPendingShare {

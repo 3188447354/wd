@@ -8,6 +8,25 @@ import CodeSignKit
 
 struct SigningWorkspaceTests {
     @Test
+    func installedShareUsesCommittedCertificateIdentifierAndRequiresSource() throws {
+        var app = AppRecord(
+            originalBundleIdentifier: "test.original", mappedBundleIdentifier: "test.installed",
+            name: "Example", version: "1", buildNumber: "1", size: 1, state: .installed,
+            capabilityValidationStatus: AppRecord.importedCertificateValidationStatus,
+            ipaRelativePath: "Apps/example/Original.ipa",
+            preferredBundleIdentifier: "test.apple", certificateBundleIDDraft: "test.draft", importedAt: Date()
+        )
+        let certificate = try #require(IPAExportService.Request(app: app))
+        #expect(certificate.exportBundleIdentifier == "test.installed")
+        app.accountID = UUID()
+        app.mappedBundleIdentifier = "test.apple.TEAM"
+        let account = try #require(IPAExportService.Request(app: app))
+        #expect(account.exportBundleIdentifier == "test.apple")
+        app.needsIPAImport = true
+        #expect(IPAExportService.Request(app: app) == nil)
+    }
+
+    @Test
     func pluginPickerCopiesKeepFilesAndPackageContents() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("SealPickerTest-" + UUID().uuidString)

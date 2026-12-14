@@ -151,8 +151,8 @@ struct SigningGuideGroup: Identifiable, Sendable {
 enum SigningGuideCatalog {
     static let shortcut = SigningGuideArticle("添加快捷指令", [
         "点「添加自动续签快捷指令」，选择「快捷指令」，确认添加「Seal 自动续签」。",
-        "打开「快捷指令」，点「Seal 自动续签」右上角的「…」。",
-        "在「连接」和「断开」两处选同一个回环 VPN。",
+        "已有旧版时选「替换」。如果名称末尾多了数字，请将新版改名为「Seal 自动续签」。",
+        "回到本页，点「编辑指令」，在「连接」和「断开」两处选同一个回环 VPN。",
         "解锁手机，运行一次，按提示允许访问「设置」。"
     ], answers: [
         .init("签名或续签后想保留 VPN？", "关掉指令顶部的「签名或续签成功后自动断开 VPN」。默认开启，确认安装成功或全部续签成功后才会断开。"),
@@ -512,6 +512,9 @@ private struct SigningGuideDetail: View {
                     GuideShortcutButton(firstRun: firstRun) {
                         addingShortcut = true
                         onAdd?()
+                    }
+                    if let url = AutomaticRenewalShortcut.editorURL {
+                        Link("编辑指令", destination: url)
                     }
                 } header: {
                     if firstRun { Text("首次设置 · 最后一步") }

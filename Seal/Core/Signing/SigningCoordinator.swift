@@ -3735,7 +3735,7 @@ actor SigningCoordinator {
             throw ImportFailure(
                 title: "无法切换蜂窝网络",
                 reason: "快捷指令没有完成蜂窝网络切换。",
-                recovery: "重新添加「Seal 自动续签」，选择回环 VPN 后重试安装。",
+                recovery: "检查「Seal 自动续签」的名称和回环 VPN，允许访问「设置」后重试安装。",
                 code: "SEAL-CELL-SIGN-002",
                 condition: .tunnelUnavailable,
                 action: .reinstallFromSignedArtifact,

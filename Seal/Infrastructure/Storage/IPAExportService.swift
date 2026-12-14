@@ -7,6 +7,17 @@ enum IPAExportService {
         let app: AppRecord
         let originalURL: URL
 
+        // Use the committed certificate ID, never an unsaved draft or an Apple ID team suffix.
+        var exportBundleIdentifier: String? {
+            guard !app.isSeal else { return nil }
+            guard app.belongsInInstalledList && app.usesImportedSigningCertificate else {
+                return app.preferredBundleIdentifier
+            }
+            guard let installed = app.mappedBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !installed.isEmpty, installed != app.originalBundleIdentifier else { return nil }
+            return installed
+        }
+
         init?(app: AppRecord) {
             guard !app.needsIPAImport, !app.ipaRelativePath.isEmpty else { return nil }
             let documents = URL.documentsDirectory
@@ -79,7 +90,7 @@ enum IPAExportService {
 
         // The common case has no edited metadata or plugin draft. Avoid unpacking and
         // recompressing the entire IPA just to share an identical copy.
-        let exportBundleIdentifier = item.app.isSeal ? nil : item.app.preferredBundleIdentifier
+        let exportBundleIdentifier = item.exportBundleIdentifier
         let pluginPlan = try IPAPluginPlan.read(for: source)
         let needsEditedExport = item.app.preferredDisplayName != nil
             || exportBundleIdentifier != nil

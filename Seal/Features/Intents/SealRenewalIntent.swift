@@ -149,6 +149,15 @@ enum SealShortcutCallback {
 enum AutomaticRenewalShortcut {
     static let name = "Seal 自动续签"
     static let callbackHost = "renew-shortcut-result"
+    static let setupHelp = "确认指令名为「Seal 自动续签」，末尾不带数字。编辑指令，在「连接」和「断开」两处选同一个回环 VPN，按提示允许访问「设置」。"
+
+    static var editorURL: URL? {
+        var url = URLComponents()
+        url.scheme = "shortcuts"
+        url.host = "open-shortcut"
+        url.queryItems = [URLQueryItem(name: "name", value: name)]
+        return url.url
+    }
 
     enum Outcome: String, CaseIterable {
         case success, error, cancel
@@ -198,6 +207,7 @@ struct InstallationVPNRun {
     private(set) var verified: Bool?
     private(set) var decided = false
     private(set) var returned = false
+    var receivedPlan = false
     var expired: Bool { startedAt.duration(to: .now) >= .seconds(900) }
 
     mutating func finish(app: UUID, installed: Bool, cancelled: Bool) {
@@ -448,10 +458,10 @@ struct ShortcutVPNRun {
     private var connectionActionCompleted = false
 
     mutating func prepare(hasWork: Bool, active: Set<String>?, firstUse: Bool, mode: String = "") -> String {
-        self = Self()
-        // Initial inventory may still be loading. Always correlate the actual
-        // result, even when the preliminary check skipped Connect.
         let id = UUID().uuidString
+        // An overlapping empty probe must not replace a run awaiting its result.
+        if !hasWork, ticket != nil { return id }
+        self = Self()
         ticket = id
         managedDisconnect = mode == "disconnect"
         // Older workflows only supply the switch at the end of the run.
@@ -545,7 +555,7 @@ struct PrepareRenewalVPNIntent: LiveActivityIntent {
         try Task.checkCancellation()
         let firstUse = !UserDefaults.standard.bool(forKey: renewalVPNConnectCompleted)
         let id = shortcutVPNRun.prepare(hasWork: work, active: active, firstUse: firstUse, mode: vpnMode)
-        let plan = !work ? "无可执行任务" : (shortcutVPNRun.shouldConnect(id) ? "请求连接指定 VPN" : "沿用当前连接")
+        let plan = !work ? "预检跳过连接" : (shortcutVPNRun.shouldConnect(id) ? "请求连接指定 VPN" : "沿用当前连接")
         let mode = vpnMode.isEmpty ? "旧版" : (vpnMode == "disconnect" ? "开启" : "关闭")
         try? await SealAppEnvironment.container?.logStore?.append(category: .renewal,
             message: "快捷指令 VPN（\(id.prefix(8))）自动断开\(mode)，\(plan)")

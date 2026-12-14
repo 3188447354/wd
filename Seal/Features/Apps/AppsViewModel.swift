@@ -1276,6 +1276,7 @@ final class AppsViewModel: ObservableObject {
     /// 由启动流程在空闲时单独执行。
     func load(force: Bool = false, settleOTAOnLoad: Bool = false) async {
         guard force || hasLoaded == false, let appStore else { return }
+        let beforeSync = ProcessInfo.processInfo.systemUptime
         await synchronizeBeforeFirstSnapshot()
         let isInitialListLoad = hasLoaded == false
         let loadStartedAt = ProcessInfo.processInfo.systemUptime
@@ -1310,12 +1311,13 @@ final class AppsViewModel: ObservableObject {
                 let elapsed = ProcessInfo.processInfo.systemUptime - loadStartedAt
                 if let logStore {
                     let count = fetched.count
+                    let syncDuration = String(format: "%.2f", loadStartedAt - beforeSync)
                     let duration = String(format: "%.2f", elapsed)
                     Task {
                         try? await logStore.append(
                             category: .system,
                             level: .info,
-                            message: "应用列表首屏读取完成：本机记录 \(count) 个，耗时 \(duration) 秒"
+                            message: "应用列表首屏读取完成：本机记录 \(count) 个，自身同步 \(syncDuration) 秒，列表读取 \(duration) 秒"
                         )
                     }
                 }
@@ -5376,9 +5378,23 @@ final class AppsViewModel: ObservableObject {
     }
 
     func hasShortcutVPNWork() async -> Bool {
-        guard let appStore, let records = try? await appStore.fetchAll(), shortcutVPNIdle else { return false }
-        let selection = (renewalShortcutHandoff ?? inspectedRenewalSelection())?.appIDs
-        return !RefreshPlanner.cellularCandidates(records, appIDs: selection).isEmpty
+        guard let appStore else { return false }
+        let request = renewalShortcutHandoff ?? inspectedRenewalSelection()
+        // Allow a short inventory refresh to finish without delaying a ready device.
+        for attempt in 0...4 {
+            if attempt > 0 {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return false }
+            }
+            guard !Task.isCancelled, !hasActiveSigningWork, signingTask == nil,
+                  cellularInstallationHandoff?.finished != false else { return false }
+            guard shortcutVPNIdle, let records = try? await appStore.fetchAll(), shortcutVPNIdle else { continue }
+            guard !Task.isCancelled, (renewalShortcutHandoff ?? inspectedRenewalSelection())?.id == request?.id else {
+                return false
+            }
+            if !RefreshPlanner.cellularCandidates(records, appIDs: request?.appIDs).isEmpty { return true }
+            if !records.isEmpty { return false }
+        }
+        return false
     }
 
     func finishStagedCellularRenewalForShortcut(token: String) async -> (message: String, verified: Bool) {
@@ -6257,7 +6273,17 @@ final class AppsViewModel: ObservableObject {
         // the new cleanup-only request as a request to renew every app.
         if let run = installationVPN, run.id == UUID(uuidString: token) {
             if run.expired || run.returned || run.decided { return "finish" }
-            if step == "plan", !supportsInstallationResult { showsRenewalShortcutSetup = true }
+            if step == "plan" {
+                // Result verification is optional for older workflows. Its absence
+                // does not mean the shortcut is missing or the connection failed.
+                installationVPN?.receivedPlan = true
+                showsRenewalShortcutSetup = false
+                let check = supportsInstallationResult ? "开启" : "关闭"
+                Task { [logStore] in
+                    try? await logStore?.append(category: .installation,
+                        message: "快捷指令已接收安装请求，结果核对：\(check)")
+                }
+            }
             if run.path == .cleanup {
                 return step == "plan" && supportsInstallationResult ? "cleanup" : "finish"
             }
@@ -6596,7 +6622,14 @@ final class AppsViewModel: ObservableObject {
               let outcome = AutomaticRenewalShortcut.Outcome(rawValue: rawOutcome) else { return }
         if let run = installationVPN, run.id == id, !run.returned {
             installationVPN?.markReturned()
-            if outcome == .error && (run.decided || run.path == .cleanup) {
+            if outcome != .success || !run.receivedPlan {
+                let stage = run.receivedPlan ? "接收安装请求后" : "未接收安装请求"
+                Task { [logStore] in
+                    try? await logStore?.append(category: .installation, level: .warning,
+                        message: "快捷指令返回：\(stage)，\(outcome.rawValue)")
+                }
+            }
+            if outcome == .error && run.path == .cleanup && !run.receivedPlan {
                 showsRenewalShortcutSetup = true
             }
         }

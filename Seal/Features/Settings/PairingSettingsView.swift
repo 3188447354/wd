@@ -324,25 +324,13 @@ struct PairingSettingsView: View {
             }
             .sealPrimaryAction(cornerRadius: 12)
         case .externalVPN:
-            VStack(spacing: 10) {
-                Text("连接可用的设备隧道后，切回 Seal 会自动检查。")
-                    .font(.footnote)
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .multilineTextAlignment(.center)
-                openExternalVPNButton
-            }
+            Text("开启回环 VPN 后，返回 Seal 会自动检查。")
+                .font(.footnote)
+                .foregroundStyle(Color.sealTextSecondary)
+                .multilineTextAlignment(.center)
         case .repair, nil:
             EmptyView()
         }
-    }
-
-    private var openExternalVPNButton: some View {
-        Button("打开 LocalDevVPN") {
-            openURL(LocalDevVPNLink.enableAndReturn) { opened in
-                if !opened { openURL(LocalDevVPNLink.appStore) }
-            }
-        }
-        .sealOutlineAction(cornerRadius: 12)
     }
 
     private var builtInVPNSetting: some View {
@@ -660,6 +648,12 @@ struct PairingSettingsView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private func copyUDID(_ identifier: String) {
+        UIPasteboard.general.setItems([["public.utf8-plain-text": identifier]], options: [.localOnly: true])
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        UIAccessibility.post(notification: .announcement, argument: "已复制 UDID")
+    }
+
     private func phoneDetailRow(_ title: String, _ value: String, isIdentifier: Bool = false, verified: Bool = false) -> some View {
         HStack(spacing: 12) {
             Text(title)
@@ -790,9 +784,7 @@ struct PairingSettingsView: View {
         if SealVPNRoutePolicy.promptsToEnableBuiltInVPN && !tunnel.isEnabled {
             Button(SealVPNRoutePolicy.enableTunnelTitle) { viewModel.setBuiltInVPNEnabled(true) }
                 .sealOutlineAction(cornerRadius: 12)
-        } else if !SealVPNRoutePolicy.usesBuiltInTunnel {
-            openExternalVPNButton
-        } else {
+        } else if SealVPNRoutePolicy.usesBuiltInTunnel {
             Text("内置回环：\(tunnel.statusText)")
                 .font(.footnote)
                 .foregroundStyle(Color.sealTextSecondary)
@@ -926,8 +918,16 @@ struct PairingSettingsView: View {
             Divider()
             phoneDetailRow("蜂窝数据", accessNetworkStatusText(cellularAvailable), verified: cellularAvailable == true)
             Divider()
-            let identifier = viewModel.pairingRecord?.effectiveDeviceIdentifier ?? ""
-            phoneDetailRow("UDID", identifier.isEmpty ? "—" : identifier, isIdentifier: true)
+            let identifier = viewModel.pairingRecord?.effectiveDeviceIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if identifier.isEmpty || identifier == "—" {
+                phoneDetailRow("UDID", "—", isIdentifier: true)
+            } else {
+                phoneDetailRow("UDID", identifier, isIdentifier: true)
+                    .contentShape(Rectangle())
+                    .onLongPressGesture { copyUDID(identifier) }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAction(named: "复制 UDID") { copyUDID(identifier) }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)

@@ -673,14 +673,6 @@ struct AppSigningSheet: View {
             .padding(.bottom, 8)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("appSigning.bundleIDValidationHint")
-        } else if !installsExistingSignedArtifact, let item = importedCertificate,
-                  status(for: item) == .systemVerification {
-            Text("安装时由 iOS 核验描述文件")
-                .font(.caption)
-                .foregroundStyle(Color.sealTextSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 96)
-                .padding(.bottom, 8)
         }
         Divider().padding(.leading, 14)
     }
@@ -960,7 +952,7 @@ struct AppSigningSheet: View {
     private func certificateMenuTitle(_ item: ImportedSigningCertificate) -> String {
         let name = item.displayName(in: importedCertificates)
         let state = status(for: item)
-        return state == .valid ? name : name + " · " + state.label
+        return state.permitsSigning ? name : name + " · " + state.label
     }
 
     private var footerStatus: PaidCertificateCheck.Status? {

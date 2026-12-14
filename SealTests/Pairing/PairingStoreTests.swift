@@ -6,6 +6,15 @@ import Testing
 
 struct PairingStoreTests {
     @Test
+    func passiveDeviceAccessRequiresWiFiAndTheSameRoute() {
+        let allowed = DeviceNetworkPathPolicy.permitsPassiveCheck
+        #expect(!allowed(false, "loopback", "loopback"))
+        #expect(!allowed(false, "offline", "wifi"))
+        #expect(!allowed(true, "wifi", "changed"))
+        #expect(allowed(true, "wifi", "wifi"))
+    }
+
+    @Test
     func networkAvailabilityUsesEitherUsablePathAndWaitsForBothNegatives() {
         let supports = DeviceNetworkPathPolicy.supportsInterface
         #expect(supports(.satisfied, true, false))
@@ -89,6 +98,28 @@ struct PairingStoreTests {
         #expect(RemotePairingServiceEndpoint.orderedForRetry(endpoints, after: other) == endpoints)
         #expect(RemotePairingServiceEndpoint.orderedForRetry([first], after: other) == [first])
         #expect(RemotePairingServiceEndpoint.orderedForRetry([first, nextPort], after: other) == [first, nextPort])
+    }
+
+    @Test @MainActor
+    func pendingCredentialsDoNotReserveDeviceServicesForInventory() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appending(path: "Source.plist")
+        try PropertyListSerialization.data(
+            fromPropertyList: standardPairingDictionary(udid: "device-123"), format: .binary, options: 0
+        ).write(to: source)
+        let store = PairingStore(fileURL: root.appending(path: "Pairing.plist"))
+        _ = try await store.importFile(at: source)
+        let coordinator = OperationCoordinator()
+        let scanner = DeviceInstalledAppScanner(operationCoordinator: coordinator, pairingStore: store)
+        #expect(await scanner.scanProfileSummaries() == nil)
+        #expect(await scanner.scanUserApplications() == nil)
+        #expect(!coordinator.hasActiveDeviceWork)
+        let lease = try #require(coordinator.begin(.resettingPairing))
+        defer { coordinator.end(lease) }
+        #expect(await scanner.scanProfileSummaries() == nil)
+        #expect(try await store.current()?.validationStatus == .unverified)
     }
 
     @Test

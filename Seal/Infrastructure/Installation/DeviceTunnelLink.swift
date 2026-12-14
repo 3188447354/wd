@@ -15,6 +15,10 @@ enum DeviceNetworkPathPolicy {
         if unrestricted == false && constrained == false { return false }
         return nil
     }
+
+    static func permitsPassiveCheck(wifiAvailable: Bool, expectedRoute: String, currentRoute: String) -> Bool {
+        wifiAvailable && expectedRoute == currentRoute
+    }
 }
 
 /// 发现 Seal 可用的所有隧道设备地址，不按 VPN App 名称或 IP 网段设置白名单。
@@ -65,6 +69,18 @@ enum DeviceTunnelLink {
                 monitor.start(queue: queue)
             }
         }
+    }
+
+    /// Only speculative checks require Wi-Fi. The shortcut's offline write
+    /// and explicit diagnostics must still be able to open a local channel.
+    static func permitsPassiveDeviceCheck(on signature: String) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let wifi = await hasUsableWiFi()
+        guard !Task.isCancelled else { return false }
+        let current = await foregroundRouteSnapshot().signature
+        return !Task.isCancelled && DeviceNetworkPathPolicy.permitsPassiveCheck(
+            wifiAvailable: wifi, expectedRoute: signature, currentRoute: current
+        )
     }
 
     private static func hasUsableNetwork(_ type: NWInterface.InterfaceType) async -> Bool {
@@ -276,9 +292,39 @@ enum DeviceTunnelLink {
 
     // MARK: - ifaddrs
 
+    // An address is only a launch hint for an explicitly configured WireGuard peer.
+    // A failed snapshot must not tear down an active transfer.
+    static func emProxyClientPresent() -> Bool? {
+        readRecords(includingRoutes: false)?.contains { interface in
+            interface.addresses.contains { $0.host == EMProxyPeer.client }
+        }
+    }
+
     private static func records(includingRoutes: Bool = false) -> [InterfaceRecord] {
+        readRecords(includingRoutes: includingRoutes) ?? []
+    }
+
+    // Link-local IPv6 addresses alone are common on idle system utuns. A failed
+    // snapshot must never be interpreted as permission to replace a connection.
+    static func shortcutTunnelSnapshot() async -> Set<String>? {
+        await Task.detached(priority: .utility) { () -> Set<String>? in
+            guard let interfaces = readRecords(includingRoutes: false) else { return nil }
+            var result = Set<String>()
+            for record in interfaces {
+                let addresses = record.addresses.map(\.host).filter {
+                    !$0.lowercased().hasPrefix("fe80:")
+                }.sorted()
+                guard !addresses.isEmpty else { continue }
+                guard record.index != 0 else { return nil }
+                result.insert("\(record.index)|\(record.name)|\(addresses.joined(separator: ","))")
+            }
+            return result
+        }.value
+    }
+
+    private static func readRecords(includingRoutes: Bool) -> [InterfaceRecord]? {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0 else { return [] }
+        guard getifaddrs(&head) == 0 else { return nil }
         defer { freeifaddrs(head) }
 
         var records: [String: InterfaceRecord] = [:]

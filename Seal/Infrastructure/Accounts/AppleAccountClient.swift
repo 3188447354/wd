@@ -8,6 +8,20 @@ enum AppleAuthenticationStage: Sendable {
 
 enum AppleAuthenticationFailure {
     static func make(stage: AppleAuthenticationStage, error: Error) -> ImportFailure {
+        // Lookup and send errors stay in the picker. Only verification reaches sign-in.
+        let failure = error as NSError
+        if stage == .signIn, failure.domain == "AltSign.PhoneVerification", failure.code == 400 {
+            return ImportFailure(
+                title: "请重新验证",
+                reason: "重新登录，选择接收短信的号码，输入本次登录收到的最新验证码。",
+                recovery: "知道了",
+                code: "SEAL-AUTH-107s",
+                action: .reauthenticateAccount,
+                retryDisposition: .manual,
+                operation: .authenticateAccount,
+                origin: .authentication
+            )
+        }
         if stage == .signIn && AppleAuthenticationDiagnosis.isLegacyMacRejected(error) {
             return ImportFailure(
                 title: "无法添加账号",

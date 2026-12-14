@@ -162,7 +162,8 @@ enum SideSignAppSigner {
                             requestedGroups: mappedGroups[id].map { $0 + (additionalAppGroupsByTarget[id] ?? []) },
                             keepPacketTunnel: packetTunnelTargets.contains(id),
                             removedClip: main && removeAppClipAssociation,
-                            importedKeychain: useExplicitTargetProfiles ? requestedKeychain : nil,
+                            importedKeychain: useExplicitTargetProfiles || (main && mainAppKeychainAccessGroups != nil)
+                                ? requestedKeychain : nil,
                             additionalKeychain: additionalKeychainGroupsByTarget[id] ?? []
                         )
                         let actual = SigningCompatibility.snapshot(plan.values)

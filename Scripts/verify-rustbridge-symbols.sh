@@ -32,6 +32,7 @@ echo "Using Rust-matched llvm-nm: $LLVM_NM"
 required_symbols=(
   rust_bridge_connection_log_initialize
   rust_bridge_connection_log_drain
+  rust_bridge_idevice_verify_phone_identity
   rust_bridge_device_free
   rust_bridge_lockdown_free
   rust_bridge_afc_free

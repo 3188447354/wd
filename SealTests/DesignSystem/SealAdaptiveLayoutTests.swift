@@ -3,6 +3,14 @@ import Testing
 @testable import Seal
 
 struct SealAdaptiveLayoutTests {
+    @Test func onlyDuoKeepsItsOriginalTabColors() {
+        #expect(SealTabBackground.preservesDuoPalette(model: "iPhone19,4"))
+        #expect(SealTabBackground.preservesDuoPalette(model: "iPhone Duo"))
+        for model in ["iPhone19,1", "iPhone19,2", "iPhone18,1", "iPad16,3", ""] {
+            #expect(!SealTabBackground.preservesDuoPalette(model: model))
+        }
+    }
+
     @Test func connectionHintsRequireVisibleDevicePage() {
         for active in [true, false] {
             for visible in [true, false] {

@@ -27,9 +27,8 @@ struct SettingsRootView: View {
     @State private var navigationPath = NavigationPath()
     @State private var isAddingAccount = false
     @State private var isOpeningStorage = false
-    @State private var clientConfiguration: SealClientConfiguration?
 
-    @AppStorage("appearance.mode") private var appearanceRawValue = SealAppearance.system.rawValue
+    @AppStorage(SealAppearance.storageKey) private var appearance: SealAppearance = .system
     @AppStorage("appearance.accent") private var accentRawValue = SealAccentTheme.system.rawValue
     @AppStorage(SealAccentTheme.customHexStorageKey) private var customAccentHex = SealAccentTheme.defaultCustomHex
 
@@ -51,9 +50,6 @@ struct SettingsRootView: View {
                 message: Text(failure.userMessage),
                 dismissButton: .default(Text(failure.recovery))
             )
-        }
-        .task {
-            clientConfiguration = await SealClientConfigurationStore.shared.configuration()
         }
         .task {
             await viewModel.load()
@@ -209,7 +205,7 @@ struct SettingsRootView: View {
                     Button(action: onAppearanceThemeRequested) {
                         settingsRow(
                             title: "外观与主题",
-                            value: "\(currentAppearanceTitle) · \(currentAccentTitle)",
+                            value: "\(appearance.title) · \(currentAccentTitle)",
                             icon: "circle.lefthalf.filled",
                             showsChevron: true
                         )
@@ -275,21 +271,6 @@ struct SettingsRootView: View {
                     .buttonStyle(.plain)
                     sectionDivider
 
-                    if let helpURL = clientConfiguration?.helpURL {
-                        Link(destination: helpURL) {
-                            settingsRow(title: "帮助中心", value: nil, icon: "questionmark.circle", showsChevron: true)
-                        }
-                        .buttonStyle(.plain)
-                        sectionDivider
-                    }
-                    if let statusURL = clientConfiguration?.statusURL {
-                        Link(destination: statusURL) {
-                            settingsRow(title: "服务状态", value: nil, icon: "waveform.path", showsChevron: true)
-                        }
-                        .buttonStyle(.plain)
-                        sectionDivider
-                    }
-
                     Button { open(.community) } label: {
                         settingsRow(
                             title: "加入社群",
@@ -348,9 +329,7 @@ struct SettingsRootView: View {
         // Restore the root page's tab bar after a destination hides it.
         .toolbar(.visible, for: .tabBar)
         .refreshable {
-            async let config = SealClientConfigurationStore.shared.configuration(force: true)
             await viewModel.load(force: true)
-            clientConfiguration = await config
             await viewModel.refreshStorageUsage()
         }
     }
@@ -393,20 +372,8 @@ struct SettingsRootView: View {
         .buttonStyle(.plain)
     }
 
-    private var currentAppearanceTitle: String {
-        (SealAppearance(rawValue: appearanceRawValue) ?? .system).title
-    }
-
     private var currentAccentTitle: String {
         return (SealAccentTheme(rawValue: accentRawValue) ?? .system).title
-    }
-
-    private func appearanceIcon(_ appearance: SealAppearance) -> String {
-        switch appearance {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max.fill"
-        case .dark: return "moon.fill"
-        }
     }
 
     private func settingsSection<Content: View>(
@@ -547,7 +514,6 @@ private func sectionTitle(_ title: String) -> some View {
 
 
 struct AppearanceThemeSheet: View {
-    @Binding var appearanceRawValue: String
     @Binding var accentRawValue: String
     @Binding var customAccentHex: String
     let onCustomColorRequested: () -> Void
@@ -565,7 +531,7 @@ struct AppearanceThemeSheet: View {
     private var appearanceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             drawerSectionTitle("\u{5916}\u{89C2}")
-            appearanceSegment
+            AppearanceModePicker()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 14)
@@ -581,48 +547,6 @@ struct AppearanceThemeSheet: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 14)
         .sealContentCard(.compact)
-    }
-
-    private var appearanceSegment: some View {
-        HStack(spacing: 4) {
-            ForEach(SealAppearance.allCases) { item in
-                Button {
-                    appearanceRawValue = item.rawValue
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: appearanceIcon(item))
-                            .font(.system(size: 13, weight: .semibold))
-                        Text(appearanceDisplayTitle(item))
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 40)
-                    .foregroundStyle(
-                        appearanceRawValue == item.rawValue
-                            ? Color.sealAccent
-                            : Color.sealTextSecondary
-                    )
-                    .background {
-                        if appearanceRawValue == item.rawValue {
-                            Capsule(style: .continuous)
-                                .fill(Color.sealAccent.opacity(0.12))
-                                .overlay {
-                                    Capsule(style: .continuous)
-                                        .stroke(Color.sealAccent.opacity(0.24), lineWidth: 0.8)
-                                }
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(3)
-        .background(Color.sealSurfaceElevated, in: Capsule(style: .continuous))
-        .overlay {
-            Capsule(style: .continuous)
-                .stroke(Color.sealHairline.opacity(0.55), lineWidth: 0.8)
-        }
     }
 
     private var accentThemeGrid: some View {
@@ -728,14 +652,6 @@ struct AppearanceThemeSheet: View {
         }
         .buttonStyle(.plain)
     }
-    private func appearanceDisplayTitle(_ appearance: SealAppearance) -> String {
-        switch appearance {
-        case .system: return "\u{81EA}\u{52A8}"
-        case .light: return "\u{6D45}\u{8272}"
-        case .dark: return "\u{6DF1}\u{8272}"
-        }
-    }
-
     private func accentDisplayTitle(_ theme: SealAccentTheme) -> String {
         switch theme {
         case .system: return "\u{5B9D}\u{77F3}\u{84DD}"
@@ -753,17 +669,46 @@ struct AppearanceThemeSheet: View {
             .foregroundStyle(Color.sealTextSecondary)
             .singleLine()
     }
-
-    private func appearanceIcon(_ appearance: SealAppearance) -> String {
-        switch appearance {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max.fill"
-        case .dark: return "moon.fill"
-        }
-    }
 }
 
+private struct AppearanceModePicker: View {
+    @AppStorage(SealAppearance.storageKey) private var saved: SealAppearance = .system
+    @State private var pending: SealAppearance?
+    private var selection: SealAppearance { pending ?? saved }
 
+    var body: some View {
+        // 交给系统处理按压、横拖和松手吸附。局部使用中性色，隔离根视图的主题色。
+        Picker("外观", selection: Binding(get: { selection }, set: { select($0) })) {
+            ForEach(SealAppearance.allCases) { item in
+                Text(item == .system ? "自动" : item.title).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.large)
+        .tint(Color.primary)
+        .frame(minHeight: 44)
+        .accessibilityIdentifier("appearance-mode-picker")
+        // 先更新控件，快速切换时只提交最终选择。关闭抽屉时立即保存。
+        .task(id: pending) {
+            guard pending != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard !Task.isCancelled else { return }
+            applyPending()
+        }
+        .onDisappear { applyPending() }
+    }
+
+    private func select(_ mode: SealAppearance) {
+        guard mode != selection else { return }
+        pending = mode == saved ? nil : mode
+    }
+
+    private func applyPending() {
+        guard let pending else { return }
+        if saved != pending { saved = pending }
+        self.pending = nil
+    }
+}
 
 private struct LocationSettingsLink<Content: View>: View {
     let simulation: LocationSimulationCoordinator

@@ -85,7 +85,7 @@ cp -cR "$product" "$work_dir/package/Payload/Seal.app"
 # Keep test bundles and unexpected components out of every distribution package.
 # Remove only known test artifacts from this staging copy, never from build products.
 python3 - "$work_dir/package/Payload/Seal.app" <<'PYTHON'
-import pathlib, shutil, sys
+import hashlib, pathlib, shutil, sys
 app = pathlib.Path(sys.argv[1])
 # Unsigned distribution must use canonical IDs; signing tools append their own team ID.
 import plistlib
@@ -96,6 +96,15 @@ old_id = main["CFBundleIdentifier"]
 base_id = main.get("SealOriginalBundleIdentifier", "com.mjorb.seal")
 if base_id != "com.mjorb.seal" or not (old_id == base_id or old_id.startswith(base_id + ".")):
     raise SystemExit("Unexpected Seal bundle identity")
+# The guide is offline-only. Check the signed original before replacing the last good IPA.
+key = hashlib.sha256(base_id.lower().encode()).hexdigest()
+shortcut = pathlib.Path("RenewalShortcuts") / key / "SealRenewal.shortcut"
+source = pathlib.Path("Seal/Resources") / shortcut
+if not source.is_file() or not (app / shortcut).is_file():
+    raise SystemExit("Missing bundled Seal renewal shortcut")
+workflow = source.read_bytes()
+if not workflow.startswith(b"AEA1") or (app / shortcut).read_bytes() != workflow:
+    raise SystemExit("Invalid or stale bundled Seal renewal shortcut")
 main["CFBundleIdentifier"] = base_id
 with main_info.open("wb") as f:
     plistlib.dump(main, f, fmt=plistlib.FMT_BINARY, sort_keys=False)

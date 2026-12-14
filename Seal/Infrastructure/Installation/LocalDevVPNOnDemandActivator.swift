@@ -2,6 +2,8 @@ import Foundation
 import Minimuxer
 
 protocol VPNOnDemandActivating: Sendable {
+    /// Release only services owned by this process. Never disconnect a system VPN here.
+    func releaseLocalService() async
     func probeTunnel() async -> Bool
     /// For an operation that needs the route now. The default keeps test and
     /// alternate activators source-compatible; Seal's router overrides it for
@@ -19,6 +21,8 @@ protocol VPNOnDemandActivating: Sendable {
 }
 
 extension VPNOnDemandActivating {
+    func releaseLocalService() async {}
+
     func reachableDeviceHosts(port: UInt16) async -> [String] {
         await reachableDeviceHosts()
     }

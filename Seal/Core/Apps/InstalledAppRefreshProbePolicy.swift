@@ -13,6 +13,13 @@ enum InstalledAppRefreshProbePolicy {
         return now.timeIntervalSince(lastInstalledAt) >= postInstallVisibilityGrace
     }
 
+    /// 蜂窝下仅为未决的卸载记录补查现有设备通道，不触发描述文件扫描或切换 VPN。
+    static func canProbeUnresolvedInventory(
+        hasCandidates: Bool, foreground: Bool, busy: Bool, hasTunnel: Bool
+    ) -> Bool {
+        hasCandidates && foreground && !busy && hasTunnel
+    }
+
     static func normalizedBundleIdentifier(_ value: String?) -> String? {
         guard let value else { return nil }
         let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

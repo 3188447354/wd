@@ -185,14 +185,10 @@ actor SelfReplacementCoordinator: SelfReplacing {
         }
         let id = UUID()
         let candidate = try ipaIdentityReader.read(ipaData: ipaData, transactionID: id)
-        if let current = running.mainTargetForSelfUpdate, current.status == .signerIdentified {
-            guard let currentAccess = current.signedAccessIdentity,
-                  let next = candidate.targets.first(where: { $0.kind == .mainApp }),
-                  next.teamIdentifier == current.teamIdentifier,
-                  next.bundleIdentifier == current.bundleIdentifier,
-                  next.signedAccessIdentity?.preservesAccess(from: currentAccess) == true else {
-                throw SelfReplacementFailure.candidateAccessChanged
-            }
+        if let mismatch = candidate.mainAppAccessMismatch(from: running, verifyTemplate: SealKeychainAccessGroup.verifiedAccess) {
+            try? await logStore?.append(category: .installation, level: .error,
+                message: "Seal 安装前核验未通过：\(mismatch.rawValue)", code: "SEAL-SELF-117")
+            throw SelfReplacementFailure.candidateAccessChanged
         }
         // 跨大版本更新（如旧测试版 → 新版）时主程序/扩展组合本来就会不同：
         // 过去这里直接抛错拒绝安装，导致「旧测试版永远升不上新版」。

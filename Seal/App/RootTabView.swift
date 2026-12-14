@@ -3,6 +3,7 @@ import SwiftUI
 // 只 import ActivityKit 会编译不过。
 import WidgetKit
 import UIKit
+import UserNotifications
 
 private struct ExternalJITRequest {
     let bundleIdentifier: String?
@@ -43,6 +44,8 @@ struct RootTabView: View {
     @AppStorage("firstRun.appID") private var firstRunAppID = ""
     @AppStorage("firstRun.active") private var firstRunIsActive = false
     @State private var isFirstRunWelcomePresented = false
+    @State private var setupPrompt: SetupPrompt?
+    @State private var permissionsFinished = false
     @State private var firstRunIgnoredImportID: UUID?
     @State private var firstRunCompletedNow = false
     @State private var selection: AppSection = .apps
@@ -75,7 +78,6 @@ struct RootTabView: View {
     /// 全局抽屉仲裁器：根层持有，注入应用页共用 —— 更新抽屉、外观抽屉与
     /// 应用页四张业务抽屉同一时刻只许一张在场（2026-10-23 统一仲裁域）。
     @State private var sheetArbiter = SheetArbiter()
-    @AppStorage("appearance.mode") private var appearanceRawValue = SealAppearance.system.rawValue
     @AppStorage("appearance.accent") private var accentRawValue = SealAccentTheme.system.rawValue
     @AppStorage(SealAccentTheme.customHexStorageKey) private var customAccentHex = SealAccentTheme.defaultCustomHex
     @AppStorage(PairingCodeNotification.pendingOpenKey) private var hasPendingPairingNotificationTap = false
@@ -108,7 +110,7 @@ struct RootTabView: View {
         let operationRouting = operationRouting(lifecycle)
         let urls = urlHandling(operationRouting)
         let appearance = appearancePresentation(urls)
-        return firstRunHandling(integrityPresentation(appearance))
+        return permissionHandling(firstRunHandling(integrityPresentation(appearance)))
             .task { await sourcesViewModel.loadLocalCache() }
             .task { await sourcesViewModel.loadOfficialPublicCache() }
             .task { await sourcesViewModel.restoreSourceDownloadStatus() }
@@ -169,7 +171,7 @@ struct RootTabView: View {
     private func remoteNoticePresentation<Content: View>(_ content: Content) -> some View {
         content
         .tint(.sealAccent)
-        .preferredColorScheme(SealAppearance(rawValue: appearanceRawValue)?.colorScheme)
+        .modifier(SealAppearancePreference())
         .toolbar(sheetArbiter.current == .appUpdate || sheetArbiter.current == .announcement
                  || (selection == .sources && hidesSourceTabBar) ? .hidden : .automatic, for: .tabBar)
         .sealScreenBackground()
@@ -251,10 +253,15 @@ struct RootTabView: View {
             updateCoordinator.sceneDidChange(isActive: scenePhase == .active)
             schedulePendingPairingScreenRequest()
             routeToAppsForPendingBackgroundRenewalResult()
+            while UIApplication.shared.applicationState != .active {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
             await LocalNetworkPermissionPrimer.requestIfNeeded()
+            await advancePermissions()
             await performLaunchCheck(force: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            handleIncomingURL()
             schedulePendingPairingScreenRequest()
             routeToAppsForPendingBackgroundRenewalResult()
         }
@@ -350,7 +357,16 @@ struct RootTabView: View {
     private func urlHandling<Content: View>(_ content: Content) -> some View {
         content
             .overlay(alignment: .top) {
-                if scenePhase == .active && selection == .apps && !isHandlingIncomingFile,
+                if scenePhase == .active && selection == .apps && isHandlingIncomingFile && appsViewModel.phase == .idle
+                    && appsViewModel.sheetDraft == nil && appsViewModel.alertFailure == nil && receivedFileID == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在接收 IPA").font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .allowsHitTesting(false)
+                } else if scenePhase == .active && selection == .apps && !isHandlingIncomingFile,
                    let receivedFileID {
                     Text("IPA 已导入")
                         .font(.subheadline.weight(.medium))
@@ -366,6 +382,7 @@ struct RootTabView: View {
                         }
                 }
             }
+            .onChange(of: appsViewModel.incomingCertificate?.id) { _, id in if id == nil { handleIncomingURL() } }
             .onChange(of: incomingURLQueue.requests.map(\.id), initial: true) { _, _ in handleIncomingURL() }
             .onChange(of: scenePhase) { _, _ in handleIncomingURL() }
             .onChange(of: appsViewModel.sheetDraft?.id) { _, _ in handleIncomingURL() }
@@ -377,7 +394,7 @@ struct RootTabView: View {
     }
 
     private func handleIncomingURL() {
-        let canImport = !isHandlingIncomingFile && scenePhase == .active
+        let canImport = !isHandlingIncomingFile && scenePhase == .active && appsViewModel.incomingCertificate == nil
             && sheetArbiter.current != .announcement
             && appsViewModel.sheetDraft == nil && appsViewModel.phase == .idle
             && !appsViewModel.hasImportTransfer
@@ -404,7 +421,17 @@ struct RootTabView: View {
             let jitRequest = Self.isExternalJITURL(request.url)
             if jitRequest { return scenePhase == .active }
             return !request.url.isFileURL || canImport
-        }) else { return }
+        }) else {
+            if scenePhase == .active && incomingURLQueue.requests.contains(where: { $0.url.isFileURL }) {
+                let waiting = [
+                    (isHandlingIncomingFile, "上一份分享"), (appsViewModel.sheetDraft != nil, "导入确认"),
+                    (appsViewModel.phase != .idle || appsViewModel.hasImportTransfer, "当前任务"),
+                    (sheetArbiter.current == .announcement, "公告"), (requiresUpdate, "更新")
+                ].compactMap { $0.0 ? $0.1 : nil }
+                incomingURLQueue.diagnostic?("外部分享等待处理，等待项=\(waiting.joined(separator: "、"))")
+            }
+            return
+        }
         let request = incomingURLQueue.take(at: index)
         let url = request.url
         #if DEBUG
@@ -424,14 +451,16 @@ struct RootTabView: View {
             }
             opensPendingApps = true
             selection = .apps
+            receivedFileID = nil
             isHandlingIncomingFile = true
             Task {
                 let completion = appsViewModel.importCompletionCount
-                let accepted = await appsViewModel.importSharedFile(request)
+                let accepted = await incomingURLQueue.importOnce(request) { file in
+                    await appsViewModel.importSharedFile(request, from: file)
+                }
                 if accepted && scenePhase == .active && selection == .apps && appsViewModel.importCompletionCount != completion {
                     receivedFileID = request.id
                 }
-                incomingURLQueue.finish(request, accepted: accepted)
                 isHandlingIncomingFile = false
                 handleIncomingURL()
             }
@@ -668,7 +697,6 @@ struct RootTabView: View {
             }
         }) {
             AppearanceThemeSheet(
-                appearanceRawValue: $appearanceRawValue,
                 accentRawValue: $accentRawValue,
                 customAccentHex: $customAccentHex,
                 onCustomColorRequested: {
@@ -807,6 +835,90 @@ struct RootTabView: View {
         // Each column constrains its own content; the tab controller owns the whole window.
     }
 
+    private enum SetupPrompt: String, Identifiable {
+        case vpn, notifications
+        var id: String { rawValue }
+        var title: String { self == .vpn ? "开启内置回环" : "开启通知" }
+        var action: String { self == .vpn ? "允许配置" : "开启通知" }
+        var message: String {
+            self == .vpn
+                ? "配对、签名或续签需要连接设备时，Seal 会自动连接。可在「我的」→「设备」关闭。"
+                : "接收应用到期提醒、配对码和续签结果。"
+        }
+    }
+
+    private static let notificationOfferKey = "seal.setup.offeredNotifications.v1"
+
+    private func permissionHandling<Content: View>(_ content: Content) -> some View {
+        content
+            .alert(item: $setupPrompt) { prompt in
+                Alert(title: Text(prompt.title), message: Text(prompt.message),
+                      primaryButton: .default(Text(prompt.action)) { respond(to: prompt, allow: true) },
+                      secondaryButton: .cancel(Text("稍后")) { respond(to: prompt, allow: false) })
+            }
+            .task(id: scenePhase) {
+                if scenePhase == .active {
+                    await SealPacketTunnelController.shared.refreshStatus(reload: true)
+                }
+            }
+            .onChange(of: permissionsFinished) { _, finished in
+                guard finished else { return }
+                presentDeferredUpdateIfPossible()
+                if shouldPresentIntegrityWarning { isTamperWarningPresented = true }
+            }
+    }
+
+    private func respond(to prompt: SetupPrompt, allow: Bool) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            switch prompt {
+            case .vpn:
+                let tunnel = SealPacketTunnelController.shared
+                if allow { await tunnel.configureForAutomaticUse() }
+                else { tunnel.skipSetup() }
+            case .notifications:
+                if allow { await settingsViewModel.requestWelcomeNotifications() }
+            }
+            await advancePermissions()
+        }
+    }
+
+    private func advancePermissions() async {
+        guard !permissionsFinished, setupPrompt == nil else { return }
+        if ProcessInfo.processInfo.arguments.contains(uiTestingAgreementAcceptedArgument) {
+            permissionsFinished = true
+            return
+        }
+        let controller = SealPacketTunnelController.shared
+        await controller.refreshStatus()
+        let defaults = UserDefaults.standard
+        var next: SetupPrompt?
+        if controller.shouldOfferSetup {
+            next = .vpn
+        } else if !defaults.bool(forKey: Self.notificationOfferKey) {
+            if await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .notDetermined {
+                next = .notifications
+            } else {
+                defaults.set(true, forKey: Self.notificationOfferKey)
+            }
+        }
+        guard let next else {
+            permissionsFinished = true
+            return
+        }
+        // Never stack a setup prompt over a system dialog, a shared file or an active task.
+        while UIApplication.shared.applicationState != .active || hasPresentedUIKitModal ||
+              !sheetArbiter.isIdle || !canPresentDeferredUpdate || !incomingURLQueue.requests.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+        }
+        guard !Task.isCancelled else { return }
+        switch next {
+        case .vpn: controller.skipSetup()
+        case .notifications: defaults.set(true, forKey: Self.notificationOfferKey)
+        }
+        setupPrompt = next
+    }
+
     private func firstRunHandling<Content: View>(_ content: Content) -> some View {
         content
             .environment(\.sealFirstRunFocus, firstRunFocus)
@@ -859,7 +971,7 @@ struct RootTabView: View {
     }
 
     private var canPresentFirstRunWelcome: Bool {
-        firstRunStatus == SealFirstRunEntry.welcome
+        permissionsFinished && firstRunStatus == SealFirstRunEntry.welcome
             && scenePhase == .active
             && sheetArbiter.isIdle
             && !isTamperWarningPresented
@@ -1087,7 +1199,7 @@ struct RootTabView: View {
     }
 
     private var shouldPresentIntegrityWarning: Bool {
-        firstRunStatus != SealFirstRunEntry.welcome
+        permissionsFinished && firstRunStatus != SealFirstRunEntry.welcome
             && currentIntegrityWarningSignature.isEmpty == false
             && currentIntegrityWarningSignature != integrityWarningDismissedSignature
     }
@@ -1166,7 +1278,7 @@ struct RootTabView: View {
     }
 
     private static func isRenewalCallback(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "seal" && url.host?.lowercased() == AutomaticRenewalShortcut.callbackHost
+        SealShortcutCallback.accepts(url)
     }
 
     private var blocksRegularInteractionForUpdate: Bool {
@@ -1193,9 +1305,11 @@ struct RootTabView: View {
             }
         case .importSharedPackage(let request):
             Task {
-                let accepted = await appsViewModel.importSelfUpdateFile(request.url)
-                incomingURLQueue.finish(request, accepted: accepted)
+                _ = await incomingURLQueue.importOnce(request) { file in
+                    await appsViewModel.importSelfUpdateFile(file)
+                }
                 isRunningUpdateAction = false
+                handleIncomingURL()
             }
         }
     }
@@ -1248,7 +1362,7 @@ struct RootTabView: View {
     }
 
     private var wantsRemoteNoticePresentation: Bool {
-        (updateCoordinator.presentedNotice != nil || !pendingAnnouncements.isEmpty)
+        permissionsFinished && (updateCoordinator.presentedNotice != nil || !pendingAnnouncements.isEmpty)
             && sheetArbiter.isIdle
             && scenePhase == .active
             && firstRunStatus != SealFirstRunEntry.welcome
@@ -1269,7 +1383,7 @@ struct RootTabView: View {
             wantsUpdateSheet = true
             // 当前有抽屉或应用页自己的系统呈现层时，只记住提示意图。
             // 尤其不能为了更新提示关闭正在进行的签名/续签操作。
-            guard firstRunStatus != SealFirstRunEntry.welcome, !firstRunIsActive,
+            guard permissionsFinished, firstRunStatus != SealFirstRunEntry.welcome, !firstRunIsActive,
                   scenePhase == .active, !isTamperWarningPresented,
                   sheetArbiter.current == nil, canPresentDeferredUpdate else { return }
         }
@@ -1301,6 +1415,7 @@ struct RootTabView: View {
             && !appsViewModel.isLaunchingRenewalShortcut
             && !appsViewModel.showsRenewalShortcutSetup
             && !appsViewModel.isImporterPresented
+            && appsViewModel.incomingCertificate == nil
             && !appsViewModel.hasImportTransfer
             && !appsViewModel.isImportSheetPresented
             && appsViewModel.accountSelectionApp == nil

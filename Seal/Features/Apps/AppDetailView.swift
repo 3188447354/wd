@@ -171,7 +171,9 @@ struct AppDetailView: View {
                 if app.usesImportedSigningCertificate {
                     detailRow("签名方式", "付费证书")
                     Divider()
-                    detailRow("证书名称", viewModel.importedCertificateName(for: app) ?? "原证书未保存在本机")
+                    ImportedCertificateNameRow(app: app) { name in
+                        detailRow("证书名称", name ?? "原证书未保存在本机")
+                    }
                     if let serial = app.certificateSerialNumber, !serial.isEmpty {
                         Divider()
                         serialDetailRow("证书序列号", serial)
@@ -512,4 +514,23 @@ struct AppDetailView: View {
         }
     }
 
+}
+
+/// 详情与操作抽屉只保留显示名，避免每次 SwiftUI 重绘都在主线程解码私钥和描述文件。
+struct ImportedCertificateNameRow<Content: View>: View {
+    let app: AppRecord
+    @ViewBuilder let content: (String?) -> Content
+    @State private var name: String? = "读取中…"
+
+    var body: some View {
+        content(name)
+            .task(id: app) {
+                name = "读取中…"
+                let resolved = await Task.detached(priority: .userInitiated) { [app] in
+                    AppsViewModel.importedCertificateName(for: app)
+                }.value
+                guard !Task.isCancelled else { return }
+                name = resolved
+            }
+    }
 }

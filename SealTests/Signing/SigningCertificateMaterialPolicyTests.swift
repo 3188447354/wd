@@ -178,3 +178,118 @@ struct SigningCertificateMaterialPolicyTests {
         #expect(refreshed.p12(for: "BB22") == Data([2]))
     }
 }
+
+struct SigningMaterialQueueTests {
+    private actor Material {
+        var requests = 0
+        var ready = false
+
+        func prepare() async throws {
+            if ready { return }
+            requests += 1
+            try await Task.sleep(for: .milliseconds(10))
+            ready = true
+        }
+    }
+
+    @Test
+    func onlyConfirmedRejectionAllowsANewCreationAttempt() async {
+        let round = RenewalCertificateRound()
+        let granted = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for _ in 0..<20 { group.addTask { await round.beginCreation(team: "TEAM1") } }
+            var count = 0
+            for await result in group where result { count += 1 }
+            return count
+        }
+        #expect(granted == 1)
+        #expect(await round.beginCreation(team: "TEAM2"))
+        #expect(await round.beginCreation(team: "TEAM1") == false)
+        await round.rejectedCreation(team: "TEAM1")
+        #expect(await round.beginCreation(team: "TEAM1"))
+        #expect(await round.beginCreation(team: "TEAM2") == false)
+    }
+
+    @Test
+    func cancelledWaiterCannotStartSigningOrBlockTheNextTask() async throws {
+        let queue = SigningMaterialQueue()
+        let id = UUID()
+        let waiting = try await queue.withAccess(id) {
+            let task = Task { try await queue.withAccess(id) { 1 } }
+            try await Task.sleep(for: .milliseconds(10))
+            task.cancel()
+            return task
+        }
+        do {
+            _ = try await waiting.value
+            Issue.record("取消后仍然开始签名")
+        } catch is CancellationError {}
+        let next = try await queue.withAccess(id) { 2 }
+        #expect(next == 2)
+    }
+
+    @Test
+    func simultaneousFallbacksShareOneCreation() async throws {
+        let queue = SigningMaterialQueue()
+        let material = Material()
+        let id = UUID()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    try await queue.withAccess(id) { try await material.prepare() }
+                }
+            }
+            try await group.waitForAll()
+        }
+        #expect(await material.requests == 1)
+    }
+
+    @Test
+    func capacityErrorsDoNotCrossAccountsOrRounds() async throws {
+        let queue = SigningMaterialQueue()
+        let id = UUID()
+        let other = UUID()
+        try await RenewalCertificateRound.$current.withValue(RenewalCertificateRound()) {
+            for _ in 0..<2 {
+                do {
+                    try await queue.withAccess(id) {
+                        if await RenewalCertificateRound.current?.limit(for: id) != nil {
+                            Issue.record("重复申请")
+                        }
+                        throw ImportFailure(title: "额度", reason: "额度", recovery: "好", code: "SEAL-CERT-204b")
+                    }
+                } catch let failure as ImportFailure {
+                    #expect(failure.code == "SEAL-CERT-204b")
+                }
+            }
+            let result = try await queue.withAccess(other) { 7 }
+            #expect(result == 7)
+        }
+        let result = try await RenewalCertificateRound.$current.withValue(RenewalCertificateRound()) {
+            try await queue.withAccess(id) { 8 }
+        }
+        #expect(result == 8)
+    }
+
+    @Test
+    func unknownCreationResultBlocksFurtherWritesButAppErrorsDoNot() async {
+        let round = RenewalCertificateRound()
+        let id = UUID()
+        for code in ["SEAL-PROFILE-335", "SEAL-CERT-209d"] {
+            await round.record(ImportFailure(title: "", reason: "", recovery: "", code: code), for: id)
+            let failure = await round.limit(for: id)
+            #expect((failure != nil) == (code == "SEAL-CERT-209d"))
+        }
+    }
+
+    @Test
+    func missingKeysAndOtherInstancesNeverAuthorizeDirectRotation() {
+        for own in [false, true] {
+            for reason in [SigningCertificateRotationReason.missingPrivateKey, .invalidValidity, .insufficientLifetime] {
+                let candidate = SigningCertificateRotationCandidate(
+                    serialNumber: "ABCD", reason: reason, isRunningSealCertificate: own
+                )
+                #expect(candidate.permitsDirectRotation == (own && reason != .missingPrivateKey))
+            }
+        }
+    }
+}

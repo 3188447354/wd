@@ -25,8 +25,58 @@ enum SealKeychainAccessGroup {
 
     static let accessGroup: String? = {
         guard let signedIdentity else { return nil }
-        return signedIdentity.keychainAccessGroups?.first ?? signedIdentity.applicationIdentifier
+        return (signedIdentity.desktopTemplateReplacement ?? signedIdentity).orderedGroups.first
     }()
+
+    /// 仅当前进程自己的确切模板可迁移。仅追加同一应用的条目，重复项必须逐字节一致。
+    /// 查询、写入或回读失败一律停止覆盖，不删除任何旧条目。
+    static func verifiedAccess(_ source: SignedAppAccessIdentity) throws -> SignedAppAccessIdentity {
+        guard let target = source.desktopTemplateReplacement else { return source }
+        guard source == signedIdentity, let template = source.orderedGroups.first,
+              accessGroup == target.applicationIdentifier else { throw SelfAccessMismatch.running }
+        let services = SealKeychainServices.all + [
+            CredentialVaultKeyStore.service, ImportedSigningCertificate.keychainService,
+            "com.mjorb.seal.installed-certificate-recovery", "com.mjorb.seal.github-source"
+        ]
+        for service in services {
+            let base: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                kSecAttrSynchronizable as String: false
+            ]
+            var query = base
+            query[kSecMatchLimit as String] = kSecMatchLimitAll
+            query[kSecReturnAttributes as String] = true
+            query[kSecReturnData as String] = true
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound { continue }
+            guard status == errSecSuccess, let rows = result as? [[String: Any]] else {
+                throw SelfAccessMismatch.defaultGroup
+            }
+            for row in rows {
+                guard let group = row[kSecAttrAccessGroup as String] as? String else {
+                    throw SelfAccessMismatch.defaultGroup
+                }
+                if target.orderedGroups.contains(group) { continue }
+                guard group == template, let account = row[kSecAttrAccount as String] as? String,
+                      let bytes = row[kSecValueData as String] as? Data,
+                      let protection = row[kSecAttrAccessible as String] as? String,
+                      row[kSecAttrAccessControl as String] == nil else { throw SelfAccessMismatch.defaultGroup }
+                var destination = scoped(base)
+                destination[kSecAttrAccount as String] = account
+                var insert = destination
+                insert[kSecAttrAccessible as String] = protection
+                insert[kSecValueData as String] = bytes
+                let added = SecItemAdd(insert as CFDictionary, nil)
+                guard added == errSecSuccess || added == errSecDuplicateItem else { throw SelfAccessMismatch.defaultGroup }
+                destination[kSecReturnData as String] = true
+                var copy: CFTypeRef?
+                guard SecItemCopyMatching(destination as CFDictionary, &copy) == errSecSuccess,
+                      copy as? Data == bytes else { throw SelfAccessMismatch.defaultGroup }
+            }
+        }
+        return target
+    }
 
     static func scoped(_ query: [String: Any]) -> [String: Any] {
         guard let accessGroup else { return query }

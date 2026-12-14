@@ -329,11 +329,11 @@ actor AppFileStore: ImportFileStore {
         var nestedIPAEntry: Entry?
         var nestedIPAEntryCount = 0
         for entry in archive {
-            if entry.path.hasPrefix("Payload/") {
+            if IPAArchivePathPolicy.containsPayload(entry.path) {
                 hasPayload = true
                 break
             }
-            if entry.type == .file && entry.path.lowercased().hasSuffix(".ipa") {
+            if entry.type == .file && entry.path.lowercased().hasSuffix(".ipa") && !IPAArchivePathPolicy.isPackagingMetadata(entry.path) {
                 nestedIPAEntryCount += 1
                 if nestedIPAEntryCount == 1 {
                     nestedIPAEntry = entry
@@ -393,14 +393,14 @@ actor AppFileStore: ImportFileStore {
 
     private func archiveContainsPayloadApp(_ archive: Archive) -> Bool {
         archive.contains { entry in
-            let path = entry.path.lowercased()
-            return path.hasPrefix("payload/") && path.contains(".app/")
+            let path = entry.path
+            return IPAArchivePathPolicy.containsPayload(path) && path.lowercased().contains(".app/")
         }
     }
 
     private func extractSingleIPA(from archive: Archive, to stagedURL: URL) throws {
         let ipaEntries = archive.filter { entry in
-            entry.type == .file && entry.path.lowercased().hasSuffix(".ipa")
+            entry.type == .file && entry.path.lowercased().hasSuffix(".ipa") && !IPAArchivePathPolicy.isPackagingMetadata(entry.path)
         }
 
         guard ipaEntries.count == 1, let ipaEntry = ipaEntries.first else {

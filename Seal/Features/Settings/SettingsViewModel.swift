@@ -4,6 +4,20 @@ import Foundation
 import UIKit
 @preconcurrency import AltSign
 
+/// This affects the recovery action only. A route failure cannot revoke a verified pairing.
+enum PairingRecoveryHint {
+    static func isCandidate(code: String, wifi: Bool, hasTunnel: Bool, sameRoute: Bool) -> Bool {
+        guard wifi, hasTunnel, sameRoute else { return false }
+        switch code {
+        case "SEAL-INSTALL-705", "SEAL-INSTALL-706b", "SEAL-INSTALL-706t",
+             "SEAL-INSTALL-708", "SEAL-INSTALL-709", "SEAL-INSTALL-710":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 enum SettingsRoute: Hashable {
     case account
     case addAccount
@@ -216,11 +230,18 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var selfManagement: SelfManagementPresentation =
         .init(.externalBootstrap)
     @Published private(set) var isSelfManagementLoading = true
+    @Published private(set) var hasResolvedSelfManagement = false
     /// 当前运行 Seal 的真实 CMS 签名者；读不出来时为 nil（证书行据此打标签）。
     @Published private(set) var sealActualSignerSerialNumber: String?
     /// 「凭据待恢复」一次性提示的节流集合（进程内）：同一账号只提示一次，
     /// 根治 `SEAL-INVENTORY-100b` 每次进证书页成对刷错误日志（见 `CredentialRecoveryPolicy`）。
     private var credentialRecoveryNotifiedAccountIDs: Set<UUID> = []
+    // 本次本机读取结果，不把钥匙不可见写成账号失效。下次重读成功即可恢复。
+    @Published private(set) var unavailableCredentialAccountIDs: Set<UUID> = []
+
+    func needsAccountVerification(_ account: AppleAccountRecord) -> Bool {
+        !AccountAvailabilityPolicy.isSelectable(account) || unavailableCredentialAccountIDs.contains(account.id)
+    }
 
 
     private let accountRepository: (any AccountRepository)?
@@ -242,6 +263,7 @@ final class SettingsViewModel: ObservableObject {
     private let anisetteEnvironment: (any AnisetteEnvironmentManaging)?
     private let signingPreferenceStore: SigningPreferenceStore?
     private let operationCoordinator: OperationCoordinator?
+    private let maintenanceJob: AppMaintenanceJob?
     private let selfReplacementStore: SelfReplacementTransactionStore?
     private let certificateRecoveryJournal: CertificateRecoveryJournalStore?
     private var phonePairingHost: PhonePairingHost?
@@ -281,6 +303,7 @@ final class SettingsViewModel: ObservableObject {
         anisetteEnvironment: any AnisetteEnvironmentManaging,
         signingPreferenceStore: SigningPreferenceStore,
         operationCoordinator: OperationCoordinator? = nil,
+        maintenanceJob: AppMaintenanceJob? = nil,
         installedAppScanner: (any InstalledAppScanning)? = nil,
         selfReplacementStore: SelfReplacementTransactionStore? = nil,
         certificateRecoveryJournal: CertificateRecoveryJournalStore? = nil
@@ -310,6 +333,7 @@ final class SettingsViewModel: ObservableObject {
         self.anisetteEnvironment = anisetteEnvironment
         self.signingPreferenceStore = signingPreferenceStore
         self.operationCoordinator = operationCoordinator
+        self.maintenanceJob = maintenanceJob
         self.selfReplacementStore = selfReplacementStore
         self.certificateRecoveryJournal = certificateRecoveryJournal
         notificationsEnabled = notificationPreferences.isEnabled
@@ -321,6 +345,9 @@ final class SettingsViewModel: ObservableObject {
             name: .sealRenewalCompleted,
             object: nil
         )
+        if let operationCoordinator {
+            SealPacketTunnelController.shared.bind(operations: operationCoordinator, location: locationSimulation)
+        }
         pairingLiveActivity.scheduleOrphanCleanup()
     }
 
@@ -345,6 +372,7 @@ final class SettingsViewModel: ObservableObject {
         anisetteEnvironment = nil
         signingPreferenceStore = nil
         operationCoordinator = nil
+        maintenanceJob = nil
         selfReplacementStore = nil
         certificateRecoveryJournal = nil
         alertFailure = startupFailure
@@ -371,6 +399,7 @@ final class SettingsViewModel: ObservableObject {
         anisetteEnvironment = nil
         signingPreferenceStore = nil
         operationCoordinator = nil
+        maintenanceJob = nil
         selfReplacementStore = nil
         certificateRecoveryJournal = nil
         hasLoaded = true
@@ -458,7 +487,7 @@ final class SettingsViewModel: ObservableObject {
         do {
             let fetchedAccounts = try await accountRepository.fetchAll()
             guard loadGeneration.accepts(generation) else { return }
-            let repairedAccounts = try await repairLegacyAccountStatuses(fetchedAccounts)
+            let (repairedAccounts, unavailableIDs) = try await repairLegacyAccountStatuses(fetchedAccounts)
             guard loadGeneration.accepts(generation) else { return }
             let displayedAccounts = try await refreshedAccountDisplayNames(repairedAccounts)
             guard loadGeneration.accepts(generation) else { return }
@@ -491,13 +520,15 @@ final class SettingsViewModel: ObservableObject {
 
             // 快速显示核心数据
             let displayedIDs = Set(displayedAccounts.map(\.id))
-            fullAccountEmails = fullAccountEmails.filter { displayedIDs.contains($0.key) }
-            accounts = displayedAccounts
+            let emails = fullAccountEmails.filter { displayedIDs.contains($0.key) }
+            if fullAccountEmails != emails { fullAccountEmails = emails }
+            if unavailableCredentialAccountIDs != unavailableIDs { unavailableCredentialAccountIDs = unavailableIDs }
+            if accounts != displayedAccounts { accounts = displayedAccounts }
             if phonePairingLease == nil, pairingRevision == pairingCredentialsRevision,
-               pairingRecord == pairingBeforeRead, diagnosticState != .running {
+               pairingRecord == pairingBeforeRead, diagnosticState != .running, pairingRecord != loadedPairing {
                 pairingRecord = loadedPairing
             }
-            activeAccountID = resolvedAccountID
+            if activeAccountID != resolvedAccountID { activeAccountID = resolvedAccountID }
             // 证书页会在这里之后立即出现。缓存必须先就绪，不能排在邮箱、图标等
             // 非关键后台读取之后，否则“缓存优先”会因竞态退化为每次进入都联网同步。
             loadCertificateInventoryCache(for: displayedAccounts)
@@ -514,15 +545,19 @@ final class SettingsViewModel: ObservableObject {
 
                 let storedApps = (try? await self.appStore?.fetchAll()) ?? []
                 let appIcons = await self.loadAppIcons(for: storedApps)
+                await MainActor.run {
+                    guard self.loadGeneration.accepts(generation) else { return }
+                    if self.appIconData != appIcons { self.appIconData = appIcons }
+                }
                 guard await self.isCurrentLoad(generation) else { return }
-                await MainActor.run { self.appIconData = appIcons }
 
                 let loadedHistory = (try? await self.signingHistoryStore?.records()) ?? []
                 let historyIcons = await self.loadSigningHistoryIcons(for: loadedHistory)
                 guard await self.isCurrentLoad(generation) else { return }
                 await MainActor.run {
-                    self.signingHistory = loadedHistory
-                    self.signingHistoryIconData = historyIcons
+                    guard self.loadGeneration.accepts(generation) else { return }
+                    if self.signingHistory != loadedHistory { self.signingHistory = loadedHistory }
+                    if self.signingHistoryIconData != historyIcons { self.signingHistoryIconData = historyIcons }
                 }
 
                 var loadedNotificationsEnabled = await MainActor.run { self.notificationsEnabled }
@@ -539,9 +574,10 @@ final class SettingsViewModel: ObservableObject {
                 }
                 guard await self.isCurrentLoad(generation) else { return }
                 await MainActor.run {
-                    self.notificationsEnabled = loadedNotificationsEnabled
-                    self.reminderHours = loadedReminderHours
-                    self.notificationStatus = loadedNotificationStatus
+                    guard self.loadGeneration.accepts(generation) else { return }
+                    if self.notificationsEnabled != loadedNotificationsEnabled { self.notificationsEnabled = loadedNotificationsEnabled }
+                    if self.reminderHours != loadedReminderHours { self.reminderHours = loadedReminderHours }
+                    if self.notificationStatus != loadedNotificationStatus { self.notificationStatus = loadedNotificationStatus }
                 }
 
             }
@@ -583,10 +619,6 @@ final class SettingsViewModel: ObservableObject {
         } catch {
             return PairingRecord(deviceIdentifier: nil, isRemotePairing: false, validationStatus: .fileUnreadable)
         }
-    }
-
-    func recordInstallDNS(_ message: String) async {
-        try? await logStore?.append(category: .installation, message: "设备页安装 DNS · \(message)")
     }
 
     func recordNetworkStep(_ step: String, wifi: Bool?, cellular: Bool?, route: String? = nil) async {
@@ -661,13 +693,13 @@ final class SettingsViewModel: ObservableObject {
                    !isPhonePairingAutomaticCheckRunning, !isWaitingForManualConnectionCheck,
                    diagnosticState != .running,
                    pairing.isPaired || !route.isEmpty {
-                    let wifi = await DeviceTunnelLink.hasUsableWiFi()
-                    let cellular = !wifi && pairing.isPaired
-                        ? await DeviceTunnelLink.hasUsableCellular() : false
-                    if (wifi || cellular), !Task.isCancelled,
-                       await DeviceTunnelLink.foregroundRouteSnapshot().signature == signature, !Task.isCancelled {
+                    // The shortcut verifies the device after the network switch. Avoid
+                    // occupying its transport with a speculative online cellular probe.
+                    let wifi = await DeviceTunnelLink.permitsPassiveDeviceCheck(on: signature)
+                    if !wifi {
+                        nextCheck = clock.now.advanced(by: .seconds(8))
+                    } else if operationCoordinator?.hasActiveDeviceWork != true {
                         let result = await automaticallyCheckSavedDeviceConnection(
-                            prefersCellularLoopback: cellular,
                             showsProgress: retryDelay == 8 && !wasVerified
                         )
                         guard !Task.isCancelled else { return }
@@ -685,18 +717,25 @@ final class SettingsViewModel: ObservableObject {
                             deviceServiceFailedOnCurrentRoute = false
                             if suggestsPairingRecovery { suggestsPairingRecovery = false }
                         case let .retryableFailure(deviceServiceUnavailable):
-                            // A verified phone pairing stays valid until the device explicitly rejects it.
-                            // Desktop imports that have never verified can still offer re-import.
                             let usesDesktopPairing = PhonePairingPresentationPolicy(
                                 majorOSVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion
                             ).showsDesktopAssistant
-                            let canSuggestRepair = usesDesktopPairing && pairingRecord?.validationStatus == .unverified
                             let latestSignature = await DeviceTunnelLink.foregroundRouteSnapshot().signature
                             guard !Task.isCancelled else { return }
-                            let failedOnPairingRoute = deviceServiceUnavailable && wifi && !route.isEmpty
-                                && canSuggestRepair
+                            let eligible = pairingRecord?.isPaired == true
+                                || (usesDesktopPairing && pairingRecord?.validationStatus == .unverified)
+                            let code: String
+                            if case let .failed(failure) = diagnosticState {
+                                code = failure.code
+                            } else {
+                                code = ""
+                            }
+                            let failedOnPairingRoute = eligible && deviceServiceUnavailable
                                 && pairingCredentialsRevision == observedCredentialsRevision
-                                && latestSignature == signature
+                                && PairingRecoveryHint.isCandidate(
+                                    code: code, wifi: wifi, hasTunnel: !route.isEmpty,
+                                    sameRoute: latestSignature == signature
+                                )
                             if failedOnPairingRoute && deviceServiceFailedOnCurrentRoute && !suggestsPairingRecovery {
                                 suggestsPairingRecovery = true
                                 recordCurrentNetworkStep("设备连接重试未通过，已提供重新配对入口", route: route)
@@ -809,7 +848,12 @@ final class SettingsViewModel: ObservableObject {
             diagnosticState = previousDiagnosticState
             return .deferred
         } catch {
-            await refreshStoredPairing()
+            if completingPIN {
+                // 此处仍持有配对写租约，普通刷新会跳过读取。同步可能已落盘的拒绝或不匹配状态。
+                pairingRecord = await Self.readStoredPairing(from: pairingStore)
+            } else {
+                await refreshStoredPairing()
+            }
             let failure = (error as? ImportFailure) ?? Self.localDevVPNUnavailableFailure
             if showsProgress { recordCurrentNetworkStep("设备连接自动检查未通过（\(failure.code)）") }
             if foregroundDeviceConnection != nil { foregroundDeviceConnection = nil }
@@ -1899,11 +1943,17 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    private func inventoryRecoveryFailure(for account: AppleAccountRecord) -> ImportFailure {
+        unavailableCredentialAccountIDs.contains(account.id)
+            ? CredentialRecoveryPolicy.unavailableKeyFailure(operation: .validateAccount)
+            : CredentialRecoveryPolicy.recoveryFailure(for: account)
+    }
+
     private func refreshApplePortalInventory(for account: AppleAccountRecord, force: Bool = false) async {
         guard let keychain, let applePortalInventoryService else { return }
         // 凭据待恢复账号直接跳过：不打网络、不写日志（待恢复标记已在首次缺失时落下）。
-        if CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
-            certificateInventoryFailures[account.id] = CredentialRecoveryPolicy.recoveryFailure(for: account)
+        if unavailableCredentialAccountIDs.contains(account.id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
+            certificateInventoryFailures[account.id] = inventoryRecoveryFailure(for: account)
             return
         }
         // 缓存 5 分钟内有效：证书页反复进出不重复打 Apple 门户，又慢又费流量。
@@ -2015,8 +2065,8 @@ final class SettingsViewModel: ObservableObject {
         force: Bool = true
     ) async {
         guard let keychain, let applePortalInventoryService else { return }
-        if CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
-            certificateInventoryFailures[account.id] = CredentialRecoveryPolicy.recoveryFailure(for: account)
+        if unavailableCredentialAccountIDs.contains(account.id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
+            certificateInventoryFailures[account.id] = inventoryRecoveryFailure(for: account)
             return
         }
         if force == false, certificateInventories[account.id]?.appIDs.isEmpty == false { return }
@@ -2106,7 +2156,12 @@ final class SettingsViewModel: ObservableObject {
             // One Keychain enumeration covers both current and orphaned account UUIDs.
             // P12 parsing is CPU-heavy; keep it off MainActor so certificate presentation
             // cannot stall unrelated buttons while a self-replacement is being reconciled.
-            let secrets = (try? await keychain.loadAllSecrets()) ?? []
+            guard let secrets = try? await keychain.loadAllSecrets() else {
+                guard selfManagementRefreshGeneration.accepts(generation) else { return }
+                try? await logStore?.append(category: .account, level: .warning,
+                    message: "本机签名身份暂不可读，保留上次检查结果。")
+                return
+            }
             signerIsLocal = await Task.detached(priority: .utility) {
                 LocalSigningCertificateLookup.hasMatchingPrivateKey(
                     serialNumber: signer,
@@ -2126,6 +2181,7 @@ final class SettingsViewModel: ObservableObject {
             signerHasLocalPrivateKey: signerIsLocal
         )
         selfManagement = SelfManagementPresentation(resolvedState)
+        if !hasResolvedSelfManagement { hasResolvedSelfManagement = true }
         let diagnostic = "自管理状态：\(resolvedState.rawValue)，实际签名者：\(signer ?? "未知")，有本机私钥：\(signerIsLocal)，待确认事务：\(transaction != nil)"
         if diagnostic != lastSelfManagementDiagnostic {
             lastSelfManagementDiagnostic = diagnostic
@@ -2142,8 +2198,8 @@ final class SettingsViewModel: ObservableObject {
         force: Bool = true
     ) async {
         guard let keychain, let applePortalInventoryService else { return }
-        if CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
-            certificateInventoryFailures[account.id] = CredentialRecoveryPolicy.recoveryFailure(for: account)
+        if unavailableCredentialAccountIDs.contains(account.id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
+            certificateInventoryFailures[account.id] = inventoryRecoveryFailure(for: account)
             return
         }
         if force == false, certificateInventories[account.id] != nil { return }
@@ -2795,6 +2851,7 @@ final class SettingsViewModel: ObservableObject {
             throw originalError
         }
 
+        unavailableCredentialAccountIDs.remove(record.id)
         invalidateCertificateInventoryRefresh(for: record.id)
         certificateInventoryFailures[record.id] = nil
         certificateHealthStatuses[record.id] = nil
@@ -3043,6 +3100,9 @@ final class SettingsViewModel: ObservableObject {
         }
         recordCurrentNetworkStep("开始设备配对")
         let hasWiFi = await DeviceTunnelLink.hasUsableWiFi()
+        if hasWiFi && !isCancellingPhonePairing {
+            await SealPacketTunnelController.shared.prepareForDeviceWork()
+        }
         if isCancellingPhonePairing || Task.isCancelled {
             releaseOperation(operationLease)
             handlePhonePairingEvent(.cancelled)
@@ -3111,6 +3171,7 @@ final class SettingsViewModel: ObservableObject {
         case .showingCode: "配对验证码已生成"
         case .completed: "已收到系统配对信息"
         case .cancelled: "设备配对已取消"
+        case .timedOut: "配对超时"
         case .failed: "设备配对未完成"
         }
         recordCurrentNetworkStep(step)
@@ -3167,7 +3228,7 @@ final class SettingsViewModel: ObservableObject {
             phonePairingState = .idle
             finishPairingPresentation()
             releasePhonePairingLease()
-        case let .failed(message):
+        case .timedOut, .failed:
             cancelPhonePairingPresentationPreparation()
             phonePairingHost = nil
             isCancellingPhonePairing = false
@@ -3182,7 +3243,11 @@ final class SettingsViewModel: ObservableObject {
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                 }
             }
-            let failure = Self.phonePairingHostFailure(message: message)
+            let failure = if case .failed(let message) = event {
+                Self.phonePairingHostFailure(message: message)
+            } else {
+                PhonePairingPresentationPolicy.timeoutFailure
+            }
             phonePairingState = .failed(failure)
             alertFailure = failure
             releasePhonePairingLease()
@@ -3227,7 +3292,7 @@ final class SettingsViewModel: ObservableObject {
         !Task.isCancelled && !isCancellingPhonePairing && phonePairingHost === host && phonePairingState == .showingCode(code)
     }
 
-    /// 仅在配对凭证已经导入成功后调用。
+    /// 只有真实设备身份通过并完成凭据绑定后才通知成功。
     private func markPairingPaired() {
         if !pairingUsesNotifications { pairingLiveActivity.markPaired() }
     }
@@ -3288,7 +3353,9 @@ final class SettingsViewModel: ObservableObject {
             phoneTunnelStatus = .checking
             diagnosticState = .running
             installDiagnostics = .empty
-            await installChannel.resetWithDiagnosticContext()
+            await DeviceConnectionLogContext.$batchesPairingLogs.withValue(true) {
+                await installChannel.resetWithDiagnosticContext()
+            }
             let credentials: String
             do { credentials = try await pairingStore.contents() }
             catch {
@@ -3324,6 +3391,7 @@ final class SettingsViewModel: ObservableObject {
             try? await logStore?.append(category: .pairing,
                 message: "系统配对回调后，保存和重置耗时 \(start.duration(to: saved))，\(outcome)，总耗时 \(elapsed)")
             await pairingLiveActivity.awaitPendingOperation()
+            await logStore?.flush()
         } catch let failure as ImportFailure {
             markPairingFailed()
             await pairingLiveActivity.awaitPendingOperation()
@@ -3351,14 +3419,6 @@ final class SettingsViewModel: ObservableObject {
 
     private static func phonePairingHostFailure(message: String) -> ImportFailure {
         let normalized = message.lowercased()
-        if message.contains("配对等待超时") {
-            return failure(
-                title: "配对等待超时",
-                reason: "本轮配对已结束。请重新配对，再在系统设置中选择 Pair with Seal。",
-                recovery: "重新开始设备配对",
-                code: "SEAL-PAIR-218"
-            )
-        }
         if message.contains("本地网络权限") || normalized.contains("permission") || normalized.contains("network") {
             return failure(
                 title: "本地网络未就绪",
@@ -3592,20 +3652,32 @@ final class SettingsViewModel: ObservableObject {
 
     private func repairLegacyAccountStatuses(
         _ records: [AppleAccountRecord]
-    ) async throws -> [AppleAccountRecord] {
-        guard let accountRepository, let keychain else { return records }
+    ) async throws -> ([AppleAccountRecord], Set<UUID>) {
+        guard let accountRepository, let keychain else { return (records, []) }
         var repaired = records
+        var unavailableIDs = Set<UUID>()
         for index in repaired.indices {
             // 更新覆盖安装可能改变钥匙串访问组。账号记录仍显示“已验证”时也要核对
             // 本机凭据，避免等到签名失败才让用户知道账号需要重新验证。
             let hasLocalSecret: Bool
             do {
-                hasLocalSecret = try await keychain.load(
+                let secret = try await keychain.load(
                     accountID: repaired[index].id,
                     accountIdentifier: repaired[index].accountIdentifier
-                ) != nil
+                )
+                hasLocalSecret = secret.map {
+                    !repaired[index].accountIdentifier.isEmpty && $0.accountIdentifier == repaired[index].accountIdentifier
+                } ?? false
+            } catch CredentialVaultFileStoreError.missingEncryptionKey {
+                unavailableIDs.insert(repaired[index].id)
+                continue
             } catch {
                 // 读失败不等于凭据缺失；保留原状态，后续操作会报告存储错误。
+                continue
+            }
+            if !hasLocalSecret, repaired[index].status == .needsVerification,
+               let reason = repaired[index].verificationFailureReason, reason != .localCredentialsMissing {
+                // 暂时读不到凭据时不能覆盖 Apple 已明确给出的认证失败原因。
                 continue
             }
             if hasLocalSecret == false,
@@ -3622,9 +3694,15 @@ final class SettingsViewModel: ObservableObject {
             )
             guard status != repaired[index].status else { continue }
             repaired[index].status = status
+            repaired[index].verificationFailureReason = nil
             try await accountRepository.save(repaired[index])
         }
-        return repaired
+        let missing = repaired.filter { $0.verificationFailureReason == .localCredentialsMissing }.count
+        if missing > 0 || !unavailableIDs.isEmpty {
+            try? await logStore?.append(category: .account, level: .warning,
+                message: "凭据核验：本地未找到 \(missing)，保险库钥匙不可读 \(unavailableIDs.count)")
+        }
+        return (repaired, unavailableIDs)
     }
 
     func verifiedDeviceConnectionSnapshot() async -> VerifiedDeviceConnection? {
@@ -3667,15 +3745,28 @@ final class SettingsViewModel: ObservableObject {
         }
         guard !Task.isCancelled else { return nil }
         phoneTunnelStatus = .checking
+        if hasWiFi || useCellular {
+            await SealPacketTunnelController.shared.prepareForDeviceWork()
+        }
+        let revision = pairingCredentialsRevision
+        let checkedPath = await DeviceTunnelLink.foregroundRouteSnapshot()
         await runInstallChannelCheck(
             successMessage: "设备连接已验证", prefersCellularLoopback: useCellular
         )
         if case .ready = diagnosticState {
+            suggestsPairingRecovery = false
             phoneTunnelStatus = .ready
             foregroundDeviceConnection = await verifiedDeviceConnectionSnapshot()
             recordCurrentNetworkStep("设备连接手动检查通过")
         } else if case .failed(let failure) = diagnosticState {
             phoneTunnelStatus = .verificationFailed
+            let latestPath = await DeviceTunnelLink.foregroundRouteSnapshot()
+            guard !Task.isCancelled, revision == pairingCredentialsRevision else { return nil }
+            foregroundDeviceConnection = nil
+            suggestsPairingRecovery = pairingRecord?.isPaired == true && PairingRecoveryHint.isCandidate(
+                code: failure.code, wifi: hasWiFi, hasTunnel: !checkedPath.route.isEmpty,
+                sameRoute: checkedPath.signature == latestPath.signature
+            )
             recordCurrentNetworkStep("设备连接手动检查未通过（\(failure.code)）")
         } else {
             phoneTunnelStatus = .unchecked
@@ -3920,6 +4011,16 @@ final class SettingsViewModel: ObservableObject {
         diagnosticState = .ready(deviceIdentifier: deviceIdentifier)
     }
 
+    func requestWelcomeNotifications() async {
+        guard let notificationScheduler,
+              await notificationScheduler.authorizationStatus() == .notDetermined,
+              (try? await notificationScheduler.requestAuthorization()) == true else {
+            await refreshNotificationStatus()
+            return
+        }
+        await setNotificationsEnabled(true)
+    }
+
     func setNotificationsEnabled(_ enabled: Bool) async {
         try? await logStore?.append(category: .system, level: .info, message: "[SEAL-OP] 设置通知开关: \(enabled)")
         guard let notificationScheduler,
@@ -3927,14 +4028,16 @@ final class SettingsViewModel: ObservableObject {
               let appStore else { return }
         do {
             if enabled {
-                let granted = try await notificationScheduler.requestAuthorization()
+                let authorization = await notificationScheduler.authorizationStatus()
+                let granted = authorization == .notDetermined
+                    ? try await notificationScheduler.requestAuthorization() : authorization != .denied
                 guard granted else {
-                    notificationPreferences.isEnabled = true
-                    notificationsEnabled = true
-                    notificationStatus = await notificationScheduler.status(sealEnabled: true)
+                    notificationPreferences.isEnabled = false
+                    notificationsEnabled = false
+                    notificationStatus = await notificationScheduler.status(sealEnabled: false)
                     throw Self.failure(
                         title: "通知未开启",
-                        reason: "Seal 内提醒已开启，但系统没有授予通知权限。",
+                        reason: "请在系统设置中允许 Seal 发送通知。",
                         recovery: "前往 iPhone「设置」>「Seal」>「通知」，允许通知后重试。",
                         code: "SEAL-NOTIFY-001"
                     )
@@ -3988,6 +4091,14 @@ final class SettingsViewModel: ObservableObject {
         // 两阶段提交：.sealRenewalCompleted 在重排完成后才发，直接读就是新的，不用睡2秒
         guard let notificationScheduler, let notificationPreferences else { return }
         notificationStatus = await notificationScheduler.status(sealEnabled: notificationPreferences.isEnabled)
+    }
+
+    /// 页面进入只复用空闲维护，其他操作占用时仍可查看存储统计。
+    func refreshStorageOnEntry() async {
+        guard !Task.isCancelled else { return }
+        _ = await maintenanceJob?.sweepLocalStorageIfIdle()
+        guard !Task.isCancelled else { return }
+        await refreshStorageUsage()
     }
 
     func refreshStorageUsage() async {
@@ -4051,6 +4162,7 @@ final class SettingsViewModel: ObservableObject {
         try? await logStore?.append(category: .system, level: .info, message: "[SEAL-OP] 清理未使用文件")
         guard let fileStore, let appStore else { return }
         guard let operationLease = await acquireOperation(.maintainingStorage) else {
+            guard !Task.isCancelled else { return }
             alertFailure = operationConflictFailure(requested: .maintainingStorage)
             return
         }
@@ -4059,6 +4171,7 @@ final class SettingsViewModel: ObservableObject {
             await refreshStorageUsage()
             let reclaimableBefore = storageUsage.temporary + storageUsage.orphaned
             let apps = try await appStore.fetchAll()
+            guard !Task.isCancelled else { return }
             try await fileStore.clearTemporaryFiles()
             // 这里是用户主动清理，且整个清理期间持有 .maintainingStorage 租约
             // （OperationCoordinator 单槽 ⇒ 不会有并发导入新建目录），
@@ -4303,11 +4416,7 @@ final class SettingsViewModel: ObservableObject {
 
     func setBuiltInVPNEnabled(_ enabled: Bool) {
         recordCurrentNetworkStep(enabled ? "请求开启 Seal 内置回环" : "请求关闭 Seal 内置回环")
-        SealPacketTunnelController.shared.setEnabled(enabled) { [weak self] in
-            guard let self else { return false }
-            return self.operationCoordinator?.hasActiveDeviceWork == true
-                || self.locationSimulation?.phase == .runningRoute
-        }
+        SealPacketTunnelController.shared.setEnabled(enabled)
     }
 
     private static var localDevVPNUnavailableFailure: ImportFailure {

@@ -150,6 +150,7 @@ struct AppContainer {
             )
             let deviceInstalledAppScanner = DeviceInstalledAppScanner(
                 operationCoordinator: operationCoordinator,
+                pairingStore: pairingStore,
                 logStore: logStore
             )
             let workflow = ImportWorkflow(
@@ -319,6 +320,7 @@ struct AppContainer {
             }
             operationCoordinator.onLeasesChanged = { [weak appsViewModel] in
                 appsViewModel?.refreshBackgroundWorkActivity()
+                SealPacketTunnelController.shared.workDidChange()
             }
 
             return AppContainer(
@@ -342,6 +344,7 @@ struct AppContainer {
                     anisetteEnvironment: anisetteProvider,
                     signingPreferenceStore: signingPreferenceStore,
                     operationCoordinator: operationCoordinator,
+                    maintenanceJob: maintenanceJob,
                     installedAppScanner: deviceInstalledAppScanner,
                     selfReplacementStore: transactionStore,
                     certificateRecoveryJournal: certificateRecoveryJournal

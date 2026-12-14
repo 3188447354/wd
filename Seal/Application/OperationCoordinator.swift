@@ -68,6 +68,14 @@ final class OperationCoordinator {
 
     var hasActiveLease: Bool { activeLeases.isEmpty == false }
 
+    /// A deferred refresh may need both a fresh device list and a local record
+    /// update. Wait for the last blocker to release before replaying it.
+    var shouldDeferInstalledAppRefresh: Bool {
+        hasDeviceSessionConflict
+            || hasConflict(for: .scanningDeviceInventory)
+            || hasConflict(for: .maintainingStorage)
+    }
+
     /// Work that may continue while Seal is in the background and therefore needs
     /// the app's scoped audio keep-alive.
     var hasActiveBackgroundKeepAliveWork: Bool {
@@ -126,6 +134,7 @@ final class OperationCoordinator {
 
     func releaseDeviceSessionLeaseAfterNativeCall(_ lease: NativeDeviceCallLease) {
         activeNativeDeviceCallIDs.remove(lease.id)
+        if activeNativeDeviceCallIDs.isEmpty { onLeasesChanged?() }
     }
 
     func hasConflict(for kind: Kind, appID: UUID? = nil, accountID: UUID? = nil) -> Bool {

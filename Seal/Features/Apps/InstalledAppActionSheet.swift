@@ -67,7 +67,8 @@ struct InstalledAppActionSheet: View {
                 }
             }
             .task {
-                guard app.isSeal, !isDistributionSignedSeal, settingsViewModel.isSelfManagementLoading else { return }
+                guard app.isSeal, !isDistributionSignedSeal,
+                      settingsViewModel.isSelfManagementLoading || !settingsViewModel.hasResolvedSelfManagement else { return }
                 await settingsViewModel.refreshSelfManagementState()
             }
             .padding(.bottom, 12)
@@ -146,7 +147,7 @@ struct InstalledAppActionSheet: View {
 
     private var isSealBootstrap: Bool {
         app.isSeal && !app.usesImportedSigningCertificate && !isDistributionSignedSeal && !app.needsIPAImport &&
-            !settingsViewModel.isSelfManagementLoading &&
+            settingsViewModel.hasResolvedSelfManagement && !settingsViewModel.isSelfManagementLoading &&
             settingsViewModel.selfManagement.state == .externalBootstrap
     }
 
@@ -179,12 +180,14 @@ struct InstalledAppActionSheet: View {
             } else if app.usesImportedSigningCertificate {
                 metadataRow("签名方式", "付费证书")
                 Divider().padding(.leading, 14)
-                if let name = viewModel.importedCertificateName(for: app) {
-                    metadataRow("证书名称", name)
-                } else if let serial = app.certificateSerialNumber, !serial.isEmpty {
-                    metadataRow("证书序列号", serial, usesMiddleTruncation: true)
-                } else {
-                    metadataRow("证书名称", "未找回")
+                ImportedCertificateNameRow(app: app) { name in
+                    if let name {
+                        metadataRow("证书名称", name)
+                    } else if let serial = app.certificateSerialNumber, !serial.isEmpty {
+                        metadataRow("证书序列号", serial, usesMiddleTruncation: true)
+                    } else {
+                        metadataRow("证书名称", "未找回")
+                    }
                 }
                 Divider().padding(.leading, 14)
             } else {

@@ -9,6 +9,7 @@ struct SigningProgressView: View {
     var heightTier: SealDrawerHeightTier = .standard
     /// 由外层 sheet 统一管高度时置 false（见 AppSigningSheet 的跨抽屉高度切换）。
     var appliesFixedHeight: Bool = true
+    let onEditConfiguration: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     /// Seal 自续签进入安装阶段后置 true：界面先做一次可感知的淡出转场并改文案，
@@ -102,7 +103,11 @@ struct SigningProgressView: View {
         switch session?.status {
         case .running(let stage):
             runningContent(stage)
-        case .succeeded(let installed), .awaitingInstallation(let installed):
+        case .awaitingInstallation:
+            runningContent(.verifying)
+        case .succeeded(let installed) where installed.signedArtifactStatus == .awaitingVerification:
+            runningContent(.verifying)
+        case .succeeded(let installed):
             successContent(installed)
         case .failed(let failure) where MinimuxerInstallChannel.isWaitingForInstallResult(failure):
             Label(failure.reason, systemImage: "clock")
@@ -190,7 +195,15 @@ struct SigningProgressView: View {
                 .background(Color.sealAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            if session?.stageDetail == SigningStageUpdate.confirmSystemInstallation {
+            if selfOTAReadyForHome {
+                Text(selfOTAHint)
+                    .font(.footnote)
+                    .foregroundStyle(Color.sealTextSecondary)
+            } else if session?.usesPublicOTA == true && session?.otaSubmittedAt != nil {
+                Text("请在系统弹窗中点「安装」，等待安装完成。")
+                    .font(.footnote)
+                    .foregroundStyle(Color.sealTextSecondary)
+            } else if session?.stageDetail == SigningStageUpdate.confirmSystemInstallation {
                 Text(SigningStageUpdate.confirmSystemInstallation)
                     .font(.footnote)
                     .foregroundStyle(Color.sealTextSecondary)
@@ -209,7 +222,7 @@ struct SigningProgressView: View {
             // 不给说明就会被读成「卡死」（2026-09-16 真机反馈）。
             // 计时 + 扫光让「还在走」变成可见事实。
             if stage == .installing || stage == .verifying {
-                InstallWaitNote(startedAt: session?.installStartedAt ?? session?.stageStartedAt)
+                InstallWaitNote(startedAt: session?.otaSubmittedAt ?? session?.installStartedAt ?? session?.stageStartedAt)
             }
 
             // Installing an already signed package should keep the signing portion complete.
@@ -345,25 +358,14 @@ struct SigningProgressView: View {
     }
 
     private func successContent(_ installed: AppRecord) -> some View {
-        let awaitingInstallation = installed.signedArtifactStatus == .awaitingVerification
-        return HStack(spacing: 10) {
-            Image(systemName: awaitingInstallation ? "clock" : "checkmark.circle.fill")
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(awaitingInstallation ? Color.sealAccent : Color.sealSuccess)
+                .foregroundStyle(Color.sealSuccess)
             VStack(alignment: .leading, spacing: 3) {
-                Text(installed.signedArtifactStatus == .awaitingVerification ? "安装未确认" : successTitle)
+                Text(successTitle)
                     .font(.system(size: 16, weight: .semibold))
-                if awaitingInstallation {
-                    Text(session?.usesPublicOTA == true
-                         ? "如果出现系统弹窗，请点「安装」。安装结果以主屏幕为准。"
-                         : awaitingCertificateConfirmation
-                         ? "签名包已保存。若主屏幕仍未安装，可重试安装。"
-                         : (session?.installProgress ?? 0) >= 1
-                            ? "系统正在处理，安装结果会在列表中更新。"
-                            : "如果出现系统弹窗，请点「安装」。")
-                        .font(.footnote)
-                        .foregroundStyle(Color.sealTextSecondary)
-                } else if session?.renewalExecutionPath == .profileOnly {
+                if session?.renewalExecutionPath == .profileOnly {
                     Text("请从主屏幕打开应用，确认续签生效。")
                         .font(.footnote)
                         .foregroundStyle(Color.sealTextSecondary)
@@ -373,13 +375,10 @@ struct SigningProgressView: View {
                         .foregroundStyle(Color.sealTextSecondary)
                         .singleLine()
                 }
-                if !awaitingInstallation {
-                    Text(expiryText(for: installed))
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(Color.sealTextSecondary)
-                        .singleLine()
-
-                }
+                Text(expiryText(for: installed))
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(Color.sealTextSecondary)
+                    .singleLine()
             }
             Spacer()
         }
@@ -502,6 +501,9 @@ struct SigningProgressView: View {
     @ViewBuilder
     private var actions: some View {
         switch session?.status {
+        case .running where session?.usesPublicOTA == true && session?.otaSubmittedAt != nil:
+            Button("关闭") { dismiss() }
+                .sealOutlineAction(cornerRadius: 14)
         case .running:
             Button("取消") {
                 viewModel.cancelSigning()
@@ -513,7 +515,7 @@ struct SigningProgressView: View {
                 .sealPrimaryAction(cornerRadius: 14)
 
         case .awaitingInstallation:
-            if awaitingCertificateConfirmation && session?.usesPublicOTA != true {
+            if awaitingCertificateConfirmation && !selfOTAReadyForHome && session?.usesPublicOTA != true {
                 Button("重试安装") {
                     Task { await viewModel.retryInstallationForCurrentSigningSession() }
                 }
@@ -753,21 +755,23 @@ struct SigningProgressView: View {
 
     private var title: String {
         switch session?.status {
-        case .running where session?.otaSubmittedAt != nil && session?.installProgress == nil: "正在安装"
+        case .running where session?.otaSubmittedAt != nil: "正在安装"
         case .running where isPendingUpdate: "正在更新"
-        case .awaitingInstallation: awaitingCertificateConfirmation ? "已签名，安装未确认" : "安装未确认"
-        case .succeeded(let app) where app.signedArtifactStatus == .awaitingVerification: "安装未确认"
+        case .awaitingInstallation where selfOTAReadyForHome: "等待系统更新"
+        case .awaitingInstallation: "正在安装"
+        case .succeeded(let app) where app.signedArtifactStatus == .awaitingVerification: "等待安装"
         case .succeeded where isPendingUpdate: "更新完成"
-        case .failed(let failure) where MinimuxerInstallChannel.isWaitingForInstallResult(failure): "安装未确认"
+        case .failed(let failure) where MinimuxerInstallChannel.isWaitingForInstallResult(failure): "等待安装"
         case .failed where isPendingUpdate: "更新未完成"
         case .running where session?.isInstallationOnly == true: "正在安装"
+        case .succeeded where session?.usesPublicOTA == true: "签名完成"
         case .succeeded where session?.isInstallationOnly == true: "安装完成"
         case .failed where session?.isInstallationOnly == true: "安装未完成"
         case .running: isRenewal ? "正在续签" : "正在签名"
         case .succeeded: isRenewal ? "续签完成" : "签名完成"
         case .failed(let failure) where session?.hasCurrentSignedArtifact == true
             && (needsImportedProfile(failure) || canRetryImportedInstallation(failure)):
-            "已签名，未安装"
+            "安装未完成"
         case .failed(let failure) where failure.code == "SEAL-INSTALL-714":
             "安装未完成"
         case .failed(let failure) where failure.code == "SEAL-CERT-204e": "签名未完成"
@@ -784,6 +788,20 @@ struct SigningProgressView: View {
         return false
     }
 
+    private var selfOTAReadyForHome: Bool {
+        guard let session, let artifact = session.otaSubmittedArtifact,
+              artifact.signedArtifactUsesImportedCertificate,
+              SelfInstallAutoBackground.isCurrentBundle(artifact.signedArtifactBundleIdentifier)
+        else { return false }
+        return session.usesPublicOTA || (session.installProgress ?? 0) >= 1
+    }
+
+    private var selfOTAHint: String {
+        session?.usesPublicOTA == true
+            ? "请在系统弹窗中点「安装」。若未自动返回主屏幕，请手动返回。"
+            : "安装包已传输，请返回主屏幕等待更新。"
+    }
+
     private var awaitingCertificateConfirmation: Bool {
         if case .awaitingInstallation(let artifact) = session?.status {
             return artifact.signedArtifactUsesImportedCertificate
@@ -794,6 +812,7 @@ struct SigningProgressView: View {
     private var successTitle: String {
         guard session != nil else { return "签名完成" }
         if isPendingUpdate { return "更新完成" }
+        if session?.usesPublicOTA == true { return "签名并安装成功" }
         if session?.isInstallationOnly == true { return "安装成功" }
         if let renewalExecutionPath = session?.renewalExecutionPath {
             return renewalExecutionPath.successTitle
@@ -802,6 +821,8 @@ struct SigningProgressView: View {
     }
 
     private func stageTitle(for stage: SigningStage) -> String {
+        if selfOTAReadyForHome { return "等待系统更新" }
+        if stage == .verifying && session?.otaSubmittedAt != nil { return "等待安装" }
         if session?.stageDetail == SigningStageUpdate.waitingForInstallConfirmation {
             return SigningStageUpdate.waitingForInstallConfirmation
         }
@@ -936,7 +957,7 @@ struct SigningProgressView: View {
         } else if isCertificateFailure(failure) {
             retryCurrentOperation()
         } else if isAppIDFailure(failure) || failure.code.hasPrefix("SEAL-BUNDLE-") {
-            dismiss()
+            onEditConfiguration()
         } else if isPairingFailure(failure) {
             openSettings(.pairing)
         } else {
@@ -961,7 +982,8 @@ struct SigningProgressView: View {
                 retryOperationTitle
             }
         case .addAccount: "添加 Apple ID"
-        case .reauthenticateAccount: "重新验证 Apple ID"
+        case .reauthenticateAccount:
+            failure.code == CredentialRecoveryPolicy.unavailableKeyCode ? failure.recovery : "重新验证 Apple ID"
         case .enterNewVerificationCode: "重新验证 Apple ID"
         case .reimportIPA: "重新选择 IPA"
         case .waitThenRetry, .trustDevice, .freeDeviceStorage,
@@ -1208,7 +1230,9 @@ enum SigningDeviceRecovery: String, Identifiable {
         case .checkLoopback:
             "设备页 → 检查回环 → 重试连接"
         case .checkConnection:
-            "设备页 → 检查设备连接 → 连接恢复后重试"
+            usesPhonePairing
+                ? "设备页 → 重新检测，仍无法连接请重新配对"
+                : "设备页 → 重新检测，仍无法连接请重新导入配对文件"
         }
     }
 
@@ -1464,6 +1488,55 @@ private struct CurrentSegmentFill: View {
 /// `stageAndInstall` 一直不返回**。`suspend` 时机不是原因，`MinimuxerInstallChannel`
 /// 那条注释描述的也是「别在安装返回前挂起」这个**后果**，与这里的修复方向一致。
 enum SelfInstallAutoBackground {
+    static func isCurrentBundle(_ target: String?, running: String? = Bundle.main.bundleIdentifier) -> Bool {
+        guard let running, !running.isEmpty, let target else { return false }
+        return running.caseInsensitiveCompare(target) == .orderedSame
+    }
+
+    static func shouldReturnHomeForLocalOTA(
+        target: String, running: String?, submitted: Bool, delivered: Bool, detached: Bool
+    ) -> Bool {
+        submitted && delivered && !detached && isCurrentBundle(target, running: running)
+    }
+
+    static func shouldReturnHomeForPublicOTA(
+        target: String?, running: String?, submitted: Bool, standaloneCopy: Bool, sessionIsCurrent: Bool
+    ) -> Bool {
+        submitted && !standaloneCopy && sessionIsCurrent && isCurrentBundle(target, running: running)
+    }
+
+    // OTA 只让出前台，不强退。由新进程核对实际安装身份。
+    @MainActor
+    static func returnHomeAfterLocalOTA(logStore: SealLogStore?, isCurrent: @MainActor () -> Bool) async {
+        await returnHomeAfterOTA(logStore: logStore, publicSubmission: false, isCurrent: isCurrent)
+    }
+
+    @MainActor
+    static func returnHomeAfterOTA(
+        logStore: SealLogStore?, publicSubmission: Bool, isCurrent: @MainActor () -> Bool
+    ) async {
+        let app = UIApplication.shared
+        guard step(for: app.applicationState) != .standDown else { return }
+        // 公网只收到 URL 提交结果。给系统留出展示弹窗的时间，失焦时等待恢复。
+        do { try await Task.sleep(for: .milliseconds(publicSubmission ? 1500 : 450)) } catch { return }
+        for _ in 0..<(publicSubmission ? 240 : 20) {
+            guard !Task.isCancelled, isCurrent() else { return }
+            switch step(for: app.applicationState) {
+            case .standDown: return
+            case .waitForForeground:
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            case .triggerTransition:
+                await log(logStore, publicSubmission
+                    ? "证书自更新：已提交公网安装链接，准备返回主屏幕，等待新版启动核验。"
+                    : "证书自更新：本机 IPA 已完整传输，准备返回主屏幕，等待新版启动核验。")
+                guard !Task.isCancelled, isCurrent(), app.applicationState == .active else { return }
+                triggerHomeTransition(app)
+                return
+            }
+        }
+    }
+
+
     /// 转场前的可感知停顿：既让 UI 的「正在退回主屏幕」渲染出来，也给 Rust 暂存落盘留余量。
     private static let transitionBeatNanoseconds: UInt64 = 1_200_000_000
     /// `exit(0)` 兜底的等待时间。取 3 秒：远长于系统退场动画（约 0.3–0.5 秒），

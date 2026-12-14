@@ -11,6 +11,7 @@ struct ImportDraft: Equatable, Identifiable, Sendable {
     let isSelfUpdate: Bool
     /// 准备阶段确认的当前 Seal 记录；提交时按 ID 再次核验，防止确认期间目标变化。
     let selfUpdateTargetRecordID: UUID?
+    let offersSealCopy: Bool
 
     init(
         appID: UUID,
@@ -18,7 +19,8 @@ struct ImportDraft: Equatable, Identifiable, Sendable {
         stagedIPA: StagedIPA,
         versionCheck: VersionCheckResult,
         isSelfUpdate: Bool = false,
-        selfUpdateTargetRecordID: UUID? = nil
+        selfUpdateTargetRecordID: UUID? = nil,
+        offersSealCopy: Bool = false
     ) {
         self.appID = appID
         self.parsedIPA = parsedIPA
@@ -26,6 +28,7 @@ struct ImportDraft: Equatable, Identifiable, Sendable {
         self.versionCheck = versionCheck
         self.isSelfUpdate = isSelfUpdate
         self.selfUpdateTargetRecordID = selfUpdateTargetRecordID
+        self.offersSealCopy = offersSealCopy
     }
 
     var id: UUID { appID }

@@ -592,7 +592,7 @@ final class LocationSimulationCoordinator: ObservableObject {
         if let error = error as? LocationFailure { return error.description }
         if let error = error as? ImportFailure {
             if error.code == "SEAL-INSTALL-710" {
-                return "设备服务未响应。请保持 iPhone 解锁。仅使用蜂窝时，请重连设备回环隧道后再试。"
+                return "请检查回环连接后重试。仍无法连接时，请在设备页重新检测。"
             }
             return error.reason
         }

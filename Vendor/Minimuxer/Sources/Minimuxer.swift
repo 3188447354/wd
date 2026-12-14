@@ -411,6 +411,14 @@ public struct Minimuxer {
         return udid
     }
 
+    public static func verifyPhoneIdentity(budgetMilliseconds: UInt32) throws -> String {
+        guard Muxer.started, Muxer.isrppairing, budgetMilliseconds > 0 else {
+            throw NSError(domain: "minimuxer", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "RemotePairing probe unavailable"])
+        }
+        return try RustIdevice.fetchUDIDDetailed(phoneProbeMilliseconds: budgetMilliseconds)
+    }
+
     /// 不吞错的 UDID 获取：会话未启动、RSD 通道的 Rust IdeviceError（设备未认可配对 /
     /// 隧道不可达 / 握手失败）、经典通道取不到标识都会原样抛出，供通道诊断精准分类。
     public static func fetchUDIDDetailed() throws -> String {

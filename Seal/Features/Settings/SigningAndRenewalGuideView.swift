@@ -20,7 +20,7 @@ enum SealFirstRunStep: String, CaseIterable {
         case .renewSeal: "首次续签 Seal"
         case .importIPA: "导入 IPA"
         case .install: "签名并安装"
-        case .guide: "添加续签快捷指令"
+        case .guide: "添加快捷指令"
         }
     }
 
@@ -43,7 +43,7 @@ enum SealFirstRunStep: String, CaseIterable {
         case .install:
             "在「待安装」中点击高亮的应用，在签名面板底部点「签名并安装」，等待安装完成。"
         case .guide:
-            "点击「点我添加续签快捷指令」，添加后先手动运行一次，按提示允许权限。"
+            "添加指令后，在两处选好回环 VPN，再手动运行一次。"
         }
     }
 }
@@ -105,415 +105,473 @@ enum SealPairingGuide {
     static let computerSteps = [
         "用数据线连接 iPhone 和电脑，解锁手机。出现「信任此电脑」时点「信任」。",
         "在电脑上打开 iLoader，在「管理配对文件」中导出，再存到「文件」→「我的 iPhone」。",
-        "回到 Seal 导入这份文件，再连接 Wi‑Fi、开启回环工具并验证设备连接。"
+        "连接 Wi‑Fi，开启回环工具。打开「我的」→「设备」，点「导入配对文件」，选中刚保存的文件。"
     ]
 }
 
+struct SigningGuideArticle: Identifiable, Sendable {
+    struct Answer: Sendable {
+        let question: String
+        let text: String
+
+        init(_ question: String, _ text: String) {
+            self.question = question
+            self.text = text
+        }
+    }
+
+    let title: String
+    let steps: [String]
+    let answers: [Answer]
+    let keywords: String
+    let addsShortcut: Bool
+    var id: String { title }
+
+    init(_ title: String, _ steps: [String] = [], answers: [Answer] = [],
+         keywords: String = "", addsShortcut: Bool = false) {
+        self.title = title
+        self.steps = steps
+        self.answers = answers
+        self.keywords = keywords
+        self.addsShortcut = addsShortcut
+    }
+}
+
+struct SigningGuideGroup: Identifiable, Sendable {
+    let title: String
+    let articles: [SigningGuideArticle]
+    var id: String { title }
+
+    init(_ title: String, _ articles: [SigningGuideArticle]) {
+        self.title = title
+        self.articles = articles
+    }
+}
+
+enum SigningGuideCatalog {
+    static let shortcut = SigningGuideArticle("添加快捷指令", [
+        "点「添加自动续签快捷指令」，选择「快捷指令」，确认添加「Seal 自动续签」。",
+        "打开「快捷指令」，点「Seal 自动续签」右上角的「…」。",
+        "在「连接」和「断开」两处选同一个回环 VPN。",
+        "解锁手机，运行一次，按提示允许访问「设置」。"
+    ], answers: [
+        .init("续签后想保留 VPN？", "关掉指令顶部的「续签成功后自动断开 VPN」。默认开启，全部成功后才会断开。"),
+        .init("只有蜂窝网络？", "指令会暂时关闭蜂窝数据。中途停止后，记得检查蜂窝数据是否已恢复。")
+    ], keywords: "捷径 自动断开VPN 回环工具", addsShortcut: true)
+
+    static func groups(phonePairing: Bool, builtInTunnel: Bool) -> [SigningGuideGroup] {
+        let pairing = phonePairing ? [
+            SealPairingGuide.connectionRequirements,
+            "打开「我的」→「设备」，点「开始设备配对」。",
+            PairingActivityAttributes.developerModePairingInstruction,
+            "输入 Seal 显示的 6 位配对码，回到「设备」确认已配对。"
+        ] : SealPairingGuide.computerSteps
+        let tunnel = builtInTunnel
+            ? "打开「我的」→「设备」，开启「内置回环」。"
+            : "打开支持回环的 VPN 工具，选择回环配置并连接。"
+        return [
+            .init("认识签名", [
+                .init("选 Apple ID 还是证书？", answers: [
+                    .init("想免费安装？", "用普通 Apple ID。先配对设备，装好后在 7 天内续签。"),
+                    .init("已有付费证书？", "导入证书后就能签名。常规安装不用配对，也不用每周续签。")
+                ], keywords: "区别 对比 免费签 证书签"),
+                .init("免费 Apple ID 能装几个？", answers: [
+                    .init("一台设备能装几个？", "最多同时安装 3 个免费签名的应用。换账号也不会增加名额。"),
+                    .init("Seal 占名额吗？", "免费签的 Seal 占 1 个，还能装 2 个。付费证书签的 Seal 不占这 3 个名额。"),
+                    .init("能签几个？", "每个免费账号最多同时注册 10 个 App ID，每个有效 7 天。小组件等扩展也可能占名额。"),
+                    .init("删掉应用就能再签吗？", "卸载能腾出安装位置。App ID 用完了，要等旧的到期。")
+                ], keywords: "ID签 上限 数量 证书 3个 10个"),
+                .init("付费证书能装几个？", answers: [
+                    .init("能装几个？", "不受免费签名的 3 个名额限制。能装哪些应用，要看证书和描述文件允许的范围。"),
+                    .init("这台手机能用吗？", "如果证书绑定设备，请先确认已登记这台手机的 UDID。在「我的」→「设备」查看。"),
+                    .init("能用多久？", "点开「已安装」里的应用查看有效期。到期或证书被撤销后，需要用有效证书重新签名。")
+                ], keywords: "证书签 掉签 期限 限制 签几个")
+            ]),
+            .init("快速开始", [
+                .init("添加 Apple ID", [
+                    "打开「我的」→「Apple ID」，点右上角「＋」。",
+                    "输入账号和密码，点「添加账号」。",
+                    "如果提示双重认证，输入收到的验证码。"
+                ], keywords: "登录 账号 添加ID"),
+                .init("连接回环 VPN", [
+                    tunnel,
+                    "首次连接时，按提示允许添加 VPN 配置。",
+                    "回到「我的」→「设备」，查看「回环隧道」状态。"
+                ], keywords: "回环工具 连接VPN 隧道"),
+                .init("设备配对", pairing, keywords: "配对码 配对文件 开发者模式"),
+                .init("导入签名证书", [
+                    "打开「我的」→「签名证书」，点右上角「＋」。",
+                    "点「选择证书 ZIP」。如果是分开的文件，分别选 P12 和描述文件。",
+                    "有密码就输入证书密码，点「导入证书」。"
+                ], keywords: "导入证书 mobileprovision 压缩包")
+            ]),
+            .init("签名与安装", [
+                .init("导入 IPA", [
+                    "打开「应用」，点右上角「＋」。",
+                    "点「从文件导入」，选中 IPA 文件。",
+                    "回到「待安装」查看应用。"
+                ], answers: [.init("只有下载链接？", "点「＋」→「从链接导入」，粘贴 IPA 下载地址。")],
+                keywords: "分享 安装包"),
+                .init("签名并安装", [
+                    "打开「应用」→「待安装」，点开要安装的应用。",
+                    "确认选中的 Apple ID 或付费证书。",
+                    "点「签名并安装」。如果系统弹出确认框，点「安装」。",
+                    "安装完成后，到主屏幕打开应用。"
+                ]),
+                .init("更新或降级应用", [
+                    "先备份重要数据，再导入想安装的版本。",
+                    "如果提示选择导入方式，选「导入并覆盖安装」。",
+                    "在「待安装」点开应用，沿用原签名团队和 Bundle ID。",
+                    "点「签名并安装」。"
+                ], keywords: "旧版本 升级 覆盖 自更新")
+            ]),
+            .init("应用管理", [
+                .init("修改应用名称", [
+                    "在「待安装」点开应用，点「App 名称」。",
+                    "输入新名称，点「保存」。",
+                    "点「签名并安装」。"
+                ], keywords: "改名 重命名"),
+                .init("更换应用图标", [
+                    "在「待安装」点开应用，点「App 图标」。",
+                    "点「从照片选择」或「从文件选择」，选一张图片。",
+                    "点「签名并安装」。"
+                ], keywords: "换图标 修改图标"),
+                .init("应用多开", [
+                    "再次导入 IPA，提示已安装时选「作为新应用导入」。",
+                    "在「待安装」点开新应用，点「Bundle ID」。",
+                    "在原标识后加 .copy，点「保存」。",
+                    "改个容易区分的名称，点「签名并安装」。"
+                ], answers: [.init("能装几个副本？", "免费签名时，每个副本都占一个安装名额。用证书签名时，描述文件要允许新的 Bundle ID。")],
+                keywords: "双开 分身 克隆"),
+                .init("添加或移除插件", [
+                    "在「待安装」点开应用，点「插件」。",
+                    "添加时，点「添加插件」或「添加」，选择插件文件。",
+                    "移除时，点「选择」，勾选插件后点「移除」。",
+                    "点「保存」，再点「签名并安装」。"
+                ], keywords: "注入插件 删除插件 dylib deb")
+            ]),
+            .init("续签与自动化", [
+                .init("手动续签", answers: [
+                    .init("只续签一个应用", "打开「应用」→「已安装」，点开应用，点「立即续签」。Seal 自身点「续签 Seal」。"),
+                    .init("一次续签多个应用", "在「已安装」点「续签全部」。付费证书签的应用不参加。"),
+                    .init("只有蜂窝网络", "先添加「Seal 自动续签」，选好回环 VPN。跳到快捷指令后，等它运行完。"),
+                    .init("怎么知道成功了？", "点开应用，查看「有效期至」是否更新。")
+                ], keywords: "单个 批量续签 全部续签"),
+                shortcut,
+                .init("每天自动续签", [
+                    "先添加「Seal 自动续签」，手动运行成功一次。",
+                    "打开「快捷指令」→「自动化」，新建自动化。",
+                    "选「特定时间」，设好时间，选「每天」和「立即运行」。",
+                    "点「下一步」，选择「Seal 自动续签」，确认保存。"
+                ], keywords: "定时自动续签 自动化"),
+                .init("设置到期提醒", [
+                    "打开「我的」，开启「提前 24 小时提醒」。",
+                    "允许通知，查看「下次提醒」时间。"
+                ], keywords: "通知 过期")
+            ]),
+            .init("更多功能", [
+                .init("添加软件源", [
+                    "打开「源」，在软件源列表点右上角「＋」。",
+                    "粘贴软件源地址，点「添加」。",
+                    "点开刚添加的源，搜索应用。"
+                ], keywords: "源地址 应用源"),
+                .init("虚拟定位", [
+                    "连接 Wi-Fi 和回环 VPN，打开「我的」→「虚拟定位」。",
+                    "搜索地点或在地图上选点，点「开始模拟」。",
+                    "测试结束后，点「恢复真实定位」。"
+                ], answers: [.init("怎么模拟路线？", "设置起点和终点，或点「导入 GPX」。预览后点「开始路线模拟」，结束时点「结束并恢复定位」。")],
+                keywords: "模拟定位 修改位置 路线"),
+                .init("启用 JIT", [
+                    "连接回环 VPN，打开「应用」→「已安装」。",
+                    "点开目标应用，点应用名旁的闪电按钮。",
+                    "等待启用成功，再切回目标应用。"
+                ], answers: [.init("提示未授权调试？", "用允许调试的描述文件重新签名并安装。")], keywords: "模拟器 调试"),
+                .init("清理存储空间", [
+                    "打开「我的」→「存储与清理」。",
+                    "查看各项占用，点「一键清理」。"
+                ], keywords: "存储与维护 缓存 垃圾")
+            ]),
+            .init("常见问题", [
+                .init("Apple ID 需要验证", [
+                    "打开「我的」→「Apple ID」，点开对应账号。",
+                    "点「重新验证 Apple ID」，按提示完成验证。"
+                ], keywords: "去验证 双重认证 验证码"),
+                .init("已配对却连不上设备", [
+                    "连接 Wi-Fi，重新连接回环 VPN。",
+                    "回到「我的」→「设备」，检查「回环隧道」。",
+                    "仍然连不上，点「重新配对」，按提示操作。"
+                ], keywords: "无法连接设备 配对失败 超时"),
+                .init("签名或续签失败", answers: [
+                    .init("提示 Bundle ID 冲突", "要多开就换一个 Bundle ID。要更新原应用就选覆盖安装。"),
+                    .init("应用没有参加「续签全部」", "普通应用只有安装记录时，请先导入对应 IPA。付费证书签的应用请单独重新签名。"),
+                    .init("付费证书已过期", "在「我的」→「签名证书」导入有效证书，再点开应用重新签名。")
+                ], keywords: "签名失败 续签失败 包名冲突"),
+                .init("没有弹出安装提示", [
+                    "先回到主屏幕，看看应用是否正在安装。",
+                    "如果没有，回到 Seal 查看安装进度。",
+                    "若安装失败，换一个网络，再点「重试安装」。"
+                ], keywords: "安装没有弹窗 安装失败 无法安装"),
+                .init("快捷指令无法运行", answers: [
+                    .init("找不到指令", "在使用指南里重新添加「Seal 自动续签」，保留原名。已有旧版时选「替换」。"),
+                    .init("分享菜单里没有「快捷指令」", "选「存储到文件」，再到「文件」里打开保存的指令。"),
+                    .init("没有自动连接 VPN", "编辑指令，确认两处都选了同一个回环 VPN。解锁手机，手动运行一次并按提示授权。")
+                ], keywords: "捷径 权限 未连接")
+            ])
+        ]
+    }
+
+    static func results(for query: String, in groups: [SigningGuideGroup]) -> [SigningGuideGroup] {
+        SigningGuideSearchIndex(groups).results(for: query)
+    }
+}
+
+/// Keep guide entries in their own sections, with the most relevant section first.
+struct SigningGuideSearchIndex: Sendable {
+    private typealias Field = PinyinSearchField
+
+    private struct SearchTerm {
+        let raw: String
+        let compact: String
+        let mixedPinyin: String?
+
+        init(_ query: String) {
+            raw = Field.normalize(query.trimmingCharacters(in: .whitespacesAndNewlines))
+            compact = Field.compact(raw)
+            mixedPinyin = raw.contains { $0.isASCII && $0.isLetter } && raw.contains(where: { !$0.isASCII })
+                ? Field(raw).pinyin : nil
+        }
+
+        func matches(_ field: Field) -> Bool {
+            if field.matches(raw, compact) { return true }
+            guard let mixedPinyin else { return false }
+            return field.pinyin?.contains(mixedPinyin) == true
+        }
+    }
+
+    private struct Article: Sendable {
+        let original: SigningGuideArticle
+        let title: Field
+        let keywords: Field
+        let body: [Field]
+
+        init(_ article: SigningGuideArticle) {
+            original = article
+            title = Field(article.title)
+            keywords = Field(article.keywords)
+            body = (article.steps + article.answers.flatMap { [$0.question, $0.text] }).map(Field.init)
+        }
+
+        func rank(_ term: SearchTerm, sectionMatches: Bool) -> Int? {
+            if !term.compact.isEmpty && (title.compact == term.compact || title.pinyin == term.compact
+                || title.initials == term.compact) { return 0 }
+            // Equally relevant titles retain the guide's original order, so a
+            // how-to appears before troubleshooting for the same feature.
+            if term.matches(title) { return 1 }
+            if term.matches(keywords) { return 2 }
+            if sectionMatches { return 3 }
+            return body.contains(where: term.matches) ? 4 : nil
+        }
+    }
+
+    private struct Section: Sendable {
+        let title: Field
+        let articles: [Article]
+    }
+
+    private let original: [SigningGuideGroup]
+    private let sections: [Section]
+
+    init(_ groups: [SigningGuideGroup]) {
+        original = groups
+        sections = groups.map { Section(title: Field($0.title), articles: $0.articles.map(Article.init)) }
+    }
+
+    func results(for query: String) -> [SigningGuideGroup] {
+        let term = SearchTerm(query)
+        guard !term.raw.isEmpty else { return original }
+        var groups: [(rank: Int, group: SigningGuideGroup)] = []
+        for (group, section) in zip(original, sections) {
+            let sectionMatches = term.matches(section.title)
+            let hits = section.articles.compactMap { article -> (Int, SigningGuideArticle)? in
+                guard let rank = article.rank(term, sectionMatches: sectionMatches) else { return nil }
+                return (rank, article.original)
+            }.sorted { $0.0 < $1.0 }
+            guard let best = hits.first else { continue }
+            groups.append((best.0, SigningGuideGroup(group.title, hits.map(\.1))))
+        }
+        return groups.sorted { $0.rank < $1.rank }.map(\.group)
+    }
+}
+
 struct SigningAndRenewalGuideView: View {
-    /// 首次设置最后一步（`.guide`）进入本页时的引导态：顶部显示最后一步横幅，
-    /// 「点我添加续签快捷指令」行高亮徽标；点添加即回调完成。
     var isGuideActive: Bool = false
     var onGuideComplete: (() -> Void)? = nil
     var onGuideSkip: (() -> Void)? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expandedSection: SigningGuideSection? = .requirements
+
+    // Completing the first-run step immediately changes the parent focus.
+    // Keep the sheet's presenter mounted until the system share sheet closes.
+    @State private var finishingImport = false
+    @State private var query = ""
+    @State private var showingShortcutImport = false
+    @State private var searchIndex: SigningGuideSearchIndex?
+
+    // Transliterate the whole catalog once, off the main thread. Opening the
+    // guide and clearing the search both show the original list immediately.
+    private static let preparedSearch: Task<SigningGuideSearchIndex, Never> = {
+        let catalog = groups
+        return Task.detached(priority: .utility) { SigningGuideSearchIndex(catalog) }
+    }()
+
+    private static let groups = SigningGuideCatalog.groups(
+        phonePairing: PhonePairingPresentationPolicy(
+            majorOSVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        ).usesPhonePairing,
+        builtInTunnel: SealVPNRoutePolicy.supportsBuiltInTunnel
+    )
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 12) {
-                if isGuideActive {
-                    guideBanner
-                }
-                ForEach(isGuideActive ? [SigningGuideSection.automaticRenewal] : SigningGuideSection.allCases) { section in
-                    SigningGuideAccordionCard(
-                        section: section,
-                        isExpanded: expandedSection == section,
-                        showsGuideCompletion: isGuideActive && section == .automaticRenewal,
-                        onShortcutAdd: isGuideActive ? onGuideComplete : nil,
-                        onTap: { toggle(section) }
-                    )
+        if isGuideActive || finishingImport {
+            SigningGuideDetail(
+                article: SigningGuideCatalog.shortcut,
+                firstRun: true,
+                onAdd: {
+                    finishingImport = true
+                    onGuideComplete?()
+                },
+                onDismiss: { finishingImport = false },
+                onSkip: onGuideSkip
+            )
+        } else {
+            directory
+        }
+    }
+
+    private var directory: some View {
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let groups = searching ? (searchIndex?.results(for: query) ?? []) : Self.groups
+        return List {
+            if !searching {
+                Section {
+                    GuideShortcutButton { showingShortcutImport = true }
+                        .accessibilityIdentifier("guide-add-renewal-shortcut")
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 34)
+            ForEach(groups) { group in
+                Section(group.title) {
+                    ForEach(group.articles) { article in
+                        NavigationLink {
+                            SigningGuideDetail(article: article)
+                        } label: {
+                            Text(article.title)
+                                .frame(minHeight: 28, alignment: .leading)
+                        }
+                    }
+                    .listRowBackground(Color.sealSurface)
+                }
+            }
         }
-        .onChange(of: isGuideActive, initial: true) { _, active in
-            if active { expandedSection = .automaticRenewal }
-        }
-        .navigationTitle(isGuideActive ? "快捷指令签名/续签" : "使用指南")
-        .navigationBarTitleDisplayMode(.inline)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
         .sealScreenBackground(.secondary)
-    }
-
-    /// 最后一步直接展示快捷指令，提供首次运行提示和跳过入口。
-    private var guideBanner: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("首次设置 · 最后一步 · 添加快捷指令")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.sealAccent)
-                Text("点击下方「点我添加续签快捷指令」。添加后先手动运行一次，按提示允许权限；自动化可以稍后设置。")
-                    .font(.footnote)
+        .task {
+            searchIndex = await Self.preparedSearch.value
+        }
+        .overlay {
+            if searching && searchIndex == nil {
+                ProgressView()
+            } else if groups.isEmpty {
+                Text("没找到相关内容，试试「配对」或「续签」。")
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("跳过这一步") { onGuideSkip?() }
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(Color.sealAccent)
-                    .padding(.top, 2)
-            }
-            Spacer(minLength: 8)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sealContentCard(.prominent)
-    }
-
-    private func toggle(_ section: SigningGuideSection) {
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.35)) {
-            expandedSection = expandedSection == section ? nil : section
-        }
-    }
-}
-
-private enum SigningGuideSection: String, CaseIterable, Identifiable {
-    case requirements
-    case pairing
-    case signingIPA
-    case renewal
-    case batchRenewal
-    case automaticRenewal
-    case jitEnable
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .requirements: return "准备条件"
-        case .pairing: return "设备配对"
-        case .signingIPA: return "签名 IPA"
-        case .renewal: return "续签 App"
-        case .batchRenewal: return "批量续签"
-        case .automaticRenewal: return "快捷指令签名/续签"
-        case .jitEnable: return "JIT 启用"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .requirements: return "checkmark.shield"
-        case .pairing: return "cable.connector"
-        case .signingIPA: return "app.badge"
-        case .renewal: return "arrow.clockwise"
-        case .batchRenewal: return "square.stack.3d.up"
-        case .automaticRenewal: return "command"
-        case .jitEnable: return "bolt.fill"
-        }
-    }
-
-    var steps: [String] {
-        switch self {
-        case .requirements:
-            return [
-                "iOS 17.4 及以上、arm64 设备（iPhone / iPad）",
-                "网络可用（Wi-Fi）",
-                "连接能向 Seal 提供设备对端 IP 的隧道（不限定 VPN 应用）",
-                "添加 Apple ID",
-                "完成设备配对后再签名"
-            ]
-        case .pairing:
-            return [
-                SealPairingGuide.connectionRequirements + "在 Seal 的「设备」页点「开始设备配对」。",
-                PairingActivityAttributes.developerModePairingInstruction,
-                "在系统配对窗口按提示输入 Seal 显示的配对码。",
-                "回到「设备」页，确认设备连接已验证。"
-            ]
-        case .signingIPA:
-            return [
-                "导入 IPA",
-                "点开待签名 App",
-                "确认名称、图标和包名是否需要修改",
-                "点击“签名并安装”",
-                "首次签名会自动准备好证书和应用信息",
-                "免费账号一台设备最多装 3 个自签 App；证书 7 天到期，到期前续签即可"
-            ]
-        case .renewal:
-            return [
-                "打开“应用”页",
-                "点开需要续签的 App",
-                "证书状态显示“可用”或“需重新签名”时，点击“立即续签”",
-                "显示“待核验”时，先确认账号已验证、设备隧道已连接",
-                "证书等信息没变时只快速更新签名；对不上时自动完整重签并安装"
-            ]
-        case .batchRenewal:
-            return [
-                "打开“应用”页",
-                "点击“续签全部”",
-                "多个 App 同时续签，不必逐个操作；期间不要关闭 App 或断开设备隧道",
-                "确认本次续签结果",
-                "仅当 Seal 自身需要完整重签时，才会最后处理并覆盖安装（App 会重启一次）"
-            ]
-        case .automaticRenewal:
-            return [
-                "点上方「点我添加续签快捷指令」，添加到快捷指令 App",
-                "打开快捷指令编辑，把里面的「VPN」操作改选为你常用且带回环隧道的 VPN",
-                "手动运行一次，完成首次授权",
-                "需要定时的：在「快捷指令 → 自动化 → 特定时间」添加定时运行，并关闭「运行前询问」",
-                "运行前确保 Seal 可正常打开、设备隧道可用",
-                "续签结果通过系统通知返回"
-            ]
-        case .jitEnable:
-            return [
-                "JIT（即时编译）供模拟器等应用运行时使用；启用过程通过调试器完成",
-                "目标应用需使用允许开发调试的描述文件签名安装",
-                "打开“应用”页，点开需要 JIT 的已安装应用",
-                "点应用名右侧的 ⚡️（闪电）图标才会开始启用 JIT；其他按钮都不启动",
-                "启用期间保持 Seal 在前台、设备隧道已验证，等待闪电图标变为进行中/完成",
-                "启用成功后切回目标应用即可开始使用",
-                "目标应用被重新打开后 JIT 会失效，需要时再次点 ⚡️ 图标即可",
-                "提示「未授权调试」时，用允许开发调试的描述文件重签并安装后再试"
-            ]
-        }
-    }
-
-    /// 仅快捷指令续签展示的底部注意事项。
-    var shortcutNotes: [String] {
-        guard self == .automaticRenewal else { return [] }
-        return [
-            "首次授权：首次运行会依次弹出「运行 Seal 操作」「本地网络」「通知」三个权限，全部点允许；「运行 Seal 操作」选「始终允许」，定时自动化才能免确认后台运行",
-            "首次失败：第一次运行可能因权限没给全而失败，授权完成后重新运行一次即可",
-            "工具冲突：其他带有自动续签的侧载工具会造成 Seal 快捷指令冲突导致续签失败，按个人需求只保留一个签名工具即可"
-        ]
-    }
-}
-
-private struct SigningGuideAccordionCard: View {
-    let section: SigningGuideSection
-    let isExpanded: Bool
-    /// 首次设置最后一步：快捷指令板块的「添加」行高亮，点击即完成最后一步。
-    var showsGuideCompletion: Bool = false
-    var onShortcutAdd: (() -> Void)? = nil
-    let onTap: () -> Void
-    @State private var isAddingRenewalShortcut = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: onTap) {
-                SigningGuideHeader(section: section, isExpanded: isExpanded)
-            }
-            .buttonStyle(.plain)
-
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 0) {
-                    Divider()
-                        .padding(.leading, 44)
-                    if section == .automaticRenewal {
-                        SigningGuideShortcutLinkRow {
-                            isAddingRenewalShortcut = true
-                            // 引导态：点「添加」即视为完成最后一步（弹层照常展示）。
-                            onShortcutAdd?()
-                        }
-                        .sealFirstRunHighlight(showsGuideCompletion, step: .guide)
-
-                        Text("低版本系统若无法添加，请前往 QQ 群文件或网盘获取兼容版。")
-                            .font(.footnote)
-                            .foregroundStyle(Color.sealTextSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 4)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("网络自动判断")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            networkRoute("wifi", "Wi-Fi 可用", "Wi-Fi 续签")
-                            networkRoute("cellularbars", "仅蜂窝可用", "蜂窝签名/续签")
-                            networkRoute("exclamationmark.circle", "网络未就绪", "提示后结束", resultColor: .sealWarning)
-                        }
-                        .font(.subheadline)
-                        .foregroundStyle(Color.sealTextSecondary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-
-                        Divider()
-                            .padding(.horizontal, 16)
-
-                        Text("使用步骤")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .padding(.top, 14)
-                    }
-
-                    if section == .pairing {
-                        pairingSteps("iOS 27 及以上 · 在手机上配对", steps: section.steps)
-                        Divider()
-                            .padding(.horizontal, 16)
-                        pairingSteps("iOS 17.4 至 26.x · 使用电脑配对", steps: SealPairingGuide.computerSteps)
-                    } else {
-                        ForEach(Array(section.steps.enumerated()), id: \.offset) { index, step in
-                            SigningGuideStepRow(index: index, text: step)
-                        }
-                        if section.shortcutNotes.isEmpty == false {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("注：")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(Color.sealTextSecondary)
-                                ForEach(Array(section.shortcutNotes.enumerated()), id: \.offset) { _, note in
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Circle()
-                                            .fill(Color.sealTextSecondary.opacity(0.55))
-                                            .frame(width: 3, height: 3)
-                                            .padding(.top, 7)
-                                        Text(note)
-                                            .font(.footnote)
-                                            .foregroundStyle(Color.sealTextSecondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 12)
-                            .padding(.bottom, 14)
-                        }
-                    }
-                }
-                .transition(.opacity)
+                    .multilineTextAlignment(.center)
+                    .padding()
             }
         }
-        .background(cardBackground)
-        .overlay(cardBorder)
-        .sheet(isPresented: $isAddingRenewalShortcut) {
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "搜索使用指南，支持拼音和首字母")
+        .navigationTitle("使用指南")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingShortcutImport) {
             AutomaticRenewalShortcutImportView()
-                .ignoresSafeArea()
         }
-    }
-
-    private func pairingSteps(_ title: String, steps: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-
-            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                SigningGuideStepRow(index: index, text: step)
-            }
-        }
-    }
-
-    private func networkRoute(
-        _ icon: String,
-        _ condition: String,
-        _ result: String,
-        resultColor: Color = .sealAccent
-    ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .frame(width: 22)
-                .accessibilityHidden(true)
-            Text(condition)
-            Image(systemName: "arrow.right")
-                .font(.caption)
-                .accessibilityHidden(true)
-            Spacer(minLength: 4)
-            Text(result)
-                .fontWeight(.medium)
-                .foregroundStyle(resultColor)
-        }
-        .frame(minHeight: 34)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .fill(isExpanded ? Color.sealSurfaceElevated : Color.sealSurface)
-    }
-
-    private var cardBorder: some View {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .stroke(isExpanded ? Color.sealAccent.opacity(0.24) : Color.sealHairline.opacity(0.58), lineWidth: 0.8)
     }
 }
 
-private struct SigningGuideShortcutLinkRow: View {
+private struct GuideShortcutButton: View {
+    var firstRun = false
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Text("点我添加续签快捷指令")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.sealAccent)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        Button("添加自动续签快捷指令", action: action)
+            .sealPrimaryAction(cornerRadius: 14)
+            .sealFirstRunHighlight(firstRun, step: .guide)
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+    }
+}
 
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.sealTextSecondary)
+private struct SigningGuideDetail: View {
+    let article: SigningGuideArticle
+    var firstRun = false
+    var onAdd: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
+    var onSkip: (() -> Void)? = nil
+    @State private var addingShortcut = false
+
+    var body: some View {
+        List {
+            if article.addsShortcut {
+                Section {
+                    GuideShortcutButton(firstRun: firstRun) {
+                        addingShortcut = true
+                        onAdd?()
+                    }
+                } header: {
+                    if firstRun { Text("首次设置 · 最后一步") }
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(minHeight: 48)
-            .background(Color.sealAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
-            .contentShape(Rectangle())
+            if !article.steps.isEmpty {
+                Section {
+                    ForEach(article.steps.indices, id: \.self) { index in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text("\(index + 1)")
+                                .font(.body.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.sealAccent)
+                            Text(article.steps[index])
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 5)
+                        .accessibilityElement(children: .combine)
+                    }
+                    .listRowBackground(Color.sealSurface)
+                }
+            }
+            if !article.answers.isEmpty {
+                Section {
+                    ForEach(article.answers, id: \.question) { answer in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(answer.question).font(.headline)
+                            Text(answer.text).foregroundStyle(.secondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 6)
+                        .accessibilityElement(children: .combine)
+                    }
+                    .listRowBackground(Color.sealSurface)
+                }
+            }
+            if firstRun {
+                Button("跳过这一步") { onSkip?() }
+                    .foregroundStyle(Color.sealAccent)
+                    .listRowBackground(Color.sealSurface)
+            }
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .accessibilityLabel("添加续签快捷指令")
-        .accessibilityHint("打开 iCloud 快捷指令并添加")
-    }
-}
-
-private struct SigningGuideHeader: View {
-    let section: SigningGuideSection
-    let isExpanded: Bool
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: section.icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color.sealAccent)
-                .frame(width: 30, height: 30)
-                .background(Color.sealAccent.opacity(isExpanded ? 0.16 : 0.10), in: Circle())
-
-            Text(section.title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.primary)
-
-            Spacer(minLength: 12)
-
-            Image(systemName: "chevron.down")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(Color.sealTextSecondary)
-                .rotationEffect(.degrees(isExpanded ? 0 : -90))
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .sealScreenBackground(.secondary)
+        .navigationTitle(article.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $addingShortcut, onDismiss: onDismiss) {
+            AutomaticRenewalShortcutImportView()
         }
-        .frame(minHeight: 58)
-        .padding(.horizontal, 16)
-        .contentShape(Rectangle())
-    }
-}
-
-private struct SigningGuideStepRow: View {
-    let index: Int
-    let text: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text("\(index + 1)")
-                .font(.system(size: 12, weight: .bold, design: .rounded))
-                .foregroundStyle(Color.sealAccent)
-                .frame(width: 24, height: 24)
-                .background(Color.sealAccent.opacity(0.12), in: Circle())
-
-            Text(text)
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 }

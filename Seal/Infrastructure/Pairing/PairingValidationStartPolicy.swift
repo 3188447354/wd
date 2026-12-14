@@ -1,4 +1,16 @@
 enum PairingValidationStartPolicy {
+    /// A PIN attempt and all of its fallback routes share one absolute deadline.
+    /// Reserve time for the native result to cross FFI and the identity check to finish.
+    static func phoneProbeMilliseconds(
+        remaining: Duration, remote: Bool, direct: Bool, requiresInstallationService: Bool
+    ) -> UInt32? {
+        guard remote, !direct, !requiresInstallationService else { return nil }
+        let budget = min(.milliseconds(13_500), remaining - .milliseconds(500))
+        guard budget >= .milliseconds(1) else { return 0 }
+        let parts = budget.components
+        return UInt32(parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000)
+    }
+
     /// First pairing requires Wi-Fi and an existing loopback interface.
     /// The device connection itself is verified separately.
     static func shouldStartAutomatically(wifiAvailable: Bool, loopbackAvailable: Bool) -> Bool {

@@ -121,7 +121,7 @@ struct CertificatesRootView: View {
             )
         }
         .task {
-            await viewModel.load()
+            await viewModel.load(force: true)
             await refreshLocalCertificatePresentation()
             await viewModel.refreshApplePortalInventories()
         }
@@ -199,7 +199,7 @@ struct CertificatesRootView: View {
 
     private func accountRow(_ account: AppleAccountRecord) -> some View {
         Button {
-            if AccountAvailabilityPolicy.isSelectable(account) {
+            if !viewModel.needsAccountVerification(account) {
                 detailAccount = account
             } else {
                 accountPendingReverification = account
@@ -248,6 +248,7 @@ struct CertificatesRootView: View {
             } label: {
                 Label("复制邮箱", systemImage: "doc.on.doc")
             }
+            Button("重新验证 Apple ID") { accountPendingReverification = account }
             Button("删除账号", role: .destructive) {
                 accountPendingDeletion = account
             }
@@ -266,17 +267,17 @@ struct CertificatesRootView: View {
 
     private func refreshLocalCertificatePresentation() async {
         await viewModel.refreshSelfManagementState()
-        for account in viewModel.accounts where AccountAvailabilityPolicy.isSelectable(account) {
+        for account in viewModel.accounts where !viewModel.needsAccountVerification(account) {
             await viewModel.refreshCertificateHealthLocally(for: account)
         }
     }
 
     private func certificateStatusTitle(_ account: AppleAccountRecord) -> String {
-        AccountAvailabilityPolicy.isSelectable(account) ? "可用" : "需验证"
+        viewModel.needsAccountVerification(account) ? "去验证" : "可用"
     }
 
     private func certificateStatusColor(_ account: AppleAccountRecord) -> Color {
-        AccountAvailabilityPolicy.isSelectable(account) ? Color.sealSuccess : Color.sealDanger
+        viewModel.needsAccountVerification(account) ? Color.sealAccent : Color.sealSuccess
     }
 
     private func appIDQuotaTitle(_ account: AppleAccountRecord) -> String {

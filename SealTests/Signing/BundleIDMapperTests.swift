@@ -4,6 +4,14 @@ import Testing
 
 struct BundleIDMapperTests {
     @Test
+    func certificateAndAccountUseDifferentEmojiRules() {
+        for value in ["app.example.🎉", "com.example.👩🏻‍💻", "com.example.1️⃣"] {
+            #expect(BundleIDPolicy.validationError(for: value, allowsEmoji: true) == nil)
+            #expect(BundleIDPolicy.validationError(for: value, allowsEmoji: false) != nil)
+        }
+    }
+
+    @Test
     func importedCertificateRecognizesWildcardAuthorization() {
         #expect(ImportedSigningCertificate.allows("*", bundleID: "app.local.iPadn"))
         #expect(ImportedSigningCertificate.allows("app.local.*", bundleID: "app.local.iPadn"))

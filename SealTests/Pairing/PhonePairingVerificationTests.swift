@@ -4,6 +4,31 @@ import Testing
 struct PhonePairingVerificationTests {
     typealias Policy = PairingValidationStartPolicy
 
+    @Test func onlyRemotePhoneTunnelCanWaitForAReplacementListener() {
+        for remote in [true, false] {
+            for direct in [true, false] {
+                for install in [true, false] {
+                    let budget = Policy.phoneProbeMilliseconds(
+                        remaining: .seconds(15), remote: remote, direct: direct,
+                        requiresInstallationService: install
+                    )
+                    #expect(budget == (remote && !direct && !install ? UInt32(13_500) : nil))
+                }
+            }
+        }
+    }
+
+    @Test func fallbackCannotRestartThePINDeadline() {
+        func budget(_ remaining: Duration) -> UInt32? {
+            Policy.phoneProbeMilliseconds(remaining: remaining, remote: true, direct: false,
+                                          requiresInstallationService: false)
+        }
+        #expect(budget(.milliseconds(6_500)) == 6_000)
+        #expect(budget(.milliseconds(501)) == 1)
+        #expect(budget(.milliseconds(500)) == 0)
+        #expect(budget(.seconds(-1)) == 0)
+    }
+
     @Test func pinCompletionAndRetryVerifyIdentityOnly() {
         for completing in [true, false] {
             for unverified in [true, false] {

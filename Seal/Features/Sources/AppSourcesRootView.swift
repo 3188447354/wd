@@ -435,21 +435,7 @@ struct AppSourcesRootView: View, Equatable {
         }
         .padding(.horizontal, 14)
         .frame(height: sourceSearchHeight)
-        .sealListCard(cornerRadius: 16)
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .inset(by: 1)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(colorScheme == .dark ? 0.12 : 0.8), .clear],
-                        startPoint: .top,
-                        endPoint: .center
-                    ),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
+        .sourceSearchSurface(cornerRadius: 16, colorScheme: colorScheme)
     }
 
     @MainActor
@@ -617,6 +603,26 @@ struct AppSourcesRootView: View, Equatable {
         }
     }
 
+}
+
+private extension View {
+    func sourceSearchSurface(cornerRadius: CGFloat, colorScheme: ColorScheme) -> some View {
+        sealListCard(cornerRadius: cornerRadius)
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .inset(by: 1)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(colorScheme == .dark ? 0.12 : 0.8), .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        ),
+                        lineWidth: 0.75
+                    )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
 }
 
 private struct SourceIcon: View {
@@ -1070,7 +1076,8 @@ private struct AppSourceDetailView: View {
     }
 
     private var sourcePageBackground: Color {
-        sourceColorScheme == .dark
+        guard SealTabBackground.isDuo else { return SealTabBackground.apps }
+        return sourceColorScheme == .dark
             ? Color(red: 14.0 / 255, green: 19.0 / 255, blue: 27.0 / 255)
             : Color(red: 245.0 / 255, green: 247.0 / 255, blue: 250.0 / 255)
     }
@@ -1588,7 +1595,7 @@ private struct AppSourceDetailView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 48)
-        .background(Color.sealSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .sourceSearchSurface(cornerRadius: 14, colorScheme: sourceColorScheme)
     }
 
     private var isRefreshingCurrentSource: Bool {

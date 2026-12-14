@@ -16,6 +16,7 @@ struct PendingSignedSnapshot: Codable, Equatable, Sendable {
     var installedPluginPaths: [String]? = nil
     var networkRoute: OperationNetworkRoute? = nil
     var identity: SigningIdentity? = nil
+    var renewalRoundID: UUID? = nil
     /// 普通安装的本次设备命令标识。仅当 native 安装超时/取消后仍在设备端执行时保留，
     /// 用于拒绝旧尝试迟到结果覆盖新尝试，并在结果到达后结算。
     var installAttemptID: UUID? = nil
@@ -71,6 +72,7 @@ extension PendingSignedSnapshot {
         case installedPluginPaths
         case networkRoute
         case identity
+        case renewalRoundID
         case installAttemptID
         case wasInstalledBeforeAttempt
     }
@@ -89,6 +91,7 @@ extension PendingSignedSnapshot {
         installedPluginPaths = try container.decodeIfPresent([String].self, forKey: .installedPluginPaths)
         networkRoute = try container.decodeIfPresent(OperationNetworkRoute.self, forKey: .networkRoute)
         identity = try container.decodeIfPresent(SigningIdentity.self, forKey: .identity)
+        renewalRoundID = try container.decodeIfPresent(UUID.self, forKey: .renewalRoundID)
         installAttemptID = try container.decodeIfPresent(UUID.self, forKey: .installAttemptID)
         wasInstalledBeforeAttempt = try container.decodeIfPresent(Bool.self, forKey: .wasInstalledBeforeAttempt) ?? false
     }

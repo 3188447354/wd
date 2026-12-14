@@ -40,6 +40,25 @@ final class InstalledAppScanner: Sendable {
         }
     }
 
+    /// 前台列表核验只读取标识，避免为整台设备的应用逐个加载 Bundle 和签名信息。
+    func installedIdentifiers() async -> Set<String>? {
+        await Task.detached(priority: .utility) { () -> Set<String>? in
+            guard let workspaceClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+                  let workspace = workspaceClass.perform(NSSelectorFromString("defaultWorkspace"))?
+                    .takeUnretainedValue() as? NSObject,
+                  let lists = Self.installedApplicationProxyLists(from: workspace) else { return nil }
+            var identifiers = Set<String>()
+            for list in lists {
+                for proxy in list {
+                    if let id = InstalledAppRefreshProbePolicy.normalizedBundleIdentifier(
+                        Self.stringValue("bundleIdentifier", on: proxy)
+                    ) { identifiers.insert(id) }
+                }
+            }
+            return identifiers.isEmpty ? nil : identifiers
+        }.value
+    }
+
     /// 只读取指定候选应用的系统图标，避免为整台设备上的应用解码图像。
     func scanIconData(for normalizedBundleIdentifiers: Set<String>) async -> [String: Data] {
         guard normalizedBundleIdentifiers.isEmpty == false else { return [:] }

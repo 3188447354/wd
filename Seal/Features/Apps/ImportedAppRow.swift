@@ -38,7 +38,7 @@ struct ImportedAppRow: View {
         Text("v\(Self.displayVersion(for: app))")
             .font(.caption.weight(.medium))
             .foregroundStyle(Color.sealTextSecondary)
-            .lineLimit(2)
+            .lineLimit(app.belongsInInstalledList ? 1 : 2)
     }
 
     private var installedValidity: AppValidityPresentation? {
@@ -49,24 +49,34 @@ struct ImportedAppRow: View {
         SealAppListRow {
             icon
         } content: {
-            ViewThatFits(in: .horizontal) {
+            if app.belongsInInstalledList {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         SealAppListRowTitle(title: app.displayName)
+                            .frame(minWidth: 44, alignment: .leading)
+                        versionLabel
+                            .truncationMode(.middle)
+                            .minimumScaleFactor(0.8)
+                            .layoutPriority(1)
+                    }
+                    identifierLine
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            SealAppListRowTitle(title: app.displayName)
+                            versionLabel
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        identifierLine
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(app.displayName)
+                            .font(.body.weight(.semibold))
+                            .lineLimit(2)
                         versionLabel
                     }
-                    .fixedSize(horizontal: true, vertical: false)
-                    bundleIdentifierText
-                        .font(.system(.caption, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(app.displayName)
-                        .font(.body.weight(.semibold))
-                        .lineLimit(2)
-                    versionLabel
                 }
             }
 
@@ -123,6 +133,14 @@ struct ImportedAppRow: View {
         // 未签名的 app 列表中始终显示原始 Bundle ID（与官方一致）
         // 用户手动修改的 preferredBundleIdentifier 只在签名抽屉内生效
         return app.originalBundleIdentifier
+    }
+
+    private var identifierLine: some View {
+        bundleIdentifierText
+            .font(.system(.caption, design: .monospaced))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
     }
 
     @ViewBuilder
@@ -198,7 +216,7 @@ struct ImportedAppRow: View {
             return hasUnsignedReplacement ? "待签名" : "待导入 IPA"
         }
         if app.belongsInSignedList {
-            return "已签名·\(pendingInstallStatus)"
+            return pendingInstallStatus
         }
         return "\(app.size.formatted(.byteCount(style: .file)))，\(AppImportTimeFormatter.string(from: app.importedAt))"
     }
@@ -209,7 +227,7 @@ struct ImportedAppRow: View {
 
     private var pendingInstallStatus: String {
         switch app.signedArtifactStatus {
-        case .awaitingVerification: "待验证"
+        case .awaitingVerification: "等待安装"
         case .installFailed: "安装失败"
         case .deviceUnavailable: "设备不可用"
         default: "待安装"

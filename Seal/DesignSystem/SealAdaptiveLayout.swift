@@ -1,4 +1,31 @@
 import SwiftUI
+import UIKit
+
+/// Only the palette is model-specific. Pane layout still follows the window.
+enum SealTabBackground {
+    static func preservesDuoPalette(model: String) -> Bool {
+        model == "iPhone19,4" || model == "iPhone Duo"
+    }
+
+    static let isDuo: Bool = {
+        #if targetEnvironment(simulator)
+        let environment = ProcessInfo.processInfo.environment
+        return preservesDuoPalette(model: environment["SIMULATOR_MODEL_IDENTIFIER"] ?? "")
+            || preservesDuoPalette(model: environment["SIMULATOR_DEVICE_NAME"] ?? "")
+        #else
+        var system = utsname()
+        guard uname(&system) == 0 else { return false }
+        let model = withUnsafeBytes(of: system.machine) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return preservesDuoPalette(model: model)
+        #endif
+    }()
+
+    // AppsRootView uses NavigationStack's standard content background.
+    static let apps = Color(uiColor: .systemBackground)
+    static let sidebar = isDuo ? Color(uiColor: .systemGroupedBackground) : apps
+}
 
 private struct PairingTabActiveKey: EnvironmentKey {
     static let defaultValue = true
@@ -136,7 +163,9 @@ struct SealAdaptiveNavigation<Sidebar: View, Detail: View>: View {
 
     var body: some View {
         NavigationSplitView(preferredCompactColumn: $column) {
-            sidebar().background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea()).navigationSplitViewColumnWidth(min: 300, ideal: 348, max: 460)
+            sidebar()
+                .background(SealTabBackground.sidebar.ignoresSafeArea())
+                .navigationSplitViewColumnWidth(min: 300, ideal: 348, max: 460)
         } detail: {
             detail()
         }

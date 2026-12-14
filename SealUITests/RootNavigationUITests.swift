@@ -29,6 +29,27 @@ final class RootNavigationUITests: XCTestCase {
     }
 
     @MainActor
+    func testGuideOffersShortcutOnFirstScreen() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing-empty", "--ui-testing-agreement-accepted"]
+        app.launch()
+        let settings = tabButton(identifier: "root-tab-settings", title: "我的", in: app)
+        guard settings.waitForExistence(timeout: 10) else { return XCTFail("找不到「我的」") }
+        settings.tap()
+        let guide = app.buttons["使用指南"].firstMatch
+        guard guide.waitForExistence(timeout: 5) else { return XCTFail("找不到「使用指南」") }
+        for _ in 0..<3 {
+            if guide.isHittable { break }
+            app.scrollViews.firstMatch.swipeUp()
+        }
+        guide.tap()
+        let add = app.buttons["guide-add-renewal-shortcut"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        XCTAssertTrue(add.isHittable)
+        XCTAssertEqual(add.label, "添加快捷指令")
+    }
+
+    @MainActor
     private func tabButton(identifier: String, title: String, in app: XCUIApplication) -> XCUIElement {
         let identified = app.buttons[identifier]
         if identified.waitForExistence(timeout: 2) {

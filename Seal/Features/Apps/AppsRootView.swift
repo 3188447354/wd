@@ -87,11 +87,7 @@ struct AppsRootView: View {
         .task {
             // 先启动路由监听，避免冷启动建通道期间切换 Wi-Fi/VPN 时漏掉变化；监听和首屏读取互不等待。
             viewModel.startDeviceChannelPathMonitoring()
-            Task {
-                if await SealVPNOnDemandActivator().probeTunnel() {
-                    await viewModel.prewarmSigningChannelAtLaunch()
-                }
-            }
+            Task { await viewModel.prewarmSigningChannelAtLaunch() }
             // 后台续签已经得到终态时，通知进入必须先展示结果；不能被启动维护、
             // 设备核验或列表加载拖住，造成用户得点几次应用才看到抽屉。
             requestSettledBackgroundBatchResultPresentation()
@@ -142,11 +138,7 @@ struct AppsRootView: View {
             viewModel.recheckLocalOTAInstallations()
             viewModel.scheduleAutomaticStorageCleanup()
             Task {
-                if await SealVPNOnDemandActivator().probeTunnel() {
-                    await viewModel.prewarmSigningChannelAtLaunch()
-                } else {
-                    viewModel.markSigningChannelUnavailableIfIdle()
-                }
+                await viewModel.prewarmSigningChannelAtLaunch()
                 await viewModel.syncSelfRecordOnLaunch()
                 await viewModel.reloadSelfRecordSnapshot()
                 await viewModel.refreshInstalledApps(
@@ -367,9 +359,19 @@ struct AppsRootView: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .background { importerPresentation }
+        .sheet(item: $viewModel.incomingCertificate, onDismiss: {
+            Task {
+                await viewModel.pickedImportSheetDidDismiss()
+                onPageModalDismissed()
+            }
+        }) { input in
+            ImportedSigningCertificateSheet(input: input) {
+                viewModel.refreshInstalledRecordsAfterSigningIdentityChange()
+            }
+            .id(input.id)
+        }
         .sheet(isPresented: $isAddingRenewalShortcut, onDismiss: onPageModalDismissed) {
             AutomaticRenewalShortcutImportView()
-                .ignoresSafeArea()
         }
         .sheet(isPresented: $isLinkImporterPresented, onDismiss: startPendingLinkImport) {
             linkImportDrawer
@@ -1522,7 +1524,8 @@ struct AppsRootView: View {
             // 不能把每一次手势都升级成阻断式弹窗。
             await viewModel.refreshInstalledApps(
                 userInitiated: false,
-                retryDeviceRecordRecovery: true
+                retryDeviceRecordRecovery: true,
+                isPullToRefresh: true
             )
         }
     }
@@ -1612,6 +1615,16 @@ struct AppsRootView: View {
     }
 
     private func standardAlert(_ failure: ImportFailure) -> Alert {
+        if failure.code == CredentialRecoveryPolicy.unavailableKeyCode {
+            return Alert(
+                title: Text(failure.title),
+                message: Text(failure.userMessage),
+                primaryButton: .default(Text(failure.recovery)) {
+                    viewModel.performAlertRecovery(for: failure)
+                },
+                secondaryButton: .cancel(Text("稍后"))
+            )
+        }
         return Alert(
             title: Text(failure.title),
             message: Text(failure.userMessage),
@@ -1693,6 +1706,7 @@ struct SealLocalFilePicker: UIViewControllerRepresentable {
                 coordinator.finish(nil)
                 return
             }
+            SealIncomingURLQueue.shared.beginPickingFiles(coordinator)
             host.present(picker, animated: true)
             picker.presentationController?.delegate = coordinator
         }
@@ -1736,11 +1750,12 @@ struct SealLocalFilePicker: UIViewControllerRepresentable {
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            if picker === controller { finish(nil) }
+            if picker === controller, stagingTask == nil { finish(nil) }
         }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            if picker === presentationController.presentedViewController { finish(nil) }
+            // A completed selection may dismiss UIKit before staging finishes.
+            if picker === presentationController.presentedViewController, stagingTask == nil { finish(nil) }
         }
 
         func finish(_ result: Result<[URL], Error>?) {
@@ -1759,6 +1774,7 @@ struct SealLocalFilePicker: UIViewControllerRepresentable {
         }
 
         private func complete(_ result: Result<[URL], Error>?) {
+            SealIncomingURLQueue.shared.endPickingFiles(self)
             onFinish(result)
             picker = nil
             isFinishing = false

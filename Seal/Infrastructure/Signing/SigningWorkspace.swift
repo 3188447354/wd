@@ -1283,6 +1283,10 @@ struct SigningWorkspace: Sendable {
             guard var urlTypes = info["CFBundleURLTypes"] as? [[String: Any]], !urlTypes.isEmpty else {
                 return
             }
+            if info["SealOriginalBundleIdentifier"] as? String == BundleIDPolicy.canonicalSealBundleIdentifier() {
+                SealShortcutCallback.rewrite(&urlTypes, for: newBundleID)
+                info["CFBundleURLTypes"] = urlTypes
+            }
             let newScheme = newBundleID.replacingOccurrences(of: ".", with: "-")
             // 已有相同 scheme 则不重复添加
             let alreadyExists = urlTypes.contains { urlType in
@@ -2008,8 +2012,8 @@ struct SigningWorkspace: Sendable {
     }
 }
 
-struct IPAPluginPlan: Codable, Sendable {
-    struct Addition: Codable, Identifiable, Sendable {
+struct IPAPluginPlan: Codable, Equatable, Sendable {
+    struct Addition: Codable, Equatable, Identifiable, Sendable {
         let id: UUID
         let name: String
     }

@@ -457,7 +457,7 @@ struct LocationSimulationView: View {
                 SealConnectionHint(
                     guidance: "开始前，请连接 Wi-Fi 并开启回环工具。",
                     warning: simulation.hasDeviceConnectionFailure
-                        ? (simulation.message ?? "无法连接设备。请保持 iPhone 解锁，并检查网络和回环工具。")
+                        ? (simulation.message ?? "请检查网络和回环连接后重试。")
                         : nil,
                     entryDeadline: connectionHintDeadline,
                     onDismissEntry: { connectionHintDeadline = nil }

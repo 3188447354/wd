@@ -25,6 +25,7 @@ struct PairingSettingsView: View {
     @State private var cellularAvailable: Bool?
     @State private var networkRevision = 0
     @State private var observedTunnelInterface: Bool?
+    @AppStorage(SealVPNRoutePolicy.builtInVPNPreferenceKey) private var allowsAutomaticLoopback = false
     private var verifiedConnection: VerifiedDeviceConnection? {
         viewModel.pairingRecord?.isPaired == true ? viewModel.foregroundDeviceConnection : nil
     }
@@ -68,12 +69,17 @@ struct PairingSettingsView: View {
                 pairingPageVisible = false
                 presentedConnectionHint = nil
             }
-            .task { await tunnel.refreshStatus() }
+            .task(id: scenePhase) {
+                if scenePhase == .active { await tunnel.refreshStatus(reload: true) }
+            }
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
                 await observeNetworkAvailability()
             }
-            .task(id: networkRevision) { await checkAfterNetworkChange() }
+            .task(id: networkRevision) {
+                await tunnel.refreshStatus()
+                await checkAfterNetworkChange()
+            }
             .task(id: manualCheckRequest) {
                 guard manualCheckRequest != nil else { return }
                 let result = await viewModel.testLocalDevVPN()
@@ -125,7 +131,7 @@ struct PairingSettingsView: View {
     private var pairingFilePresentation: some View {
         pairingScreen
             .background {
-                SealLocalFilePicker(isPresented: isFileImporterPresented, contentTypes: [.item],
+                SealLocalFilePicker(isPresented: isFileImporterPresented, contentTypes: [.data],
                                     stagesPickedFiles: false) { result in
                     isFileImporterPresented = false
                     switch result {
@@ -195,7 +201,7 @@ struct PairingSettingsView: View {
 
     private func monitorTunnelInterface() async {
         while !Task.isCancelled {
-            readTunnelInterface()
+            await readTunnelInterface()
             do { try await Task.sleep(for: .seconds(3), tolerance: .seconds(1)) }
             catch { return }
         }
@@ -341,7 +347,7 @@ struct PairingSettingsView: View {
     }
 
     private var builtInVPNSetting: some View {
-        Toggle(isOn: Binding(get: { tunnel.isEnabled }, set: { viewModel.setBuiltInVPNEnabled($0) })) {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("内置回环")
                     .font(.body.weight(.medium))
@@ -349,9 +355,33 @@ struct PairingSettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(Color.sealTextSecondary)
             }
+            Spacer(minLength: 0)
+            if tunnel.isConfigured && !tunnel.isEnabled && !tunnel.isBusy {
+                Menu {
+                    Button(allowsAutomaticLoopback ? "暂停按需连接" : "允许按需连接") {
+                        tunnel.setAutomaticUse(!allowsAutomaticLoopback)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(allowsAutomaticLoopback ? "按需连接" : "手动连接")
+                        Image(systemName: "chevron.down").imageScale(.small)
+                    }.font(.footnote).frame(minHeight: 44)
+                }
+            }
+            Toggle("内置回环", isOn: Binding(get: { tunnel.isEnabled }, set: { viewModel.setBuiltInVPNEnabled($0) }))
+                .labelsHidden()
+                .accessibilityValue(tunnel.statusText)
+                .fixedSize()
         }
         .tint(Color.sealAccent)
         .padding(.vertical, 12)
+        .disabled(tunnel.isBusy)
+        .alert("切换到内置回环？", isPresented: $tunnel.asksToSwitchVPN) {
+            Button("取消", role: .cancel) {}
+            Button("切换") { tunnel.setEnabled(true, confirmedSwitch: true) }
+        } message: {
+            Text("切换后，当前 VPN 可能会断开。")
+        }
         .onChange(of: tunnel.connectionMessage) { _, message in
             guard let message else { return }
             Task {
@@ -395,14 +425,19 @@ struct PairingSettingsView: View {
     private var pairingContent: some View {
         VStack(spacing: 16) {
             pairingHero
+            if showsPhoneProgress { phonePairingProgress }
             pairingWorkflow
             if runsConnectionDiagnosticOnAppear { connectionDiagnostic }
-            SealAdaptivePair(minimum: 300) {
-                connectionDetails
-            } secondary: {
-                InstallDNSView(networkRevision: networkRevision, tunnelStatus: tunnel.status, viewModel: viewModel) {
+            if SealVPNRoutePolicy.supportsBuiltInTunnel {
+                SealAdaptivePair(minimum: 300) {
+                    connectionDetails
+                } secondary: {
                     builtInVPNSetting
+                        .padding(.horizontal, 16)
+                        .sealContentCard(.standard)
                 }
+            } else {
+                connectionDetails
             }
             if !showsPairingSetup { pairingManagement }
         }
@@ -439,7 +474,7 @@ struct PairingSettingsView: View {
                      ? "在 iPhone 上配对" : "使用电脑配对")
                     .font(.headline)
                     .accessibilityAddTraits(.isHeader)
-                pairingProgress
+                if !showsPhoneProgress { pairingProgress }
                 if presentationPolicy.usesPhonePairing && phoneHostIsActive {
                     phonePairingAction
                 } else if viewModel.phonePairingState == .savingCredentials {
@@ -500,7 +535,7 @@ struct PairingSettingsView: View {
         }
         let isWaiting = usesPhonePairing ? isPhonePairingWaiting
             : viewModel.pairingRecord?.validationStatus == .validating
-        let compact = !showsPairingSetup && !pairingTypeSize.isAccessibilitySize
+        let compact = SealTabBackground.isDuo && !showsPairingSetup && !pairingTypeSize.isAccessibilitySize
         let layout = compact ? AnyLayout(HStackLayout(spacing: 14)) : AnyLayout(VStackLayout(spacing: 10))
         return layout {
             Group {
@@ -547,6 +582,51 @@ struct PairingSettingsView: View {
                 .padding(.trailing, 14)
             }
         }
+    }
+
+    private var showsPhoneProgress: Bool {
+        presentationPolicy.usesPhonePairing && !SealTabBackground.isDuo
+    }
+
+    private var phoneProgressIndex: Int {
+        switch viewModel.phonePairingState {
+        case .preparing, .requestingLocalNetwork:
+            return 0
+        case .waitingForSystemConfirmation, .showingCode, .savingCredentials:
+            return 1
+        case .idle, .waitingForLocalDevVPN, .completed, .failed:
+            break
+        }
+        if connectionRecovery == .repair { return 1 }
+        // 保存配对信息不代表已通过设备验证。
+        if hasStablePairing { return 3 }
+        if awaitingFirstVerification || viewModel.phonePairingState == .waitingForLocalDevVPN { return 2 }
+        if case .failed = viewModel.phonePairingState { return 1 }
+        return 0
+    }
+
+    private var phonePairingProgress: some View {
+        HStack(spacing: 8) {
+            phoneStep("开发者模式", index: 0)
+            phoneStep("设备配对", index: 1)
+            phoneStep(SealVPNRoutePolicy.activeTunnelName, index: 2)
+            phoneStep("完成", index: 3)
+        }
+    }
+
+    private func phoneStep(_ title: String, index: Int) -> some View {
+        let current = phoneProgressIndex
+        return VStack(spacing: 8) {
+            Capsule()
+                .fill(index < current ? Color.sealSuccess : index == current ? Color.sealAccent : Color.sealHairline)
+                .frame(height: 6)
+            Text(title)
+                .font(.caption.weight(index == current ? .semibold : .regular))
+                .foregroundStyle(index <= current ? Color.primary : Color.sealTextSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private var pairingProgress: some View {
@@ -625,7 +705,7 @@ struct PairingSettingsView: View {
     private var phonePairingAction: some View {
         switch viewModel.phonePairingState {
         case .waitingForSystemConfirmation, .showingCode:
-            Text(PairingActivityAttributes.developerModePairingInstruction)
+            Text(PhonePairingPresentationPolicy.deviceInstruction)
                 .font(.subheadline.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
@@ -760,6 +840,10 @@ struct PairingSettingsView: View {
     }
 
     private var phonePresentation: (title: String, detail: String, icon: String, color: Color) {
+        if case .failed(let failure) = viewModel.phonePairingState,
+           failure.code == "SEAL-PAIR-219", !hasStablePairing {
+            return (failure.title, failure.userReason, "exclamationmark.triangle.fill", .sealDanger)
+        }
         let isSaving = viewModel.phonePairingState == .savingCredentials
         if !phoneHostIsActive, !isSaving, connectionRecovery == .repair {
             let detail = connectionWarning ?? "请重新配对这台 iPhone"
@@ -846,7 +930,7 @@ struct PairingSettingsView: View {
                 phoneDetailRow("设备配对", phonePairingStatusText, verified: viewModel.pairingRecord?.isPaired == true)
                 Divider()
             }
-            phoneDetailRow("回环隧道", tunnelStatusText, verified: tunnelInterfacePresent == true || hasVerifiedLoopback)
+            phoneDetailRow("回环隧道", tunnelStatusText, verified: tunnel.status == .connected || hasVerifiedLoopback)
             Divider()
             phoneDetailRow("Wi‑Fi", accessNetworkStatusText(wifiAvailable), verified: wifiAvailable == true)
             Divider()
@@ -911,13 +995,12 @@ struct PairingSettingsView: View {
 
     private func accessNetworkStatusText(_ available: Bool?) -> String {
         guard let available else { return "检查中" }
-        return available ? "可用" : "暂未检测到可用路径"
+        return available ? "可用" : "未连接"
     }
 
     private var tunnelStatusText: String {
-        if verifiedConnection?.usesLocalLoopback == true, tunnelInterfacePresent != true {
-            return "已连接"
-        }
+        if tunnel.status == .connected || hasVerifiedLoopback { return "已连接" }
+        if tunnelInterfacePresent == true { return "已检测到" }
         return networkStatusText(tunnelInterfacePresent)
     }
 
@@ -951,7 +1034,7 @@ struct PairingSettingsView: View {
            (wifi && loopback) || (runsConnectionDiagnosticOnAppear && canStartCellularWorkflow && !isCellularVerified) {
             return manualCheckFailureHint(failure)
         }
-        if canStartCellularWorkflow { return "可启动蜂窝签名与续签" }
+        if canStartCellularWorkflow { return "可使用蜂窝签名与续签" }
         if wifi && loopback {
             return "正在检查设备连接…"
         }
@@ -961,16 +1044,17 @@ struct PairingSettingsView: View {
     private var missingConnectionHint: String? {
         guard viewModel.pairingRecord?.isPaired == true,
               let wifi = wifiAvailable, let loopback = tunnelInterfacePresent else { return nil }
+        let readyOnDemand = tunnel.isConfigured && SealVPNRoutePolicy.usesBuiltInTunnel && tunnel.connectionMessage == nil
         if wifi {
-            return loopback || hasVerifiedLoopback
+            return readyOnDemand || loopback || hasVerifiedLoopback
                 ? nil : "Wi‑Fi 已连接，请开启回环工具"
         }
         guard let cellular = cellularAvailable else { return nil }
         if cellular {
-            return loopback || hasVerifiedLoopback ? nil : "蜂窝已连接，请开启回环工具"
+            return readyOnDemand || loopback || hasVerifiedLoopback ? nil : "蜂窝已连接，请开启回环工具"
         }
         guard !isSuppressingOfflineHint else { return nil }
-        return loopback
+        return readyOnDemand || loopback
             ? "请连接 Wi‑Fi 或开启蜂窝数据"
             : "请连接 Wi‑Fi 或开启蜂窝数据，再开启回环工具"
     }
@@ -1040,18 +1124,18 @@ struct PairingSettingsView: View {
     private func manualCheckFailureHint(_ failure: ImportFailure) -> String {
         if let connectionWarning { return connectionWarning }
         if let missingConnectionHint { return missingConnectionHint }
-        if tunnelInterfacePresent == true, presentationPolicy.showsDesktopAssistant,
-           DeviceChannelTransientPolicy.isTransientChannelFailure(failure) {
-            return "请解锁 iPhone，重连回环工具并检查隧道 IP 后重试"
+        if canStartCellularWorkflow, DeviceChannelTransientPolicy.isTransientChannelFailure(failure) {
+            return "当前未连通，签名或续签时将重新验证"
         }
-        if tunnelInterfacePresent == true, failure.condition == .tunnelUnavailable {
-            return "回环已连接，请解锁 iPhone 后重试"
+        if failure.condition == .tunnelUnavailable || DeviceChannelTransientPolicy.isTransientChannelFailure(failure) {
+            return "请检查回环连接后重新检测"
         }
         return failure.userReason
     }
 
-    private func readTunnelInterface() {
-        let present = DeviceTunnelLink.isInterfacePresent
+    private func readTunnelInterface() async {
+        let present = await DeviceTunnelLink.shortcutTunnelSnapshot().map { !$0.isEmpty }
+        guard !Task.isCancelled else { return }
         if present != observedTunnelInterface { observedTunnelInterface = present }
     }
 
@@ -1081,7 +1165,7 @@ struct PairingSettingsView: View {
             let changed = wifiAvailable != nextWiFi || cellularAvailable != nextCellular
             wifiAvailable = nextWiFi
             cellularAvailable = nextCellular
-            readTunnelInterface()
+            await readTunnelInterface()
             if changed {
                 networkRevision += 1
                 await viewModel.recordNetworkStep("设备页已读取 Wi‑Fi 与蜂窝路径状态",
@@ -1199,242 +1283,5 @@ private struct PairingExportDocument: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
-    }
-}
-
-/// System DNS is independent of the packet tunnel. Users enable it in Settings.
-private struct InstallDNSView<TunnelRow: View>: View {
-    let networkRevision: Int
-    let tunnelStatus: NEVPNStatus
-    let viewModel: SettingsViewModel
-    let tunnelRow: () -> TunnelRow
-
-    private enum Status: String {
-        case checking = "检测中"
-        case missing = "未配置"
-        case pending = "等待启用"
-        case enabled = "已启用"
-        case unavailable = "无法读取"
-    }
-
-    private enum Prompt: String, Identifiable {
-        case guide = "启用安装 DNS"
-        case remove = "移除安装 DNS？"
-        case added = "已启用安装 DNS"
-        case removed = "已移除安装 DNS"
-        case addFailed = "无法添加 DNS 配置"
-        case removeFailed = "无法移除 DNS 配置"
-        case repair = "安装域名检测"
-
-        var id: String { rawValue }
-    }
-
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var status = Status.checking
-    @State private var resolution: SealInstallDNSResolution?
-    @State private var prompt: Prompt?
-    @State private var saving = false
-    @State private var revision = 0
-
-    private var needsAttention: Bool {
-        status == .enabled && resolution != nil && resolution != .loopback
-    }
-
-    private var statusText: String {
-        if status == .enabled { return status.rawValue }
-        if resolution == .loopback { return "安装域名指向本机" }
-        return status.rawValue
-    }
-
-    private var profile: URL? {
-        Bundle.main.url(forResource: "SealCellularInstallDNS", withExtension: "mobileconfig")
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("网络设置")
-                .font(.subheadline)
-                .foregroundStyle(Color.sealTextSecondary)
-                .padding(.horizontal, 16)
-            VStack(spacing: 0) {
-                if SealVPNRoutePolicy.supportsBuiltInTunnel {
-                    tunnelRow()
-                    Divider()
-                }
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("安装 DNS").font(.body.weight(.medium))
-                        Text(statusText).font(.footnote).foregroundStyle(Color.sealTextSecondary)
-                    }
-                    Spacer(minLength: 0)
-                    action
-                        .font(.body)
-                        .tint(Color.sealAccent)
-                        .disabled(saving)
-                }
-                .padding(.vertical, 12)
-            }
-            .padding(.horizontal, 16)
-            .sealContentCard(.standard)
-            if needsAttention, let resolution {
-                Button { prompt = .repair } label: {
-                    Text("\(resolution.summary)，查看建议")
-                        .font(.footnote)
-                        .multilineTextAlignment(.leading)
-                        .frame(minHeight: 44, alignment: .leading)
-                        .padding(.horizontal, 16)
-                }
-            } else if resolution != .loopback && (status == .missing || status == .pending || status == .unavailable) {
-                Text("使用证书签名后，若未弹出安装提示，可尝试配置 DNS。")
-                    .font(.footnote)
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .padding(.horizontal, 16)
-            }
-        }
-        .onChange(of: networkRevision) { revision += 1 }
-        .onChange(of: tunnelStatus) { revision += 1 }
-        .task(id: scenePhase == .active && !saving ? revision : nil) {
-            guard scenePhase == .active, !saving else { return }
-            await refresh()
-        }
-        .alert(prompt?.rawValue ?? "", isPresented: Binding(
-            get: { prompt != nil }, set: { if !$0 { prompt = nil } }
-        ), presenting: prompt) { item in
-            if item == .remove {
-                Button("移除", role: .destructive) { changeConfiguration(remove: true) }
-                Button("取消", role: .cancel) {}
-            } else if item == .repair {
-                Button("重新检测") { revision += 1 }
-                Button("取消", role: .cancel) {}
-            } else {
-                Button("知道了", role: .cancel) {}
-            }
-        } message: { item in
-            switch item {
-            case .guide:
-                Text("前往「设置 → 通用 → VPN 与设备管理 → DNS」，选择「Seal 安装 DNS」，然后返回 Seal。")
-            case .remove:
-                Text("仅移除 Seal 添加的 DNS 配置。手动安装的描述文件需在系统设置中移除。")
-            case .added:
-                Text("仅对 Seal 安装域名使用 Google 加密 DNS。")
-            case .removed:
-                Text("Seal 添加的配置已移除。")
-            case .addFailed:
-                Text("请检查系统授权，或通过「配置 → 手动配置」导出描述文件。")
-            case .removeFailed:
-                Text("请在系统设置中检查 DNS 配置，然后重试。")
-            case .repair:
-                Text(resolution?.guidance ?? "正在检测安装域名。")
-            }
-        }
-    }
-
-    @ViewBuilder private var action: some View {
-        switch status {
-        case .checking:
-            EmptyView()
-        case .missing, .unavailable:
-            Menu {
-                if status == .missing {
-                    Button("添加安装 DNS") { changeConfiguration(remove: false) }
-                }
-                Button("重新检测") { revision += 1 }
-                manualConfiguration
-            } label: { actionLabel("配置") }
-        case .pending:
-            Menu {
-                Button("查看启用指引") { prompt = .guide }
-                removeButton
-            } label: { actionLabel("去启用") }
-        case .enabled:
-            Menu {
-                if needsAttention {
-                    Button("查看修复方法") { prompt = .repair }
-                }
-                Button("重新检测") { revision += 1 }
-                manualConfiguration
-                removeButton
-            } label: { actionLabel("管理") }
-        }
-    }
-
-    private func actionLabel(_ title: String) -> some View {
-        Text(title).frame(minWidth: 44, minHeight: 44, alignment: .trailing).contentShape(Rectangle())
-    }
-
-    @ViewBuilder private var manualConfiguration: some View {
-        if let profile { ShareLink("手动配置", item: profile) }
-    }
-
-    private var removeButton: some View {
-        Button("移除配置", role: .destructive) { prompt = .remove }
-    }
-
-    private func refresh() async {
-        // Coalesce the Wi-Fi and cellular callbacks during a network handoff.
-        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-        let manager = NEDNSSettingsManager.shared()
-        let configuration: Status
-        var readError = ""
-        do {
-            try await manager.loadFromPreferences()
-            configuration = manager.dnsSettings == nil ? .missing : (manager.isEnabled ? .enabled : .pending)
-        } catch {
-            configuration = .unavailable
-            readError = "，读取错误码 \((error as NSError).code)"
-        }
-        guard !Task.isCancelled, !saving else { return }
-        status = configuration
-        resolution = nil
-        // A manually installed profile or VPN may also resolve the host correctly.
-        let result: SealInstallDNSResolution
-        do {
-            result = try await HardTimeout.run(seconds: 6) {
-                let host = SealLocalOTAInstaller.installHostname
-                let initial = SealInstallDNSResolution.lookup(host)
-                guard initial != .loopback else { return initial }
-                try await Task.sleep(for: .milliseconds(800))
-                try Task.checkCancellation()
-                return SealInstallDNSResolution.lookup(host)
-            }
-        } catch {
-            result = .timeout
-        }
-        guard !Task.isCancelled, !saving else { return }
-        resolution = result
-        await viewModel.recordInstallDNS("应用配置 \(configuration.rawValue)\(readError) · \(result.diagnostic)")
-    }
-
-    private func changeConfiguration(remove: Bool) {
-        guard !saving else { return }
-        saving = true
-        Task {
-            defer { saving = false; revision += 1 }
-            let manager = NEDNSSettingsManager.shared()
-            do {
-                try await manager.loadFromPreferences()
-                if remove {
-                    if manager.dnsSettings != nil { try await manager.removeFromPreferences() }
-                    prompt = .removed
-                } else {
-                    if manager.dnsSettings == nil {
-                        let dns = NEDNSOverHTTPSSettings(servers: ["8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"])
-                        dns.serverURL = URL(string: "https://dns.google/dns-query")
-                        dns.matchDomains = [SealLocalOTAInstaller.installHostname]
-                        dns.matchDomainsNoSearch = true
-                        manager.dnsSettings = dns
-                        manager.localizedDescription = "Seal 安装 DNS"
-                        manager.onDemandRules = nil
-                        try await manager.saveToPreferences()
-                    }
-                    try await manager.loadFromPreferences()
-                    prompt = manager.isEnabled ? .added : .guide
-                }
-            } catch {
-                prompt = remove ? .removeFailed : .addFailed
-                let operation = remove ? "移除" : "添加"
-                await viewModel.recordInstallDNS("\(operation)失败，错误码 \((error as NSError).code)")
-            }
-        }
     }
 }

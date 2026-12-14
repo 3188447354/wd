@@ -708,9 +708,7 @@ struct SealClientConfiguration: Decodable, Sendable {
     }
 
     struct Links: Decodable, Sendable {
-        let shortcut: URL?
-        let help: URL?
-        let status: URL?
+        let certificatePurchase: String?
     }
 
     let schemaVersion: Int
@@ -719,17 +717,11 @@ struct SealClientConfiguration: Decodable, Sendable {
     let announcements: [Announcement]
     let links: Links
 
-    var shortcutURL: URL? {
-        guard let url = Self.publicLink(links.shortcut),
-              url.host?.lowercased() == "www.icloud.com",
-              url.query == nil, url.fragment == nil,
-              url.path.range(of: #"^/shortcuts/[a-fA-F0-9]{32}$"#, options: .regularExpression) != nil
-        else { return nil }
-        return url
+    var certificatePurchaseURL: URL? {
+        guard let address = links.certificatePurchase, address.utf8.count <= 2048,
+              let url = URL(string: address, encodingInvalidCharacters: false) else { return nil }
+        return Self.publicLink(url)
     }
-
-    var helpURL: URL? { Self.publicLink(links.help) }
-    var statusURL: URL? { Self.publicLink(links.status) }
 
     private static func publicLink(_ candidate: URL?) -> URL? {
         guard let candidate, candidate.scheme?.lowercased() == "https",
@@ -746,9 +738,9 @@ actor SealClientConfigurationStore {
     private var nextRefresh: Date?
     private var request: Task<SealClientConfiguration?, Never>?
 
-    func configuration(force: Bool = false) async -> SealClientConfiguration? {
-        if let request { return await request.value ?? lastGood }
-        if !force, let nextRefresh, nextRefresh > Date() { return lastGood }
+    func configuration(force: Bool = false, allowStale: Bool = true) async -> SealClientConfiguration? {
+        if let request { return await request.value ?? (allowStale ? lastGood : nil) }
+        if !force, allowStale, let nextRefresh, nextRefresh > Date() { return lastGood }
 
         let task = Task { await Self.fetch() }
         request = task
@@ -756,7 +748,7 @@ actor SealClientConfigurationStore {
         request = nil
         if let result { lastGood = result }
         nextRefresh = Date().addingTimeInterval(result == nil ? 45 : 300)
-        return lastGood
+        return allowStale ? lastGood : result
     }
 
     private static func fetch() async -> SealClientConfiguration? {

@@ -8,6 +8,29 @@ struct InstallChannelDiagnosticClassificationTests {
     typealias Channel = MinimuxerInstallChannel
 
     @Test
+    func passiveProbeYieldsUntilAllActiveStartsHaveLeft() {
+        var priority = DeviceStartPriority()
+        #expect(!priority.shouldYield(passiveStart: true, checkingInstallation: true))
+        priority.enter()
+        priority.enter()
+        #expect(priority.shouldYield(passiveStart: true, checkingInstallation: true))
+        #expect(!priority.shouldYield(passiveStart: false, checkingInstallation: true))
+        #expect(!priority.shouldYield(passiveStart: true, checkingInstallation: false))
+        priority.leave()
+        #expect(priority.shouldYield(passiveStart: true, checkingInstallation: true))
+        priority.leave()
+        #expect(!priority.shouldYield(passiveStart: true, checkingInstallation: true))
+    }
+
+    @Test
+    func cachedDeviceProbeExpiresAndRejectsClockRollback() {
+        #expect(DeviceStartPriority.freshIdentity(age: 0))
+        #expect(DeviceStartPriority.freshIdentity(age: 4.99))
+        #expect(!DeviceStartPriority.freshIdentity(age: 5))
+        #expect(!DeviceStartPriority.freshIdentity(age: -1))
+    }
+
+    @Test
     func routeChangeDuringRemotePairingRechecksOnceOnTheSameSession() {
         #expect(Channel.diagnosticRouteDecision(sameSession: true, sameRoute: false, canRecheck: true) == .recheck)
         #expect(Channel.diagnosticRouteDecision(sameSession: true, sameRoute: true, canRecheck: false) == .accept)
@@ -17,11 +40,11 @@ struct InstallChannelDiagnosticClassificationTests {
     }
 
     @Test
-    func classifiesPairVerifyRejectionAsUntrusted() {
+    func distinguishesAmbiguousHandshakeFromExplicitRejection() {
         #expect(
             Channel.classifyDiscoveryFailure(
                 "minimuxer (15): UnknownErrorType(\"PairVerifyFailed\")"
-            ) == .pairingNotTrusted
+            ) == .handshake
         )
         #expect(
             Channel.classifyDiscoveryFailure("RemotePairingError::UserDeniedPairing")
@@ -57,14 +80,21 @@ struct InstallChannelDiagnosticClassificationTests {
     func untrustedPairingProducesDedicatedRepairGuidance() {
         let failure = Channel.discoveryFailure(
             tunnelReachable: true,
-            detail: "UnknownErrorType(\"PairVerifyFailed\")"
+            detail: "UnknownErrorType(\"InvalidHostID\")"
         )
         #expect(failure.code == "SEAL-PAIR-211")
         #expect(failure.condition == .pairingRequired)
         #expect(failure.action == .repairPairing)
         #expect(failure.route == .pairing)
-        #expect(failure.reason.contains("配对助手"))
-        #expect(failure.reason.contains("PairVerifyFailed"))
+        #expect(failure.reason.contains("重新配对"))
+        #expect(failure.reason.contains("InvalidHostID"))
+    }
+
+    @Test
+    func failedPairVerifyKeepsCredentialsForRetry() {
+        let failure = Channel.discoveryFailure(tunnelReachable: true, detail: "PairVerifyFailed")
+        #expect(failure.code == "SEAL-INSTALL-709")
+        #expect(failure.action != .repairPairing)
     }
 
     @Test

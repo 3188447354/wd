@@ -1,0 +1,212 @@
+import CryptoKit
+import Foundation
+import Testing
+@testable import Seal
+
+struct AutomaticRenewalShortcutImportTests {
+    @Test
+    func signedCopiesHaveDistinctSuccessCancelAndErrorRoutes() throws {
+        let primary = SealShortcutCallback.scheme(for: "com.mjorb.seal")
+        let other = SealShortcutCallback.scheme(for: "com.mjorb.seal.Second")
+        #expect(primary != other)
+        let legacy = ["seal", primary, "com-mjorb-seal-Second"]
+        #expect(SealShortcutCallback.resolve(identifier: "com.mjorb.seal.Second", registered: legacy)
+                == "com-mjorb-seal-second")
+        #expect(SealShortcutCallback.resolve(identifier: "com.mjorb.seal.Second", registered: legacy + [other])
+                == other)
+        #expect(SealShortcutCallback.resolve(identifier: "com.mjorb.seal", registered: legacy) == primary)
+        var types: [[String: Any]] = [["CFBundleURLSchemes": ["seal", "other", primary]]]
+        for _ in 0..<2 { SealShortcutCallback.rewrite(&types, for: "com.mjorb.seal.Second") }
+        #expect(types[0]["CFBundleURLSchemes"] as? [String] == ["seal", "other", other])
+        let id = UUID()
+        let url = try #require(AutomaticRenewalShortcut.runURL(id: id, includesRequestID: true, callbackScheme: other))
+        let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(items.first { $0.name == "text" }?.value == id.uuidString)
+        for outcome in AutomaticRenewalShortcut.Outcome.allCases {
+            let item = try #require(items.first { $0.name == "x-" + outcome.rawValue })
+            #expect(item.value == "\(other)://renew-shortcut-result?id=\(id.uuidString)&outcome=\(outcome.rawValue)")
+        }
+    }
+
+    @Test(arguments: [0, 1, 2])
+    func onlyUsesCurrentOrOriginalBundledWorkflow(available: Int) throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).bundle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = "org.example.seal"
+        let current = original + ".TEAM000001"
+        let identifiers = [original + ".TEAM000002", original, current]
+        for identifier in identifiers.prefix(available + 1) {
+            let hash = SHA256.hash(data: Data(identifier.lowercased().utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            let folder = root.appending(path: "RenewalShortcuts/\(hash)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(identifier.utf8).write(to: folder.appending(path: "Seal 自动续签.shortcut"))
+        }
+        let info = ["CFBundleIdentifier": current, "SealOriginalBundleIdentifier": original]
+        try PropertyListEncoder().encode(info).write(to: root.appending(path: "Info.plist"))
+        let bundle = try #require(Bundle(url: root))
+        let file = AutomaticRenewalShortcut.bundledFile(in: bundle)
+        if available == 0 {
+            #expect(file == nil)
+        } else {
+            let contents = try Data(contentsOf: #require(file))
+            #expect(contents == Data(identifiers[available].utf8))
+        }
+    }
+
+    @Test(arguments: ["SealRenewal.shortcut", "Seal 自动续签.shortcut", "Seal Φç¬σè¿τ╗¡τ¡╛.shortcut"])
+    func preservesNameAndBytesWhenSharing(filename: String) throws {
+        let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let root = temp.appending(path: "Seal.bundle")
+        let original = "com.mjorb.seal"
+        let hash = SHA256.hash(data: Data(original.utf8)).map { String(format: "%02x", $0) }.joined()
+        let folder = root.appending(path: "RenewalShortcuts/\(hash)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let data = Data("AEA1-sample".utf8)
+        try data.write(to: folder.appending(path: filename))
+        let info = ["CFBundleIdentifier": original + ".OTHER", "SealOriginalBundleIdentifier": original]
+        try PropertyListEncoder().encode(info).write(to: root.appending(path: "Info.plist"))
+        let bundle = try #require(Bundle(url: root))
+        let file = try #require(try AutomaticRenewalShortcut.prepareShareFile(in: bundle, temporaryDirectory: temp))
+        #expect(file.lastPathComponent == "Seal 自动续签.shortcut")
+        #expect(try Data(contentsOf: file) == data)
+    }
+
+    @Test
+    func obsoleteShortcutSettingIsIgnoredWithoutBreakingPurchase() throws {
+        let json = #"{"schemaVersion":1,"announcements":[],"links":{"shortcut":false,"certificatePurchase":"https://example.org/cert"}}"#
+        let config = try JSONDecoder().decode(SealClientConfiguration.self, from: Data(json.utf8))
+        #expect(config.certificatePurchaseURL?.absoluteString == "https://example.org/cert")
+    }
+}
+
+struct ShortcutVPNRunTests {
+    @Test(arguments: [true, false])
+    func singleAppWithoutVPNConnectsBeforeClaimingOnlyThatApp(disconnect: Bool) throws {
+        let now = Date()
+        let appID = UUID()
+        var request = RenewalShortcutHandoff(id: UUID(), appIDs: [appID], createdAt: now)
+        let url = try #require(AutomaticRenewalShortcut.runURL(id: request.id, includesRequestID: true))
+        let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        let token = try #require(items.first { $0.name == "text" }?.value)
+        let inspected = request.inspect(UUID(uuidString: token), now: now)
+        #expect(inspected)
+        var run = ShortcutVPNRun()
+        let ticket = run.prepare(hasWork: inspected, active: [], firstUse: false,
+                                 mode: disconnect ? "disconnect" : "keep")
+        #expect(run.shouldConnect(ticket))
+        run.observedConnectAction(ticket)
+        let started = request.claim(now: now.addingTimeInterval(5))
+        #expect(started)
+        #expect(request.appIDs == [appID])
+        run.finish(ticket, verified: started)
+        let result = run.consumePlan(ticket)
+        #expect(result == (disconnect ? .disconnect : .disabled))
+    }
+
+    @Test
+    func managedRunsConnectTheSelectedVPNBeforeDisconnecting() {
+        let states: [Set<String>?] = [nil, [], ["existing"], ["existing", "other"]]
+        for active in states {
+            for first in [false, true] {
+                for enabled in [false, true] {
+                    for success in [false, true] {
+                        var run = ShortcutVPNRun()
+                        let id = run.prepare(hasWork: true, active: active, firstUse: first,
+                                             mode: enabled ? "disconnect" : "keep")
+                        #expect(run.shouldConnect(id) == (enabled || active?.isEmpty == true))
+                        if run.shouldConnect(id) { run.observedConnectAction(id) }
+                        run.finish(id, verified: success)
+                        let result = run.consumePlan(id)
+                        #expect((result == .disconnect) == (enabled && success))
+                        let replay = run.consumePlan(id)
+                        #expect(replay == .expired)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    func unrelatedOrUnfinishedRunsNeverDisconnect() {
+        var run = ShortcutVPNRun()
+        let old = run.prepare(hasWork: true, active: [], firstUse: false, mode: "disconnect")
+        run.observedConnectAction(old)
+        run.finish(old, verified: true)
+        let current = run.prepare(hasWork: true, active: ["other"], firstUse: false, mode: "disconnect")
+        run.observedConnectAction(old)
+        let stale = run.consumePlan(old)
+        #expect(stale == .expired)
+        run.finish(current, verified: true)
+        let missingAction = run.consumePlan(current)
+        #expect(missingAction == .noConnection)
+        let empty = run.prepare(hasWork: false, active: [], firstUse: true, mode: "disconnect")
+        #expect(!run.shouldConnect(empty))
+        run.observedConnectAction(empty)
+        run.finish(empty, verified: true)
+        let skipped = run.consumePlan(empty)
+        #expect(skipped == .noConnection)
+        let unknown = run.prepare(hasWork: true, active: [], firstUse: true, mode: "unknown")
+        run.observedConnectAction(unknown)
+        run.finish(unknown, verified: true)
+        let disabled = run.consumePlan(unknown)
+        #expect(disabled == .disabled)
+    }
+
+    @Test
+    func disconnectDependsOnlyOnTheSwitchAndVerifiedSuccessForThisRun() {
+        for active: Set<String>? in [nil, [], ["vpn"], ["vpn", "device"]] {
+            for first in [true, false] {
+                for enabled in [true, false] {
+                    for success in [true, false] {
+                        var run = ShortcutVPNRun()
+                        let id = run.prepare(hasWork: true, active: active, firstUse: first)
+                        #expect(run.shouldConnect(id) == (first || active?.isEmpty == true))
+                        run.finish(id, verified: success)
+                        let decision = run.consume(id, disconnect: enabled)
+                        #expect(decision == (success && enabled))
+                        let replay = run.consume(id, disconnect: true)
+                        #expect(!replay)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    func noWorkCancelledAndSupersededRunsCannotDisconnect() {
+        var run = ShortcutVPNRun()
+        let empty = run.prepare(hasWork: false, active: [], firstUse: true)
+        #expect(!run.shouldConnect(empty))
+        run.finish(empty, verified: false)
+        let noWork = run.consume(empty, disconnect: true)
+        #expect(!noWork)
+        let late = run.prepare(hasWork: false, active: ["vpn"], firstUse: false)
+        run.finish(late, verified: true)
+        let completedAfterLoading = run.consume(late, disconnect: true)
+        #expect(completedAfterLoading)
+        let previous = run.prepare(hasWork: true, active: [], firstUse: true)
+        run.finish(previous, verified: true)
+        let current = run.prepare(hasWork: true, active: ["vpn"], firstUse: false)
+        let stale = run.consume(previous, disconnect: true)
+        #expect(!stale)
+        run.finish(previous, verified: true)
+        let cancelled = run.consume(current, disconnect: true)
+        #expect(!cancelled)
+    }
+
+    @Test
+    func requireEveryRenewalToBeVerified() {
+        func approved(_ total: Int, _ ok: Int, _ failed: Int, _ skipped: Int, _ pending: Int) -> Bool {
+            BatchRefreshResult(total: total, succeeded: ok, failed: failed, needsAction: skipped,
+                               awaitingConfirmation: pending).allShortcutItemsVerified
+        }
+        #expect(approved(3, 3, 0, 0, 0))
+        #expect(!approved(0, 0, 0, 0, 0))
+        #expect(!approved(3, 2, 1, 0, 0))
+        #expect(!approved(3, 2, 0, 1, 0))
+        #expect(!approved(3, 2, 0, 0, 1))
+        #expect(!approved(3, 3, 0, 0, 1))
+    }
+}

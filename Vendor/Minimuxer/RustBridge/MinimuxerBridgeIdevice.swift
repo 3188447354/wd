@@ -57,6 +57,12 @@ internal func _rust_bridge_idevice_fetch_udid(
 	_ udidOut: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?
 ) -> UnsafeMutablePointer<RustIdeviceFfiError>?
 
+@_silgen_name("rust_bridge_idevice_verify_phone_identity")
+private func _rust_bridge_idevice_verify_phone_identity(
+	_ udidOut: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?,
+	_ budgetMs: UInt32
+) -> UnsafeMutablePointer<RustIdeviceFfiError>?
+
 @_silgen_name("rust_bridge_idevice_free_string")
 internal func _rust_bridge_idevice_free_string(_ ptr: UnsafeMutablePointer<Int8>?)
 
@@ -459,10 +465,13 @@ public class RustIdevice {
 	/// 不吞掉底层错误的 UDID 获取：把 Rust 侧 IdeviceError 的 Debug 文本（PairVerifyFailed /
 	/// PairingRejected / UserDeniedPairing / Socket / TLS-RSD handshake 等）原样抛出，
 	/// 让上层能据此给出精准引导，而不是把所有失败都笼统显示成“设备未响应/连接失败”。
-	public static func fetchUDIDDetailed() throws -> String {
+	public static func fetchUDIDDetailed(phoneProbeMilliseconds: UInt32? = nil) throws -> String {
 		var pointer: UnsafeMutablePointer<Int8>?
 		let error = withUnsafeMutablePointer(to: &pointer) {
-			_rust_bridge_idevice_fetch_udid($0)
+			if let phoneProbeMilliseconds {
+				return _rust_bridge_idevice_verify_phone_identity($0, phoneProbeMilliseconds)
+			}
+			return _rust_bridge_idevice_fetch_udid($0)
 		}
 
 		try rustIdeviceThrowIfNeeded(error)

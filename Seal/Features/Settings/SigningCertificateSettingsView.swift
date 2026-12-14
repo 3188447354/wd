@@ -130,27 +130,47 @@ private struct PaidCertificatePresentation {
     )
 }
 
-private struct PaidCertificateStatusRow: View {
-    let certificateDER: Data
-    let expiration: Date
-    @State private var result: ImportedSigningCertificate.RevocationStatus?
+private struct CertificatePurchaseLink: View {
+    let url: URL
+    var showPrompt = false
 
-    private var isExpired: Bool { expiration <= Date() }
-
-    private var label: String {
-        if isExpired { return "已过期" }
-        switch result {
-        case .none: return "检查中"
-        case .verified: return "未撤销"
-        case .revoked: return "已撤销"
-        case .unknown: return "暂未确认"
+    var body: some View {
+        Link(destination: url) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { purchaseText }
+                    .fixedSize(horizontal: true, vertical: false)
+                VStack(spacing: 6) { purchaseText }
+            }
+            .multilineTextAlignment(.center)
+            .font(.subheadline)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("购买证书")
     }
 
+    @ViewBuilder
+    private var purchaseText: some View {
+        if showPrompt {
+            Text("还没有证书？").foregroundStyle(Color.sealTextSecondary)
+        }
+        Text("购买证书").foregroundStyle(Color.sealAccent)
+    }
+}
+
+private struct PaidCertificateStatusRow: View {
+    let status: PaidCertificateCheck.Status
+    let purchaseURL: URL?
+
+    private var label: String { status.label }
     private var resultColor: Color {
-        if isExpired || result == .revoked { return .sealWarning }
-        if result == .verified { return .sealSuccess }
-        return .sealTextSecondary
+        switch status {
+        case .expired, .revoked, .mismatch: .sealDanger
+        case .valid: .sealSuccess
+        case .unknown: .sealWarning
+        default: .sealTextSecondary
+        }
     }
 
     var body: some View {
@@ -162,12 +182,8 @@ private struct PaidCertificateStatusRow: View {
         .padding(.vertical, 12)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("证书状态，\(label)")
-        .task(id: certificateDER) {
-            guard !isExpired else { return }
-            result = nil
-            let checked = await ImportedSigningCertificate.RevocationStatus.evaluate(certificateDER: certificateDER)
-            guard !Task.isCancelled else { return }
-            result = checked
+        if let purchaseURL, status == .expired || status == .revoked {
+            CertificatePurchaseLink(url: purchaseURL)
         }
     }
 }
@@ -182,6 +198,19 @@ private struct PaidCertificatePageContent: View {
     var certificateToCheck: ImportedSigningCertificate?
     var selectedID: String? = nil
     var onSelect: (String) -> Void = { _ in }
+    @State private var purchaseURL: URL?
+
+    @State private var checks: [String: PaidCertificateCheck]?
+
+    private func status(_ item: ImportedSigningCertificate) -> PaidCertificateCheck.Status {
+        checks?[item.id]?.status() ?? (checks == nil ? .checking : .unknown)
+    }
+
+    private func menuTitle(_ item: ImportedSigningCertificate) -> String {
+        let state = status(item)
+        let detail = state == .valid ? "有效期至 " + SealSettingsDateFormatter.string(from: item.expires) : state.label
+        return item.displayName(in: certificates) + " · " + detail
+    }
 
     var body: some View {
         Group {
@@ -191,22 +220,29 @@ private struct PaidCertificatePageContent: View {
                 emptyState
             }
         }
-
+        .task(id: certificates.map(\.id)) {
+            checks = nil
+            let results = await PaidCertificateCheck.evaluate(certificates)
+            guard !Task.isCancelled else { return }
+            checks = results
+        }
+        .task {
+            purchaseURL = nil
+            let config = await SealClientConfigurationStore.shared.configuration(force: true, allowStale: false)
+            guard !Task.isCancelled else { return }
+            purchaseURL = config?.certificatePurchaseURL
+        }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "doc.badge.plus")
-                .font(.system(size: 34))
-                .foregroundStyle(Color.sealAccent)
-            Text("导入 P12 证书")
+        VStack(spacing: 4) {
+            Text("点右上角「＋」导入证书")
                 .font(.headline)
-                .singleLine()
-            Text("点右上角「＋」选择证书 ZIP，或分别选择 P12 和描述文件。")
-                .font(.subheadline)
-                .foregroundStyle(Color.sealTextSecondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+            if let purchaseURL {
+                CertificatePurchaseLink(url: purchaseURL, showPrompt: true)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(24)
@@ -221,7 +257,7 @@ private struct PaidCertificatePageContent: View {
                         Button {
                             onSelect(option.id)
                         } label: {
-                            Label(option.name, systemImage: selectedID == option.id ? "checkmark" : "checkmark.seal")
+                            Label(menuTitle(option), systemImage: selectedID == option.id ? "checkmark" : "seal")
                         }
                     }
                 } label: {
@@ -285,7 +321,8 @@ private struct PaidCertificatePageContent: View {
                 Divider()
                 if let certificateToCheck {
                     PaidCertificateStatusRow(
-                        certificateDER: certificateToCheck.certificate, expiration: certificateToCheck.expires
+                        status: status(certificateToCheck),
+                        purchaseURL: purchaseURL
                     )
                     .id(certificateToCheck.certificate)
                     Divider()
@@ -583,10 +620,11 @@ struct SigningCertificateSettingsView: View {
     @State private var paidCertificateName = ""
 
     private var importedCertificate: ImportedSigningCertificate? {
-        importedCertificates.first { $0.id == selectedPaidCertificateID } ?? importedCertificates.first
+        importedCertificates.first { $0.id == selectedPaidCertificateID }
     }
     @State private var isCertificateImportPresented = false
     @State private var paidCertificateError: String?
+    @State private var inventoryWarning: String?
 
     var body: some View {
         certificatePage
@@ -652,22 +690,33 @@ struct SigningCertificateSettingsView: View {
     private func reloadPaidCertificates(selecting id: String? = nil) {
         do {
             importedCertificates = try ImportedSigningCertificate.loadAll()
-            if let id { selectedPaidCertificateID = id }
+            inventoryWarning = importedCertificates.isEmpty && ImportedSigningCertificate.previouslyHadCertificates
+                ? "请用原签名团队、应用标识和钥匙串访问组覆盖安装 Seal，或点右上角重新导入证书。" : nil
+            if let id {
+                guard importedCertificates.contains(where: { $0.id == id }) else {
+                    selectedPaidCertificateID = nil
+                    inventoryWarning = "未读到刚导入的证书，请重新读取。"
+                    return
+                }
+                selectedPaidCertificateID = id
+            } else {
+                selectedPaidCertificateID = ImportedSigningCertificate.preferred(
+                    in: importedCertificates, selectedID: ImportedSigningCertificate.selectedID
+                )?.id
+            }
         } catch {
-            paidCertificateError = (error as? ImportFailure)?.reason ?? error.localizedDescription
+            inventoryWarning = (error as? ImportFailure)?.reason ?? "请解锁设备后重新读取证书。"
         }
     }
 
     private var paidCertificatePresentation: PaidCertificatePresentation? {
         guard let certificate = importedCertificate else { return nil }
-        let serial = SigningCertificateSelectionPolicy.normalizedSerialNumber(certificate.serial)
         let installed = relatedApps.filter {
             $0.belongsInInstalledList && $0.usesImportedSigningCertificate
-                && $0.effectiveSigningTeamID?.caseInsensitiveCompare(certificate.team) == .orderedSame
-                && SigningCertificateSelectionPolicy.normalizedSerialNumber($0.certificateSerialNumber ?? "") == serial
+                && ImportedSigningCertificate.matching($0, in: importedCertificates)?.id == certificate.id
         }
         return PaidCertificatePresentation(
-            name: certificate.name, teamID: certificate.team,
+            name: certificate.displayName(in: importedCertificates), teamID: certificate.team,
             expiration: SealSettingsDateFormatter.string(from: certificate.expires),
             profileStatus: certificate.profiles.contains {
                 ((try? ProvisioningProfileReader().binding(from: $0))?.expirationDate ?? .distantPast) > Date()
@@ -685,8 +734,7 @@ struct SigningCertificateSettingsView: View {
     private var certificatePage: some View {
         paidBackupPage
         .sheet(isPresented: $isCertificateImportPresented) {
-            ImportedSigningCertificateSheet { certificate in
-                reloadPaidCertificates(selecting: certificate.id)
+            ImportedSigningCertificateSheet {
                 SealAppEnvironment.container?.appsViewModel.refreshInstalledRecordsAfterSigningIdentityChange()
             }
         }
@@ -710,6 +758,10 @@ struct SigningCertificateSettingsView: View {
             Text(paidCertificateError ?? "")
         }
         .task { reloadPaidCertificates() }
+        .onReceive(NotificationCenter.default.publisher(for: ImportedSigningCertificate.didImport)) { event in
+            guard let id = event.object as? String else { return }
+            reloadPaidCertificates(selecting: id)
+        }
     }
 
     private var paidBackupPage: some View {
@@ -741,6 +793,9 @@ struct SigningCertificateSettingsView: View {
                 certificateTabPicker
                 if selectedCertificateTab == .free {
                     freeCertificateContent
+                } else if let inventoryWarning {
+                    Text(inventoryWarning).font(.callout).foregroundStyle(Color.sealTextSecondary)
+                    Button("重新读取") { reloadPaidCertificates() }
                 } else {
                     PaidCertificatePageContent(
                         certificate: paidCertificatePresentation,
@@ -766,7 +821,10 @@ struct SigningCertificateSettingsView: View {
                         certificates: importedCertificates,
                         certificateToCheck: importedCertificate,
                         selectedID: importedCertificate?.id,
-                        onSelect: { selectedPaidCertificateID = $0 }
+                        onSelect: { id in
+                            selectedPaidCertificateID = id
+                            ImportedSigningCertificate.selectedID = id
+                        }
                     )
 
                 }
@@ -903,7 +961,14 @@ struct SigningCertificateSettingsView: View {
             if !selectableAccounts.isEmpty { accountCard }
         } else {
             accountCard
-            if viewModel.selfManagement.isVisible {
+            if viewModel.selfManagement.state == .externalBootstrap,
+               let account = activeAccount, viewModel.unavailableCredentialAccountIDs.contains(account.id) {
+                Text(CredentialRecoveryPolicy.unavailableKeyFailure(operation: .batchRenew).userMessage)
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .sealContentCard(.prominent)
+            } else if viewModel.hasResolvedSelfManagement, viewModel.selfManagement.isVisible {
                 selfManagementCard
             }
         }
@@ -1751,52 +1816,140 @@ private struct CertificateExportDocument: FileDocument {
     }
 }
 
-private struct ImportedSigningCertificateSheet: View {
-    private enum Selection: String, Sendable {
+struct ImportedSigningCertificateSheet: View {
+    struct Input: Identifiable, Sendable {
+        let id = UUID()
+        let p12: Data
+        let profiles: [Data]
+        let name: String
+    }
+
+    init(input: Input? = nil, onImport: @escaping () -> Void) {
+        self.onImport = onImport
+        _draft = State(initialValue: Draft(input: input))
+    }
+
+    // Inspect only user-picked/shared archives. Never infer credentials from the filename.
+    nonisolated static func inputIfCertificate(_ url: URL) throws -> Input? {
+        let suffix = url.pathExtension.lowercased()
+        if suffix == "p12" {
+            return Input(p12: try read(url, suffix: suffix), profiles: [], name: url.lastPathComponent)
+        }
+        guard suffix == "zip", let archive = try? Archive(url: url, accessMode: .read, pathEncoding: nil) else { return nil }
+        var containsKey = false
+        for entry in archive where isRelevant(entry) {
+            let path = entry.path.lowercased()
+            if path.hasSuffix(".ipa") || path.contains(".app/") { return nil }
+            if path.hasSuffix(".p12") { containsKey = true }
+        }
+        guard containsKey else { return nil }
+        let result = try readArchive(url)
+        return Input(p12: result.p12, profiles: result.profiles, name: url.lastPathComponent)
+    }
+
+    nonisolated private static func isRelevant(_ entry: ZIPFoundation.Entry) -> Bool {
+        entry.type == .file && !entry.path.hasPrefix("__MACOSX/")
+            && !URL(fileURLWithPath: entry.path).lastPathComponent.hasPrefix("._")
+    }
+
+    enum Selection: String, Sendable {
         case certificate
         case profiles
         case archive
 
+        var contentTypes: [UTType] {
+            let type: UTType
+            switch self {
+            case .archive: type = .zip
+            case .certificate: type = UTType(filenameExtension: "p12") ?? .data
+            case .profiles: type = UTType(filenameExtension: "mobileprovision") ?? .data
+            }
+            // Some file providers only label these files as public.data.
+            // read(_:suffix:limit:) still checks the requested extension and size.
+            return type == .data ? [.data] : [type, .data]
+        }
     }
 
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Selection = .certificate
-    private enum SelectedFiles: Sendable {
+    enum SelectedFiles: Sendable {
         case certificate(Data, String)
         case archive(Data, [Data], String)
         case profiles([Data])
     }
 
+    struct Draft {
+        var certificate: Data?
+        var name: String
+        var profiles: [Data]
+        var password = ""
+
+        init(input: Input? = nil) {
+            certificate = input?.p12
+            name = input?.name ?? ""
+            profiles = input?.profiles ?? []
+        }
+
+        var canImport: Bool { certificate != nil && !profiles.isEmpty }
+        var isArchive: Bool { name.lowercased().hasSuffix(".zip") }
+
+        mutating func apply(_ picked: SelectedFiles) {
+            switch picked {
+            case .certificate(let data, let fileName):
+                if let certificate, certificate != data {
+                    profiles = []
+                    password = ""
+                }
+                certificate = data
+                name = fileName
+            case .archive(let data, let values, let fileName):
+                if let certificate, certificate != data { password = "" }
+                certificate = data
+                profiles = values
+                name = fileName
+            case .profiles(let values):
+                profiles = values
+            }
+        }
+
+        mutating func invalidate(_ selection: Selection) {
+            switch selection {
+            case .archive, .certificate: self = Draft()
+            case .profiles: profiles = []
+            }
+        }
+    }
+
     @State private var isReadingFiles = false
     @State private var showsImporter = false
-    @State private var certificate: Data?
-    @State private var certificateName = ""
-    @State private var profiles: [Data] = []
-    @State private var password = ""
+    @State private var draft: Draft
     @State private var errorMessage: String?
-    @State private var skippedProfiles = 0
-    let onImport: (ImportedSigningCertificate) -> Void
+    @State private var importNotice: String?
+    @State private var importTitle = ""
+    let onImport: () -> Void
 
     var body: some View {
         SealDrawer(title: "导入付费证书", heightTier: .compact) {
             VStack(alignment: .leading, spacing: 14) {
-                Button("选择证书 ZIP") {
+                Button(draft.isArchive ? draft.name : "选择证书 ZIP") {
                     selection = .archive
                     showsImporter = true
                 }
                 Divider()
-                Button(certificateName.isEmpty ? "选择 P12 证书" : certificateName) {
+                Button(draft.isArchive ? "已包含 P12 证书" : (draft.name.isEmpty ? "选择 P12 证书" : draft.name)) {
                     selection = .certificate
                     showsImporter = true
                 }
                 Divider()
-                Button(profiles.isEmpty ? "选择描述文件" : "已选 \(profiles.count) 份描述文件") {
+                Button(draft.profiles.isEmpty ? "选择描述文件" : "已选 \(draft.profiles.count) 份描述文件") {
                     selection = .profiles
                     showsImporter = true
                 }
                 Divider()
-                SecureField("证书密码（可留空）", text: $password)
-                    .onChange(of: password) { _, _ in errorMessage = nil }
+                SecureField("证书密码（可留空）", text: Binding(
+                    get: { draft.password },
+                    set: { draft.password = $0; errorMessage = nil }
+                ))
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red)
                 }
@@ -1807,18 +1960,25 @@ private struct ImportedSigningCertificateSheet: View {
             Button("导入证书") { save() }
                 .frame(maxWidth: .infinity)
                 .sealPrimaryAction(cornerRadius: 14)
-                .disabled(certificate == nil || profiles.isEmpty)
+                .disabled(!draft.canImport || importNotice != nil)
         }
         .disabled(isReadingFiles)
         .interactiveDismissDisabled(isReadingFiles)
+        .onChange(of: showsImporter) { _, presented in
+            if presented { logPicker("请求选择") }
+        }
         .background {
             SealLocalFilePicker(
                 isPresented: showsImporter,
-                contentTypes: [.item],
+                contentTypes: selection.contentTypes,
                 allowsMultipleSelection: selection == .profiles
             ) { [selection] result in
                 showsImporter = false
-                guard let result else { return }
+                guard let result else {
+                    logPicker("未交付文件")
+                    return
+                }
+                logPicker("收到选择结果")
                 guard !isReadingFiles else { return }
                 isReadingFiles = true
                 Task {
@@ -1844,31 +2004,37 @@ private struct ImportedSigningCertificateSheet: View {
                                 return SelectedFiles.profiles(values)
                             }
                         }.value
-                        switch picked {
-                        case .certificate(let data, let name): certificate = data; certificateName = name
-                        case .archive(let data, let values, let name):
-                            certificate = data; profiles = values; certificateName = name
-                        case .profiles(let values): profiles = values
-                        }
+                        draft.apply(picked)
                         errorMessage = nil
+                        logPicker("读取完成")
                     } catch {
-                        guard (error as NSError).code != NSUserCancelledError else { return }
+                        if (error as? CocoaError)?.code == .userCancelled { return }
+                        // A failed replacement must never leave the previous selection ready to submit.
+                        draft.invalidate(selection)
                         let reason = (error as? ImportFailure)?.reason ?? error.localizedDescription
                         errorMessage = reason
                         try? await SealAppEnvironment.container?.logStore?.append(
                             category: .system, level: .warning,
-                            message: "证书文件导入失败：" + reason, code: "SEAL-CERT-502")
+                            message: "证书文件导入失败（\(selection.rawValue)），错误码=\((error as NSError).code)", code: "SEAL-CERT-502")
                     }
                 }
             }
         }
-        .alert("证书已导入", isPresented: Binding(
-            get: { skippedProfiles > 0 },
-            set: { if !$0 { dismiss() } }
+        .alert(importTitle, isPresented: Binding(
+            get: { importNotice != nil },
+            set: { if !$0 { importNotice = nil; dismiss() } }
         )) {
-            Button("完成") { dismiss() }
+            Button("完成", role: .cancel) {}
         } message: {
-            Text("已跳过 \(skippedProfiles) 份无效或不匹配的描述文件。")
+            Text(importNotice ?? "")
+        }
+    }
+
+    private func logPicker(_ state: String) {
+        let kind = selection.rawValue
+        Task {
+            try? await SealAppEnvironment.container?.logStore?.append(
+                category: .system, message: "证书选择器（\(kind)）\(state)")
         }
     }
 
@@ -1892,19 +2058,22 @@ private struct ImportedSigningCertificateSheet: View {
         var certificate: Data?
         var profiles: [Data] = []
         var totalBytes = 0
-        for entry in archive where entry.type == .file && !entry.path.hasPrefix("__MACOSX/") {
+        for entry in archive where isRelevant(entry) {
             let ext = URL(fileURLWithPath: entry.path).pathExtension.lowercased()
             guard ext == "p12" || ext == "mobileprovision" else { continue }
             guard entry.uncompressedSize <= 1024 * 1024 else {
                 throw ImportedSigningCertificate.failure("ZIP 中的签名文件超过可导入大小。")
             }
             var data = Data()
-            _ = try archive.extract(entry) { chunk in
+            let checksum = try archive.extract(entry) { chunk in
                 guard data.count + chunk.count <= 1024 * 1024, totalBytes + chunk.count <= 16 * 1024 * 1024 else {
                     throw ImportedSigningCertificate.failure("证书 ZIP 解压后超过可导入大小。")
                 }
                 totalBytes += chunk.count
                 data.append(chunk)
+            }
+            guard !data.isEmpty, checksum == entry.checksum, data.count == entry.uncompressedSize else {
+                throw ImportedSigningCertificate.failure("请重新下载完整的证书 ZIP。")
             }
             if ext == "p12" {
                 guard certificate == nil else { throw ImportedSigningCertificate.failure("请每次导入只包含一份 P12 的 ZIP。") }
@@ -1920,18 +2089,42 @@ private struct ImportedSigningCertificateSheet: View {
     }
 
     private func save() {
-        guard let certificate else { return }
-        do {
-            let result = try ImportedSigningCertificate.importing(p12: certificate, password: password, profiles: profiles)
-            try result.certificate.save()
-            password = ""
-            onImport(result.certificate)
-            if result.skippedProfiles > 0 {
-                skippedProfiles = result.skippedProfiles
-            } else {
-                dismiss()
+        guard !isReadingFiles, importNotice == nil, draft.canImport, let certificate = draft.certificate else { return }
+        isReadingFiles = true
+        let files = draft.profiles
+        let passphrase = draft.password
+        Task {
+            defer { isReadingFiles = false }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try ImportedSigningCertificate.importing(p12: certificate, password: passphrase, profiles: files)
+                }.value
+                let change = try result.certificate.save()
+                draft.password = ""
+                onImport()
+                logPicker("\(change.rawValue)，匹配 \(result.certificate.profiles.count) 份，跳过 \(result.skippedProfiles) 份")
+                var notes: [String] = []
+                if change == .unchanged {
+                    notes.append("证书和描述文件都相同，已选中原证书包。")
+                }
+                if result.skippedProfiles > 0 {
+                    notes.append("已跳过 \(result.skippedProfiles) 份无效或不匹配的描述文件。")
+                }
+                if notes.isEmpty {
+                    dismiss()
+                } else {
+                    importTitle = change.rawValue
+                    importNotice = notes.joined(separator: "\n")
+                }
+            } catch {
+                errorMessage = (error as? ImportFailure)?.reason ?? error.localizedDescription
+                if let failure = error as? ImportFailure {
+                    logPicker("导入失败，\(failure.reason)")
+                } else {
+                    logPicker("导入失败，错误码=\((error as NSError).code)")
+                }
             }
-        } catch { errorMessage = (error as? ImportFailure)?.reason ?? error.localizedDescription }
+        }
     }
 }
 

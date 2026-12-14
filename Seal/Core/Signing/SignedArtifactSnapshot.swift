@@ -7,6 +7,34 @@ import Foundation
 /// 整体转正。UI 只读顶层，永远不会看到未确认的值。
 /// （旧模型是"签名阶段乐观推进顶层，失败再纠正"，已于 2026-10-07 重构废除。）
 enum SignedArtifactSnapshot {
+    /// 新签出的证书包还没有安装事务。已安装的是旧版本，不能据此跳过首次 OTA 提交。
+    static func stageCertificateIPA(in app: inout AppRecord, sha256: String, originalState: AppState) {
+        app.signedIPASHA256 = sha256
+        app.signedIPAFileSize = nil
+        app.signedIPAModificationDate = nil
+        app.signedArtifactStatus = .available
+        app.lastInstallFailureCode = nil
+        app.lastInstallFailureReason = nil
+        app.state = originalState == .installed ? .installed : .signed
+    }
+
+    static func shouldWaitForSubmittedOTA(_ app: AppRecord, explicitRetry: Bool) -> Bool {
+        !explicitRetry && app.signedArtifactStatus == .awaitingVerification
+    }
+
+    static func waitForPublicInstall(isSelf: Bool, submittedAt: Date?, now: Date) -> Bool {
+        guard !isSelf, let submittedAt else { return false }
+        return (0..<170).contains(now.timeIntervalSince(submittedAt))
+    }
+
+    static func confirmsInstalledOTA(_ installed: AppRecord, expected: AppRecord) -> Bool {
+        guard installed.id == expected.id, installed.state == .installed,
+              installed.signedArtifactStatus == .installed, installed.pendingSignedSnapshot == nil,
+              let bundleID = expected.signedArtifactBundleIdentifier, !bundleID.isEmpty,
+              let hash = expected.signedIPASHA256, !hash.isEmpty else { return false }
+        return installed.mappedBundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame
+            && installed.signedIPASHA256?.caseInsensitiveCompare(hash) == .orderedSame
+    }
 
     /// 安装前用待提交快照校验本次签名产物，但不提前修改持久化记录。
     static func installationValidationRecord(from app: AppRecord) -> AppRecord {

@@ -267,14 +267,14 @@ private struct LogEntryRow: View {
 
             switch item.outcome {
             case _ where item.isSignedPendingInstallation:
-                Button("已签名·待安装") {
+                Button("待安装") {
                     onSelectFailure("\(item.appName) 安装未完成", item.failureReason ?? entry.message)
                 }
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color.sealWarning)
                 .singleLine()
             case .succeeded:
-                Text(item.profileOnly == true ? "描述文件已更新" : item.profileExpirationDate.map {
+                Text(item.profileExpirationDate.map {
                     "有效期至 \(RenewalRoundSummary.formatExpirationDate($0))"
                 } ?? "成功")
                 .font(.system(size: 12))
@@ -378,9 +378,6 @@ private struct LogEntryRow: View {
         }
         if summary.needsActionCount > 0 {
             return summary.succeededCount > 0 ? "部分未执行" : "未执行"
-        }
-        if summary.items.isEmpty == false, summary.items.allSatisfy({ $0.profileOnly == true }) {
-            return "描述文件已更新"
         }
         return "成功"
     }

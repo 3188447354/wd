@@ -120,7 +120,8 @@ actor KeychainVault {
     /// 命中即自愈回填当前 UUID 键与保险库关联，之后走回快路径。
     func load(accountID: UUID, accountIdentifier: String? = nil) async throws -> AccountSecret? {
         await ensureMigrated()
-        if let secret = try rawLoad(key: accountID.uuidString) {
+        if let secret = try rawLoad(key: accountID.uuidString),
+           accountIdentifier == nil || secret.accountIdentifier == accountIdentifier {
             // 主存命中顺手补齐保险库（旧版本只有钥匙串一份时，保险库靠读路径长出来）。
             _ = await synchronizeVault(secret, accountID: accountID)
             return secret
@@ -128,7 +129,8 @@ actor KeychainVault {
         var accountScopedVaultFailure: Error?
         if let vaultStore {
             do {
-                if let healed = try await vaultStore.secret(forAccountID: accountID) {
+                if let healed = try await vaultStore.secret(forAccountID: accountID),
+                   accountIdentifier == nil || healed.accountIdentifier == accountIdentifier {
                     try healKeychain(with: healed, accountID: accountID)
                     return healed
                 }

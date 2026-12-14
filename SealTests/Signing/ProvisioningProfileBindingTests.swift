@@ -31,6 +31,24 @@ struct ProvisioningProfileBindingTests {
     }
 
     @Test
+    func renewalAcceptsSameSecondButRejectsPreviousUncommittedRound() throws {
+        let binding = makeBinding()
+        let issued = try #require(binding.creationDate)
+        let start = issued.addingTimeInterval(0.95)
+        try binding.validateFreshness(
+            now: start, requestedAfter: ProvisioningProfileBinding.renewalRequestBoundary(start)
+        )
+        for seconds in [1.0, 60.0, 599.0] {
+            let next = issued.addingTimeInterval(seconds)
+            #expect(throws: ImportFailure.self) {
+                try binding.validateFreshness(
+                    now: next, requestedAfter: ProvisioningProfileBinding.renewalRequestBoundary(next)
+                )
+            }
+        }
+    }
+
+    @Test
     func rejectsProfileThatPredatesTheCurrentRequest() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let binding = ProvisioningProfileBinding(

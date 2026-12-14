@@ -1,5 +1,6 @@
 @preconcurrency import AltSign
 import CodeSignKit
+import CryptoKit
 import Foundation
 import Security
 
@@ -13,7 +14,25 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
     let team: String
     let expires: Date
 
-    var id: String { team + ":" + SigningCertificateSelectionPolicy.normalizedSerialNumber(serial) }
+    // The signer is not a package. Distributors often use one certificate for
+    // multiple devices. Keep every distinct set of authorizations isolated.
+    private var signerID: String {
+        team.uppercased() + ":" + SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
+    }
+
+    var id: String {
+        var digest = SHA256()
+        digest.update(data: certificate)
+        let unique = Set(profiles).sorted { $0.lexicographicallyPrecedes($1) }
+        for profile in unique { digest.update(data: Data(SHA256.hash(data: profile))) }
+        let fingerprint = Data(digest.finalize()).base64EncodedString()
+        return signerID + ":" + fingerprint
+    }
+
+    private var profileUUIDs: Set<String> {
+        let reader = ProvisioningProfileReader()
+        return Set(profiles.compactMap { (try? reader.details(from: $0))?.uuid?.lowercased() })
+    }
 
     enum RevocationStatus: Sendable {
         case verified, revoked, unknown
@@ -59,73 +78,165 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         }
     }
 
+    static let keychainService = "com.mjorb.seal.imported-signing"
+
     private static func keychainQuery(account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "com.mjorb.seal.imported-signing",
+         kSecAttrService as String: keychainService,
          kSecAttrAccount as String: account]
     }
 
-    private static func data(account: String) throws -> Data? {
+    private static func data(account: String, scoped: Bool) throws -> Data? {
         var query = keychainQuery(account: account)
+        if scoped { query = SealKeychainAccessGroup.scoped(query) }
         query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
+        if status == errSecItemNotFound || (scoped && status == errSecMissingEntitlement) { return nil }
         guard status == errSecSuccess, let data = item as? Data else {
-            throw failure("无法读取钥匙串中的证书。")
+            throw failure("请解锁设备，重新打开签名证书。（系统错误 \(status)）")
         }
         return data
     }
 
+    private static let inventoryMarker = "Seal.ImportedCertificates.hasInventory.v1"
+
+    static var previouslyHadCertificates: Bool { UserDefaults.standard.bool(forKey: inventoryMarker) }
+
     static func loadAll() throws -> [Self] {
-        if let data = try data(account: "certificates") {
-            return try JSONDecoder().decode([Self].self, from: data)
-        }
-        if let legacy = try data(account: "active") {
-            return [try JSONDecoder().decode(Self.self, from: legacy)]
+        // 当前组写入过的空数组也代表明确的删除操作，不能从旧组复活已删除的证书。
+        let hasGroup = SealKeychainAccessGroup.accessGroup != nil
+        for scoped in hasGroup ? [true, false] : [false] {
+            let records: [Self]
+            if let data = try data(account: "certificates", scoped: scoped) {
+                records = try JSONDecoder().decode([Self].self, from: data)
+            } else if let legacy = try data(account: "active", scoped: scoped) {
+                records = [try JSONDecoder().decode(Self.self, from: legacy)]
+            } else { continue }
+            if UserDefaults.standard.bool(forKey: inventoryMarker) != !records.isEmpty {
+                UserDefaults.standard.set(!records.isEmpty, forKey: inventoryMarker)
+            }
+            return records
         }
         return []
     }
 
     static func matching(_ app: AppRecord, in certificates: [Self]) -> Self? {
-        matching(team: app.effectiveSigningTeamID, serial: app.certificateSerialNumber, in: certificates)
+        guard let team = app.effectiveSigningTeamID, let serial = app.certificateSerialNumber,
+              !serial.isEmpty else { return nil }
+        let key = team.uppercased() + ":" + SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
+        let candidates = certificates.filter { $0.signerID == key }
+        guard !candidates.isEmpty else { return nil }
+        let uuids = Set(([app.provisioningProfileUUID] + app.signingTargets.map(\.profileUUID))
+            .compactMap { $0?.lowercased() }.filter { !$0.isEmpty })
+        var saved: String?
+        if let hash = app.signedIPASHA256, !hash.isEmpty,
+           let reference = UserDefaults.standard.dictionary(forKey: artifactKey(app.id)),
+           reference["sha256"] as? String == hash {
+            saved = reference["package"] as? String
+        }
+        return matchingPackage(in: candidates, profileUUIDs: uuids, savedID: saved)
     }
 
+    // A signed IPA may use only a subset of its package's profiles. A choice
+    // made for another artifact (or the latest import) must not override it.
+    private static func artifactKey(_ appID: UUID) -> String {
+        "Seal.ImportedCertificates.artifact." + appID.uuidString
+    }
+
+    func rememberPackage(for appID: UUID, sha256: String) {
+        UserDefaults.standard.set(["sha256": sha256, "package": id], forKey: Self.artifactKey(appID))
+    }
+
+    static func matchingPackage(in candidates: [Self], profileUUIDs: Set<String>, savedID: String?) -> Self? {
+        if let savedID {
+            guard let saved = candidates.first(where: { $0.id == savedID }) else { return nil }
+            if profileUUIDs.isEmpty || profileUUIDs.isSubset(of: saved.profileUUIDs) { return saved }
+        }
+        let matching = candidates.filter { profileUUIDs.isEmpty || profileUUIDs.isSubset(of: $0.profileUUIDs) }
+        if matching.count == 1 { return matching.first }
+        guard !profileUUIDs.isEmpty else { return nil }
+        let exact = matching.filter { $0.profileUUIDs == profileUUIDs }
+        return exact.count == 1 ? exact.first : nil
+    }
+
+    /// Used by self-registration to inspect only signer type and expiration.
     static func matching(team: String?, serial: String?, in certificates: [Self]) -> Self? {
-        let serial = SigningCertificateSelectionPolicy.normalizedSerialNumber(serial ?? "")
-        guard let team, !team.isEmpty, !serial.isEmpty else { return nil }
-        return certificates.first {
-            $0.team.caseInsensitiveCompare(team) == .orderedSame
-                && SigningCertificateSelectionPolicy.normalizedSerialNumber($0.serial) == serial
-        }
+        guard let team, !team.isEmpty, let serial, !serial.isEmpty else { return nil }
+        let key = team.uppercased() + ":" + SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
+        return certificates.first { $0.signerID == key }
     }
 
-    func save() throws {
-        var certificates = try Self.loadAll()
-        if let index = certificates.firstIndex(where: { $0.id == id }) {
-            var updated = self
-            updated.name = certificates[index].name
-            updated.profiles = Self.mergedProfiles(certificates[index].profiles, with: profiles)
-            certificates[index] = updated
-        } else {
-            certificates.append(self)
-        }
-        try Self.store(certificates)
+    // Only the selection is a preference. Key material stays in the scoped Keychain.
+    private static let selectionKey = "Seal.ImportedCertificates.selectedID.v1"
+    static let didImport = Notification.Name("Seal.ImportedCertificates.didImport")
+
+    static var selectedID: String? {
+        get { UserDefaults.standard.string(forKey: selectionKey) }
+        set { UserDefaults.standard.set(newValue, forKey: selectionKey) }
     }
 
-    private static func mergedProfiles(_ existing: [Data], with incoming: [Data]) -> [Data] {
-        let reader = ProvisioningProfileReader()
-        var byUUID: [String: Data] = [:]
-        var withoutUUID = Set<Data>()
-        for data in existing + incoming {
-            guard let profile = try? reader.details(from: data) else { continue }
-            if let uuid = profile.uuid, !uuid.isEmpty {
-                byUUID[uuid] = data
-            } else {
-                withoutUUID.insert(data)
+    /// For browsing and first-time signing only. Existing installations use matching(_:in:).
+    static func preferred(in inventory: [Self], selectedID: String?) -> Self? {
+        if let selectedID {
+            if let exact = inventory.first(where: { $0.id == selectedID }) { return exact }
+            // v1 saved only Team + serial. Its original record remains first in the inventory.
+            if let legacy = inventory.first(where: { $0.signerID == selectedID.uppercased() }) { return legacy }
+        }
+        return inventory.first
+    }
+
+    func displayName(in inventory: [Self]) -> String {
+        guard inventory.count > 1 else { return name }
+        let packageID = id
+        let others = inventory.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.id != packageID }
+        guard !others.isEmpty else { return name }
+        if others.contains(where: { $0.signerID == signerID }) {
+            let profile = profiles.first.flatMap { try? ProvisioningProfileReader().details(from: $0) }
+            let label = profile?.name.flatMap { $0.isEmpty ? nil : $0 } ?? name
+            let code = SHA256.hash(data: Data(packageID.utf8)).prefix(4).map { String(format: "%02X", $0) }.joined()
+            return "\(code) · \(label)"
+        }
+        // Show the distinguishing part first so narrow menus cannot truncate it.
+        let normalized = SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
+        for width in stride(from: 6, to: normalized.count + 6, by: 6) {
+            let suffix = normalized.suffix(width)
+            if !others.contains(where: { SigningCertificateSelectionPolicy.normalizedSerialNumber($0.serial).suffix(width) == suffix }) {
+                return "\(suffix) · \(name)"
             }
         }
-        return byUUID.keys.sorted().compactMap { byUUID[$0] } + withoutUUID.sorted { $0.lexicographicallyPrecedes($1) }
+        return "\(team) · \(normalized) · \(name)"
+    }
+
+    enum ImportChange: String {
+        case inserted = "已导入新证书"
+        case unchanged = "证书包已存在"
+    }
+
+    func merging(into inventory: inout [Self]) throws -> ImportChange {
+        let existing = inventory.filter { $0.signerID == signerID }
+        guard existing.allSatisfy({ $0.certificate == certificate }) else {
+            throw Self.failure("证书标识重复，请核对 P12 后重新导入。")
+        }
+        let incoming = Set(profiles)
+        if existing.contains(where: { Set($0.profiles) == incoming }) {
+            // Keep the saved alias, private key and profile order unchanged.
+            return .unchanged
+        }
+        inventory.append(self)
+        return .inserted
+    }
+
+    @MainActor
+    func save() throws -> ImportChange {
+        var inventory = try Self.loadAll()
+        let change = try merging(into: &inventory)
+        // store verifies the entire encoded inventory by reading it back before returning.
+        try Self.store(inventory)
+        Self.selectedID = id
+        NotificationCenter.default.post(name: Self.didImport, object: id)
+        return change
     }
 
     private static func certificateDER(_ data: Data) -> Data? {
@@ -138,7 +249,9 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
 
     static func rename(id: String, name: String) throws {
         var certificates = try loadAll()
-        guard let index = certificates.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = certificates.firstIndex(where: { $0.id == id }) else {
+            throw failure("请重新选择要重命名的证书。")
+        }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw failure("请输入证书名称。") }
         certificates[index].name = trimmed
@@ -146,7 +259,9 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
     }
 
     static func remove(id: String) throws {
-        try store(loadAll().filter { $0.id != id })
+        let remaining = try loadAll().filter { $0.id != id }
+        try store(remaining)
+        if selectedID == id { selectedID = remaining.first?.id }
     }
 
     func encryptedBackupP12(password: String) throws -> Data {
@@ -160,7 +275,10 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
 
     private static func store(_ certificates: [Self]) throws {
         let data = try JSONEncoder().encode(certificates)
-        var query = keychainQuery(account: "certificates")
+        guard SealKeychainAccessGroup.accessGroup != nil else {
+            throw failure("请检查 Seal 的签名身份后再保存证书。")
+        }
+        var query = SealKeychainAccessGroup.scoped(keychainQuery(account: "certificates"))
         let attributes = [kSecValueData as String: data]
         var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
@@ -171,7 +289,11 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         guard status == errSecSuccess else {
             throw failure("无法写入本机钥匙串（系统错误 \(status)）。")
         }
-        SecItemDelete(keychainQuery(account: "active") as CFDictionary)
+        guard try Self.data(account: "certificates", scoped: true) == data else {
+            throw failure("请解锁设备后重试保存证书。")
+        }
+        UserDefaults.standard.set(!certificates.isEmpty, forKey: inventoryMarker)
+        SecItemDelete(SealKeychainAccessGroup.scoped(keychainQuery(account: "active")) as CFDictionary)
     }
 
     static func allows(_ pattern: String, bundleID: String) -> Bool {
@@ -183,6 +305,15 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         if pattern == "*" { return 0 }
         guard pattern.hasSuffix(".*"), bundleID.hasPrefix(pattern.dropLast()) else { return nil }
         return pattern.count - 1
+    }
+
+    /// Single-profile OTA keeps the original ID for iOS to verify.
+    /// Candidate selection never grants additional entitlements.
+    static func profileCandidates<T>(
+        _ profiles: [T], bundleID: String?, pattern: (T) -> String
+    ) -> [T] {
+        guard let bundleID, profiles.count > 1 else { return profiles }
+        return profiles.filter { allows(pattern($0), bundleID: bundleID) }
     }
 
     static func signedApplicationIdentifier(
@@ -218,7 +349,9 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         }
         let serial = (serialData as Data).map { String(format: "%02X", $0) }.joined()
         let validated = try usableProfiles(profiles, der: material.der, serial: serial)
-        let imported = Self(certificate: material.der, privateKey: material.key, profiles: validated.profiles,
+        var seen = Set<Data>()
+        let uniqueProfiles = validated.profiles.filter { seen.insert($0).inserted }
+        let imported = Self(certificate: material.der, privateKey: material.key, profiles: uniqueProfiles,
                             name: SecCertificateCopySubjectSummary(certificate) as String? ?? "导入的证书",
                             serial: serial, team: validated.team, expires: validity.notAfter)
         return (imported, profiles.count - validated.profiles.count)
@@ -306,5 +439,125 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
 
     static func failure(_ reason: String) -> ImportFailure {
         ImportFailure(title: "付费证书签名", reason: reason, recovery: "知道了", code: "SEAL-CERT-502")
+    }
+}
+
+/// A drawer snapshot contains only public validity information, never key material.
+struct PaidCertificateCheck: Sendable {
+    enum Status: Sendable {
+        case valid, systemVerification, checking, revoked, expired, future, mismatch, unknown
+
+        var permitsSigning: Bool { self == .valid || self == .systemVerification }
+
+        var label: String {
+            switch self {
+            case .valid: "有效"
+            case .systemVerification: "由 iOS 核验"
+            case .checking: "检测中"
+            case .revoked: "已撤销"
+            case .expired: "已过期"
+            case .future: "未生效"
+            case .mismatch: "不匹配"
+            case .unknown: "状态未知"
+            }
+        }
+
+        var action: String? {
+            switch self {
+            case .valid, .systemVerification: nil
+            case .checking: "正在检测证书…"
+            case .revoked: "证书已撤销，请更换证书"
+            case .expired: "证书已过期，请更换证书"
+            case .future: "证书尚未生效"
+            case .mismatch: "请更换匹配的证书"
+            case .unknown: "重新检测证书"
+            }
+        }
+    }
+
+    struct Profile: Sendable {
+        let pattern: String
+        let expires: Date
+    }
+
+    let starts: Date
+    let expires: Date
+    let profiles: [Profile]
+    let revocation: ImportedSigningCertificate.RevocationStatus
+
+    func status(bundleID: String? = nil, now: Date = Date()) -> Status {
+        if revocation == .revoked { return .revoked }
+        if expires <= now { return .expired }
+        if starts > now { return .future }
+        let matching = ImportedSigningCertificate.profileCandidates(profiles, bundleID: bundleID) { $0.pattern }
+        guard !matching.isEmpty else { return .mismatch }
+        guard matching.contains(where: { $0.expires > now }) else { return .expired }
+        guard revocation == .verified else { return .unknown }
+        if let bundleID, profiles.count == 1,
+           !ImportedSigningCertificate.allows(profiles[0].pattern, bundleID: bundleID) {
+            return .systemVerification
+        }
+        return .valid
+    }
+
+    static func evaluate(
+        _ items: [ImportedSigningCertificate],
+        onBatch: (@MainActor @Sendable ([String: Self]) -> Void)? = nil
+    ) async -> [String: Self] {
+        await withTaskGroup(of: [String: Self].self) { group in
+            for (der, packages) in Dictionary(grouping: items, by: \.certificate) {
+                group.addTask {
+                    guard let validity = X509CertificateValidityReader.validity(from: der) else { return [:] }
+                    let result: ImportedSigningCertificate.RevocationStatus
+                    if validity.notBefore <= Date(), validity.notAfter > Date() {
+                        result = await ImportedSigningCertificate.RevocationStatus.evaluate(certificateDER: der)
+                    } else {
+                        result = .unknown
+                    }
+                    var checks = [String: Self]()
+                    for item in packages {
+                        let profiles = item.profiles.compactMap { data -> Profile? in
+                            guard let binding = try? ProvisioningProfileReader().binding(from: data),
+                                  binding.teamIdentifier.caseInsensitiveCompare(item.team) == .orderedSame else { return nil }
+                            return Profile(pattern: binding.bundleIdentifier, expires: binding.expirationDate)
+                        }
+                        checks[item.id] = Self(starts: validity.notBefore, expires: validity.notAfter,
+                                               profiles: profiles, revocation: result)
+                    }
+                    return checks
+                }
+            }
+            var results = [String: Self]()
+            for await batch in group {
+                guard !Task.isCancelled else { break }
+                results.merge(batch) { _, new in new }
+                await onBatch?(batch)
+            }
+            return results
+        }
+    }
+}
+
+enum ImportedIPACredentialChoice: Equatable {
+    case addAccount, singleAccount, singleCertificate, chooseAccounts, chooseCertificates, chooseEither
+
+    init(accounts: Int, certificates: Int) {
+        switch (accounts, certificates) {
+        case (0, 0): self = .addAccount
+        case (1, 0): self = .singleAccount
+        case (0, 1): self = .singleCertificate
+        case (_, 0): self = .chooseAccounts
+        case (0, _): self = .chooseCertificates
+        default: self = .chooseEither
+        }
+    }
+
+    var prompt: String? {
+        switch self {
+        case .chooseAccounts, .singleAccount: "请选择签名账号"
+        case .chooseCertificates, .singleCertificate: "请选择签名证书"
+        case .chooseEither: "请选择签名账号或证书"
+        case .addAccount: nil
+        }
     }
 }

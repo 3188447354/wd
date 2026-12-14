@@ -67,6 +67,11 @@ struct AppOperationPresentation: Equatable, Sendable {
         }
 
         guard let remaining = SigningExpiryCountdown.remaining(until: expiryDate, now: now) else {
+            if app.needsIPAImport, app.entitlementValidationStatus == "待核对设备描述文件" {
+                kind = .renewal
+                validity = AppValidityPresentation(text: "待核对", detailText: "连接设备后核对有效期", tone: .neutral)
+                return
+            }
             kind = .expiredRenewal
             validity = AppValidityPresentation(text: "已过期", detailText: "已过期", tone: .danger)
             return

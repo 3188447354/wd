@@ -556,9 +556,11 @@ actor SelfAppRegistrar {
     private func settlePendingBatchSealResult(to state: BatchRefreshSession.Item.State) async {
         guard let pendingBatchResultStore else { return }
         do {
-            let settled = try await pendingBatchResultStore.settleSeal(to: state)
-            guard settled.isEmpty == false else { return }
-            _ = try await refreshQueueStore?.recoverInterrupted(settled: settled)
+            guard let settled = try await pendingBatchResultStore.settleSeal(to: state),
+                  !settled.states.isEmpty else { return }
+            _ = try await refreshQueueStore?.recoverInterrupted(
+                settled: settled.states, settledRoundID: settled.roundID
+            )
             let conclusion = state == .completed ? "成功" : "失败"
             try? await logStore?.append(
                 category: .renewal,
@@ -701,6 +703,15 @@ actor SelfAppRegistrar {
 
         var updated = existing
         var changed = false
+        // 同版本启动不会重建记录，也要回填旧记录缺失的实际标识和原始大小写。
+        if let main = metadata.installedIdentity?.mainTargetForSelfUpdate,
+           main.bundleIdentifier == metadata.bundleIdentifier,
+           SelfAppRecordSelection.matchesSealBundleIdentifier(main.bundleIdentifier, record: existing),
+           updated.mappedBundleIdentifier != main.bundleIdentifier || updated.preferredBundleIdentifier != main.bundleIdentifier {
+            updated.mappedBundleIdentifier = main.bundleIdentifier
+            updated.preferredBundleIdentifier = main.bundleIdentifier
+            changed = true
+        }
         if updated.expiryDate == .distantPast {
             updated.expiryDate = metadata.expirationDate ?? updated.provisioningProfileExpirationDate.flatMap {
                 $0 == .distantPast ? nil : $0

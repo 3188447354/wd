@@ -70,6 +70,12 @@ struct ProvisioningProfileBinding: Codable, Equatable, Sendable {
         return self
     }
 
+    // Profile dates have whole-second precision. A prior, uncommitted round
+    // may already be newer than the installed profile, so check both baselines.
+    static func renewalRequestBoundary(_ start: Date) -> Date {
+        Date(timeIntervalSince1970: start.timeIntervalSince1970.rounded(.down))
+    }
+
     func validateFreshness(
         now: Date = Date(),
         requestedAfter: Date,

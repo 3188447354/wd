@@ -226,7 +226,7 @@ final class AppMaintenanceJob {
 
     /// 操作完成后的本机清理，不连接设备、不扫描描述文件、不抢占前台操作。
     func sweepLocalStorageIfIdle() async -> OrphanSweepReport? {
-        guard hasActiveWork == false, let token = gate.tryAcquire() else { return nil }
+        guard !Task.isCancelled, !hasActiveWork, let token = gate.tryAcquire() else { return nil }
         hasActiveWork = true
         defer { finish(token) }
         do { return try await sweepLocalFiles(token: token) }
@@ -240,9 +240,9 @@ final class AppMaintenanceJob {
     private func sweepLocalFiles(token: UUID) async throws -> OrphanSweepReport? {
         guard gate.shouldAbort(token) == false else { return nil }
         let currentRecords = try await appStore.fetchAll()
-        guard gate.shouldAbort(token) == false else { return nil }
+        guard !Task.isCancelled, !gate.shouldAbort(token) else { return nil }
         let report = try await fileStore.clearOrphanedAppFiles(validAppIDs: Set(currentRecords.map(\.id)))
-        guard gate.shouldAbort(token) == false else { return report }
+        guard !Task.isCancelled, !gate.shouldAbort(token) else { return report }
         let count = try await fileStore.clearAbandonedTemporaryFiles(before: sessionStart)
         if count > 0 {
             try? await logStore?.append(category: .system, message: "自动清理了 \(count) 项上次运行遗留的临时文件或目录")

@@ -5,6 +5,20 @@ import Testing
 @Suite("已安装页设备查询预算")
 struct InstalledAppRefreshProbePolicyTests {
     @Test
+    func cellularInventoryProbeRequiresAnIdleForegroundAndAnExistingTunnel() {
+        func allowed(candidates: Bool = true, foreground: Bool = true, busy: Bool = false, tunnel: Bool = true) -> Bool {
+            InstalledAppRefreshProbePolicy.canProbeUnresolvedInventory(
+                hasCandidates: candidates, foreground: foreground, busy: busy, hasTunnel: tunnel
+            )
+        }
+        #expect(allowed())
+        #expect(!allowed(candidates: false))
+        #expect(!allowed(foreground: false))
+        #expect(!allowed(busy: true))
+        #expect(!allowed(tunnel: false))
+    }
+
+    @Test
     func refreshProbeFailsFastWithoutBorrowingInstallationBudget() {
         #expect(InstalledAppRefreshProbePolicy.timeoutSeconds == 2)
     }

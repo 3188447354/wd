@@ -31,9 +31,9 @@ struct AppSourceSearchIndex: Sendable {
     }
 
     func matches(_ query: String) -> [AppSourceApp] {
-        let raw = Self.normalize(query)
-        let compact = Self.compact(raw)
-        let terms = Self.words(raw).map(String.init)
+        let raw = Field.normalize(query)
+        let compact = Field.compact(raw)
+        let terms = Field.words(raw).map(String.init)
         let relatedGroups = Self.relatedTerms.filter { group in
             group.contains { field in
                 field.compact == compact || field.pinyin == compact || field.initials == compact
@@ -77,68 +77,7 @@ struct AppSourceSearchIndex: Sendable {
         }
     }
 
-    private struct Field: Sendable {
-        let text: String
-        let compact: String
-        let pinyin: String?
-        let initials: String?
-
-        init(_ value: String) {
-            text = AppSourceSearchIndex.normalize(value)
-            compact = AppSourceSearchIndex.compact(text)
-            guard text.unicodeScalars.contains(where: AppSourceSearchIndex.isHan) else {
-                pinyin = nil
-                initials = nil
-                return
-            }
-            // Chinese runs are transliterated together for context. Latin words
-            // stay intact in the initials, so 微信Pro also matches wxpro.
-            var runs: [(text: String, isHan: Bool)] = []
-            for scalar in text.unicodeScalars {
-                let isHan = AppSourceSearchIndex.isHan(scalar)
-                if runs.last?.isHan != isHan { runs.append(("", isHan)) }
-                runs[runs.count - 1].text.unicodeScalars.append(scalar)
-            }
-            var full = ""
-            var abbreviated = ""
-            for run in runs {
-                let latin: String
-                if run.isHan {
-                    // ICU can choose the wrong reading even for a complete Han run.
-                    let phraseAware = AppSourceSearchIndex.phrasePronunciations.reduce(run.text) { text, phrase in
-                        text.replacingOccurrences(of: phrase.word, with: " " + phrase.pinyin + " ")
-                    }
-                    latin = phraseAware.applyingTransform(.mandarinToLatin, reverse: false) ?? phraseAware
-                } else {
-                    latin = run.text
-                }
-                let syllables = AppSourceSearchIndex.words(AppSourceSearchIndex.normalize(latin))
-                let joined = syllables.joined()
-                full += joined
-                abbreviated += run.isHan ? String(syllables.compactMap(\.first)) : joined
-            }
-            pinyin = full
-            initials = abbreviated
-        }
-
-        func hasPhoneticPrefix(_ query: String) -> Bool {
-            guard !query.isEmpty else { return false }
-            return pinyin?.hasPrefix(query) == true || initials?.hasPrefix(query) == true
-        }
-
-        func matches(_ query: String, _ compactQuery: String) -> Bool {
-            if text.contains(query) { return true }
-            guard !compactQuery.isEmpty else { return false }
-            return compact.contains(compactQuery) || pinyin?.contains(compactQuery) == true
-                || (compactQuery.count >= 2 && initials?.contains(compactQuery) == true)
-        }
-    }
-
-    private static let phrasePronunciations = [
-        (word: "地图", pinyin: "di tu"),
-        (word: "地区", pinyin: "di qu"),
-        (word: "音乐", pinyin: "yin yue")
-    ]
+    private typealias Field = PinyinSearchField
 
     private static let relatedTerms = [
         ["修图", "图片编辑", "照片编辑", "图像处理", "滤镜"],
@@ -154,16 +93,80 @@ struct AppSourceSearchIndex: Sendable {
         ["健身", "运动", "锻炼"],
         ["输入法", "键盘"]
     ].map { $0.map(Field.init) }
+}
 
-    private static func normalize(_ value: String) -> String {
+/// Shared, immutable search keys for source names and guide content.
+struct PinyinSearchField: Sendable {
+    let text: String
+    let compact: String
+    let pinyin: String?
+    let initials: String?
+
+    init(_ value: String) {
+        text = Self.normalize(value)
+        compact = Self.compact(text)
+        guard text.unicodeScalars.contains(where: Self.isHan) else {
+            pinyin = nil
+            initials = nil
+            return
+        }
+        // Chinese runs are transliterated together for context. Latin words
+        // stay intact in the initials, so 微信Pro also matches wxpro.
+        var runs: [(text: String, isHan: Bool)] = []
+        for scalar in text.unicodeScalars {
+            let isHan = Self.isHan(scalar)
+            if runs.last?.isHan != isHan { runs.append(("", isHan)) }
+            runs[runs.count - 1].text.unicodeScalars.append(scalar)
+        }
+        var full = ""
+        var abbreviated = ""
+        for run in runs {
+            let latin: String
+            if run.isHan {
+                // ICU can choose the wrong reading even for a complete Han run.
+                let phraseAware = Self.phrasePronunciations.reduce(run.text) { text, phrase in
+                    text.replacingOccurrences(of: phrase.word, with: " " + phrase.pinyin + " ")
+                }
+                latin = phraseAware.applyingTransform(.mandarinToLatin, reverse: false) ?? phraseAware
+            } else {
+                latin = run.text
+            }
+            let syllables = Self.words(Self.normalize(latin))
+            let joined = syllables.joined()
+            full += joined
+            abbreviated += run.isHan ? String(syllables.compactMap(\.first)) : joined
+        }
+        pinyin = full
+        initials = abbreviated
+    }
+
+    func hasPhoneticPrefix(_ query: String) -> Bool {
+        guard !query.isEmpty else { return false }
+        return pinyin?.hasPrefix(query) == true || initials?.hasPrefix(query) == true
+    }
+
+    func matches(_ query: String, _ compactQuery: String) -> Bool {
+        if text.contains(query) { return true }
+        guard !compactQuery.isEmpty else { return false }
+        return compact.contains(compactQuery) || pinyin?.contains(compactQuery) == true
+            || (compactQuery.count >= 2 && initials?.contains(compactQuery) == true)
+    }
+
+    private static let phrasePronunciations = [
+        (word: "地图", pinyin: "di tu"),
+        (word: "地区", pinyin: "di qu"),
+        (word: "音乐", pinyin: "yin yue")
+    ]
+
+    static func normalize(_ value: String) -> String {
         value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
     }
 
-    private static func words(_ value: String) -> [Substring] {
+    static func words(_ value: String) -> [Substring] {
         value.split { !$0.isLetter && !$0.isNumber }
     }
 
-    private static func compact(_ value: String) -> String {
+    static func compact(_ value: String) -> String {
         words(value).joined()
     }
 

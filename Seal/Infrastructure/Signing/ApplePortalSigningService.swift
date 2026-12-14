@@ -508,7 +508,7 @@ actor ApplePortalSigningService {
     }
 
     /// 证书写操作成功后调用：对应 Team 的证书列表缓存立即失效。
-    private func invalidateCertificatesCache(forTeamIdentifier teamIdentifier: String) {
+    func invalidateCertificatesCache(forTeamIdentifier teamIdentifier: String) {
         cachedCertificatesByTeamIdentifier.removeValue(forKey: teamIdentifier)
     }
 
@@ -973,6 +973,60 @@ actor ApplePortalSigningService {
         }
     }
 
+    /// 仅用于用户确认接管当前 Seal 证书。此时只能核对现有 App ID 授权，
+    /// 不创建证书、不注册新标识。新证书签名前仍要核对最终描述文件。
+    func preflightSealTakeover(account: AppleAccountRecord, secret: AccountSecret,
+                               selectedSerial: String) async throws {
+        do {
+            guard let installed = await SelfAppMetadata.installedIdentitySnapshot(),
+                  installed.canSafelyIdentifySigners,
+                  let main = installed.mainTargetForSelfUpdate,
+                  SigningCertificateSelectionPolicy.normalizedSerialNumber(main.signerSerialNumber) == selectedSerial,
+                  let access = main.signedAccessIdentity else { throw SelfAccessMismatch.running }
+            guard main.teamIdentifier == account.teamID else { throw SelfAccessMismatch.team }
+            guard main.bundleIdentifier == Bundle.main.bundleIdentifier else { throw SelfAccessMismatch.bundle }
+            let anisette = try await anisetteProvider.fetch()
+            let session = makeSession(for: secret, anisetteData: anisette)
+            let altAccount = ALTAccount()
+            altAccount.appleID = secret.email
+            altAccount.identifier = secret.accountIdentifier
+            let teams = try await fetchTeams(account: altAccount, session: session)
+            guard let team = teams.first(where: { $0.identifier == account.teamID }) else {
+                throw SelfAccessMismatch.team
+            }
+            let ids = try await fetchAppIDs(team: team, session: session, bypassCache: true)
+            guard let id = ids.first(where: { $0.bundleIdentifier == main.bundleIdentifier }) else {
+                throw SelfAccessMismatch.bundle
+            }
+            let profile = try await fetchProvisioningProfile(for: id, team: team, session: session)
+            _ = try await authorizedSealGroups(access, data: profile.data, team: main.teamIdentifier,
+                                              bundle: main.bundleIdentifier)
+            try Task.checkCancellation()
+        } catch let mismatch as SelfAccessMismatch {
+            await diagnostic("撤销前检查未通过，保留当前证书：\(mismatch.rawValue)", level: .error)
+            throw mismatch.failure
+        } catch {
+            await diagnostic("撤销前未能完成授权核对，保留当前证书", level: .warning)
+            throw error
+        }
+    }
+
+    private func authorizedSealGroups(_ access: SignedAppAccessIdentity, data: Data,
+                                             team: String, bundle: String) async throws -> [String] {
+        guard let binding = try? ProvisioningProfileReader().binding(from: data) else {
+            throw SelfAccessMismatch.profile
+        }
+        let expected = access.desktopTemplateReplacement ?? access
+        if let mismatch = expected.profileMismatch(binding, team: team, bundle: bundle) {
+            await diagnostic("Seal 访问组核验：\(access.accessSummary(for: binding))", level: .warning)
+            throw mismatch
+        }
+        if expected != access {
+            await diagnostic("Seal 访问组核验：检测到电脑签名通配模板，核对本机凭据", level: .info)
+        }
+        return try SealKeychainAccessGroup.verifiedAccess(access).orderedGroups
+    }
+
     /// Requests fresh provisioning profiles for an already installed app without
     /// re-signing its IPA. This path deliberately refuses to create, rotate, or
     /// revoke a certificate: a profile-only refresh can only preserve the exact
@@ -1104,7 +1158,7 @@ actor ApplePortalSigningService {
         let profileAnisette = freshAnisette
         session = makeSession(for: secret, anisetteData: profileAnisette)
         await progress(.preparingAppID)
-        let requestedAt = Date()
+        let requestedAt = ProvisioningProfileBinding.renewalRequestBoundary(Date())
         let recordedGroupsKey = ALTEntitlement.appGroups.rawValue
         // Rebuilding potentials from the original IPA must preserve the installed main
         // app's granted memory entitlement when that fact is available in the record.
@@ -1138,7 +1192,7 @@ actor ApplePortalSigningService {
                     appGroupRepair: (
                         certificateSerial: resolvedSerial,
                         deviceIdentifier: deviceIdentifier,
-                        requestedAfter: requestedAt.addingTimeInterval(-Self.profileRequestClockTolerance)
+                        requestedAfter: requestedAt
                     ),
                     progress: progress,
                     onWorkUnits: onWorkUnits
@@ -1198,7 +1252,7 @@ actor ApplePortalSigningService {
                 expectedBundleID: profile.bundleIdentifier,
                 expectedCertificateSerialNumber: resolvedSerial,
                 expectedDeviceIdentifier: deviceIdentifier,
-                requestedAfter: requestedAt.addingTimeInterval(-Self.profileRequestClockTolerance)
+                requestedAfter: requestedAt
             )
             let previousTarget = app.signingTargets.first(where: {
                 $0.bundleIdentifier.caseInsensitiveCompare(binding.bundleIdentifier) == .orderedSame
@@ -1636,7 +1690,9 @@ actor ApplePortalSigningService {
                 requestedEntitlements: profilePreparation.requestedEntitlements,
                 extensionProfileStrategy: profilePreparation.extensionProfileStrategy,
                 independentExtensionBundleIdentifiers: profilePreparation.independentExtensionBundleIdentifiers,
-                requestedAfter: profileRequestStartedAt.addingTimeInterval(-Self.profileRequestClockTolerance)
+                requestedAfter: requiresExpirationExtension
+                    ? ProvisioningProfileBinding.renewalRequestBoundary(profileRequestStartedAt)
+                    : profileRequestStartedAt.addingTimeInterval(-Self.profileRequestClockTolerance)
             )
             guard let mainBinding = profileBindings[prepared.mappedMainBundleID] else {
                 throw Self.failure(
@@ -2091,9 +2147,7 @@ actor ApplePortalSigningService {
             // 读不到运行身份时，无论本轮在签谁都值得记一条 —— 这正是「盲撤」风险最高的时刻。
             let summary = runningIdentity?.readFailureSummary ?? "installedIdentity 读取失败"
             await diagnostic("证书轮换前身份诊断：\(summary)", level: .warning)
-            // 只有签名/续签 Seal 本身才要求先确认运行中签名者；普通 App 不涉及 Seal 身份，
-            // 不能因为读不到 Seal 的真实证书就禁止普通 App 的证书轮换。
-            sealSignerConfirmed = isSeal == false
+            sealSignerConfirmed = false
         }
 
         // ⚠️ **不再「预判性轮换」—— 改成 SideStore 的「先创建」顺序**（2026-09-19，对照上游后改）。
@@ -2131,25 +2185,10 @@ actor ApplePortalSigningService {
                 remoteSerialNumbers: certificates.map(\.serialNumber),
                 reuseStatusBySerial: reuseStatusBySerial,
                 runningSealSerialNumbers: sealActualSignerSerials
-            )
-            // 🔴 **必须允许撤到「运行中 Seal」那一张**（2026-09-26，构建 47 真机回归）。
-            //
-            // 构建 47 一度在这里加了「剔除运行中 Seal 的证书」的闸门，结果是**免费账号彻底死锁**：
-            // 免费团队只有一个活动槽位，而 Seal 自己的证书在覆盖安装后必然丢失本机私钥
-            // ⇒ 它往往是唯一候选 ⇒ 被剔除 ⇒ 抛回 `SEAL-CERT-204b`（3022 名额满）
-            // ⇒ **签任何 App、续签任何 App 全部失败**（真机实测：`SEAL-CERT-204b …code=3022`
-            //   连报，LiveContainer / 微信 / Seal 自身三条路径被同一道闸门拦死，用户「啥也干不了」）。
-            //
-            // 安全网不是「不撤」，而是**三条**（缺一条都不行）：
-            // ① `SigningCertificateMaterialPolicy.rotationRank` 把 Seal 的证书**排到最后**
-            //    （`isRunningSealCertificate ⇒ 3`）⇒ 只有别无选择时才轮到它；
-            // ② `rotateCertificatesAndCreateIdentity` 撤销前**必须**先发 warning 说明后果；
-            // ③ 撤销之后由 `resignAppsAffectedByCertificateRotation(includeSeal: true)`
-            //    在本事务末尾以新证书重签并重装 Seal 恢复。
-            // ⇒ 变砖的真凶是**自替换安装失败**（构建 38 / 46 的 `SEAL-SELF-109`），
-            //   不是撤销本身；而「不撤」的代价是链路整体不可用 ✗。
-            //
-            // ⚠️ 上游 SideStore 的 `CertificateProvisioningFlow` 也**从不把自己排除在候选之外**。
+            ).filter(\.permitsDirectRotation)
+            // 这里只能核实当前运行包。其他实例或缺少私钥的证书交由协调器核对设备引用，
+            // 无法证明无人使用时保留证书，沿用用户确认入口。
+            guard !candidates.isEmpty else { throw failure }
             return try await rotateCertificatesAndCreateIdentity(
                 candidates: candidates,
                 sealSignerConfirmed: sealSignerConfirmed,
@@ -2312,6 +2351,16 @@ actor ApplePortalSigningService {
         deviceName: String,
         persistSigningMaterial: @escaping @Sendable (AccountSecret, String) async throws -> Void
     ) async throws -> SigningIdentity {
+        try Task.checkCancellation()
+        let round = RenewalCertificateRound.current
+        if let round, await round.beginCreation(team: team.identifier) == false {
+            throw Self.failure(
+                title: "请重新核对签名证书",
+                reason: "请稍后在「我的」中检查签名证书，再续签未完成的应用。",
+                recovery: "检查签名证书",
+                code: "SEAL-CERT-241"
+            )
+        }
         let requested: ALTCertificate
         do {
             // ⚠️ **证书创建也必须过 `withSessionRecovery`**（2026-09-17 补）。
@@ -2337,6 +2386,9 @@ actor ApplePortalSigningService {
             requested = created
         } catch {
             if let failure = CertificateRequestFailurePolicy.requestFailure(error: error) {
+                if failure.code == "SEAL-CERT-204b" {
+                    await round?.rejectedCreation(team: team.identifier)
+                }
                 try? await logStore?.append(
                     category: .signing, level: .error,
                     message: "SEAL-CERT-204b 底层诊断：\(CertificateRequestFailurePolicy.diagnostic(for: error))",
@@ -4142,17 +4194,24 @@ actor ApplePortalSigningService {
         }
         // 更新 Seal 时沿用运行包的默认钥匙串组。描述文件中的 Team.* 是
         // 授权模板，不能直接作为更新包的默认组，否则旧账号凭据不可见。
-        let mainAppKeychainAccessGroups: [String]? = {
-            guard preserveRunningSealKeychainGroup,
-                  Bundle.main.bundleIdentifier == mainBundleID,
-                  let executableURL = Bundle.main.executableURL,
-                  let identity = AppBundleSigningIdentityReader()
-                    .readSignedAccessIdentity(executableURL: executableURL),
-                  identity.applicationIdentifier == "\(team.identifier).\(mainBundleID)" else {
-                return nil
+        var mainAppKeychainAccessGroups: [String]?
+        if preserveRunningSealKeychainGroup {
+            do {
+                guard let main = try? AppBundleSigningIdentityReader().readMainTarget(bundleURL: Bundle.main.bundleURL),
+                      let access = main.signedAccessIdentity else { throw SelfAccessMismatch.running }
+                guard main.teamIdentifier == team.identifier else { throw SelfAccessMismatch.team }
+                guard main.bundleIdentifier == mainBundleID else { throw SelfAccessMismatch.bundle }
+                guard let data = materials.first(where: { $0.bundleID == mainBundleID })?.data else {
+                    throw SelfAccessMismatch.profile
+                }
+                mainAppKeychainAccessGroups = try await authorizedSealGroups(
+                    access, data: data, team: main.teamIdentifier, bundle: mainBundleID
+                )
+            } catch let mismatch as SelfAccessMismatch {
+                await diagnostic("Seal 重签前检查未通过：\(mismatch.rawValue)", level: .error)
+                throw mismatch.failure
             }
-            return identity.keychainAccessGroups ?? [identity.applicationIdentifier]
-        }()
+        }
 
         // 防御性校验：签名前确认主描述文件确实授权了当前证书。若证书已在 Apple 侧被
         // 轮换/吊销，这里用明确的序列号对照报错，避免落到 Rork 的模糊报错。

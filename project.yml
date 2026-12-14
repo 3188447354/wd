@@ -56,6 +56,10 @@ targets:
         excludes:
           - "Resources/Anisette/*.so"
           - "Resources/SealCellularInstallDNS.mobileconfig"
+          - "Resources/RenewalShortcuts"
+      - path: Seal/Resources/RenewalShortcuts
+        type: folder
+        buildPhase: resources
       # 与 Live Activity 扩展共享的属性定义。放在 `Shared/` 而不是 `Seal/` 下，
       # 是为了将来启用扩展时两个 target 都能引用同一个文件、且扩展不必用 `../` 跨出仓库根。
       - path: Seal/Resources/SealCellularInstallDNS.mobileconfig

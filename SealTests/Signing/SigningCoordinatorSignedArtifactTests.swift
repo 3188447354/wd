@@ -5,6 +5,82 @@ import ZIPFoundation
 
 struct SigningCoordinatorSignedArtifactTests {
     @Test
+    func selfOTARequiresNewProcessAndMatchingSignedArtifact() throws {
+        let marker = SealInstalledAppMarker.artifactPrefix + UUID().uuidString
+        let target = SignedTargetIdentity(
+            kind: .mainApp, bundleIdentifier: "com.example.demo", teamIdentifier: "TEAM000001",
+            applicationIdentifier: "TEAM000001.com.example.demo", profileUUID: UUID().uuidString,
+            profileExpirationDate: .distantFuture, signerSerialNumber: "00AB",
+            signerCertificateSHA256: "abcdef", status: .complete
+        )
+        let identity = InstalledIdentity(bundleURL: URL(fileURLWithPath: "/Demo.app"), version: "1.0",
+                                         buildNumber: "1", targets: [target], readErrors: [])
+        var entry = InstallRecoveryJournalEntry(
+            attemptID: UUID(), appRecordID: UUID(), replacesInstalledRecordID: nil,
+            bundleIdentifier: target.bundleIdentifier, relatedBundleIdentifiers: [target.bundleIdentifier],
+            expectedVersion: "1.0", expectedBuildNumber: "1", teamIdentifier: target.teamIdentifier,
+            markerVersion: 2, artifactMarker: marker, canReconcileFromInventory: true, pendingSnapshot: nil,
+            expiryDate: .distantFuture, wasInstalledBeforeAttempt: true, startedAt: Date()
+        )
+        #expect(!entry.confirmsRunningSeal(identity, marker: marker))
+        entry.selfOTASubmitter = InstallRecoveryJournalEntry.processToken
+        #expect(!entry.confirmsRunningSeal(identity, marker: marker))
+        entry.selfOTASubmitter = UUID()
+        let reopened = try JSONDecoder().decode(InstallRecoveryJournalEntry.self, from: JSONEncoder().encode(entry))
+        #expect(reopened.confirmsRunningSeal(identity, marker: marker))
+        #expect(!reopened.confirmsRunningSeal(identity, marker: nil))
+        #expect(!reopened.confirmsRunningSeal(identity, marker: marker + "0"))
+        let previous = InstalledIdentity(bundleURL: identity.bundleURL, version: "0.9",
+                                         buildNumber: "1", targets: [target], readErrors: [])
+        #expect(!reopened.confirmsRunningSeal(previous, marker: marker))
+        entry.phase = .prepared
+        #expect(!entry.confirmsRunningSeal(identity, marker: marker))
+    }
+
+    @Test
+    func selfOTAWithoutMarkerRequiresVersionChangeAndMatchingSigningIdentity() {
+        let target = SignedTargetIdentity(
+            kind: .mainApp, bundleIdentifier: "com.example.demo", teamIdentifier: "TEAM000001",
+            applicationIdentifier: "TEAM000001.com.example.demo", profileUUID: UUID().uuidString,
+            profileExpirationDate: .distantFuture, signerSerialNumber: "00AB",
+            signerCertificateSHA256: "abcdef", status: .complete
+        )
+        let identity = InstalledIdentity(bundleURL: URL(fileURLWithPath: "/Demo.app"), version: "1.0",
+                                         buildNumber: "1", targets: [target], readErrors: [])
+        func receipt(team: String, serial: String, profile: String, changed: Bool) -> InstallRecoveryJournalEntry {
+            let snapshot = PendingSignedSnapshot(
+                expiryDate: nil, provisioningProfileUUID: profile, provisioningProfileName: nil,
+                provisioningProfileCreationDate: nil, provisioningProfileExpirationDate: nil,
+                certificateSerialNumber: serial, signingTargets: [], extensionSnapshots: []
+            )
+            return InstallRecoveryJournalEntry(
+                attemptID: UUID(), appRecordID: UUID(), replacesInstalledRecordID: nil,
+                bundleIdentifier: target.bundleIdentifier, relatedBundleIdentifiers: [target.bundleIdentifier],
+                expectedVersion: "1.0", expectedBuildNumber: "1", teamIdentifier: team, markerVersion: 2,
+                selfOTASubmitter: UUID(), canConfirmVersionFromInventory: changed, canReconcileFromInventory: changed,
+                pendingSnapshot: snapshot, expiryDate: nil, wasInstalledBeforeAttempt: true, startedAt: Date()
+            )
+        }
+        let team = target.teamIdentifier
+        let profile = target.profileUUID
+        #expect(receipt(team: team, serial: "ab", profile: profile, changed: true).confirmsRunningSeal(identity, marker: nil))
+        #expect(!receipt(team: team, serial: "ab", profile: profile, changed: false).confirmsRunningSeal(identity, marker: nil))
+        #expect(!receipt(team: team, serial: "bc", profile: profile, changed: true).confirmsRunningSeal(identity, marker: nil))
+        #expect(!receipt(team: team, serial: "ab", profile: UUID().uuidString, changed: true).confirmsRunningSeal(identity, marker: nil))
+        #expect(!receipt(team: "TEAM000002", serial: "ab", profile: profile, changed: true).confirmsRunningSeal(identity, marker: nil))
+    }
+
+    @Test
+    func oldSnapshotsRemainInstallableWithoutInheritingANewRenewal() throws {
+        let old = Data(#"{"signingTargets":[],"extensionSnapshots":[]}"#.utf8)
+        var snapshot = try JSONDecoder().decode(PendingSignedSnapshot.self, from: old)
+        #expect(snapshot.renewalRoundID == nil)
+        snapshot.renewalRoundID = UUID()
+        let encoded = try JSONEncoder().encode(snapshot)
+        #expect(try JSONDecoder().decode(PendingSignedSnapshot.self, from: encoded) == snapshot)
+    }
+
+    @Test
     func recoveryClaimsOnlyOneSubmissionAndStopsAfterCancellation() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "SealInstall-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -28,6 +104,11 @@ struct SigningCoordinatorSignedArtifactTests {
         let outcomes = try await (firstClaim, secondClaim)
         #expect(outcomes.0 != outcomes.1)
         #expect(try await reopened.removeUnconfirmedOrphan(saved) == false)
+
+        var extra = retry
+        extra.submissionIndex = 2
+        let restarted = InstallRecoveryJournalStore(fileURL: url)
+        #expect(try await restarted.beginRetry(extra, after: retry) == false)
 
         try await reopened.stopAutomaticRecovery(attemptID: saved.attemptID)
         let cancelled = try #require(try await reopened.entries().first)

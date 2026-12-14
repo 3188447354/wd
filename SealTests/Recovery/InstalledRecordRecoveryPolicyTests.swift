@@ -871,8 +871,10 @@ struct InstalledRecordRecoveryPolicyTests {
     }
 
     @Test
-    func recoveredRecordWithoutSourceMarkerDropsOldGuessedAccountOrCertificateCategory() {
-        var record = InstalledRecordRecoveryPolicy.makeRecord(from: makeDraft(), accountID: UUID())
+    func recoveredRecordWithoutSourceMarkerDropsOldGuessedAccountOrCertificateCategory() throws {
+        var record = try #require(InstalledRecordRecoveryPolicy.makeRecord(
+            from: makeDraft(), installedOnDevice: true, accountID: UUID()
+        ))
         record.capabilityValidationStatus = "使用导入的描述文件"
         InstalledRecordRecoveryPolicy.restoreSigningSource(
             on: &record, bundleIdentifier: "org.example.no-signing-source-marker", accounts: []
@@ -898,5 +900,29 @@ struct InstalledRecordRecoveryPolicyTests {
     private func makeTemporaryFileURL() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("seal-tombstone-test-\(UUID().uuidString).json")
+    }
+}
+
+struct RecoveredProfileDateTests {
+    @Test func exactInstalledProfileWinsOverExpiredEmbeddedProfile() {
+        let now = Date()
+        func sample(_ delta: Double, team: String = "TEST", serial: String = "00AA", id: String = "org.example.app",
+                    device: String = "demo") -> DeviceProvisioningProfileSummary {
+            let date = now.addingTimeInterval(delta)
+            let binding = ProvisioningProfileBinding(bundleIdentifier: id, profileUUID: UUID().uuidString,
+                profileName: nil, teamIdentifier: team, creationDate: now.addingTimeInterval(-100),
+                expirationDate: date, certificateSerialNumbers: [serial], deviceIdentifiers: [device], entitlements: [:])
+            return DeviceProvisioningProfileSummary(bundleIdentifier: id, teamIdentifier: team, uuid: binding.profileUUID,
+                name: nil, creationDate: binding.creationDate, expirationDate: date, binding: binding)
+        }
+        func pick(_ profiles: [DeviceProvisioningProfileSummary]) -> ProvisioningProfileBinding? {
+            InstalledRecordRecoveryPolicy.currentAppleIDProfile(profiles: profiles, bundleIdentifier: "org.example.app",
+                team: "TEST", serial: "AA", deviceIDs: ["demo"], now: now)
+        }
+        let invalid = [sample(-1), sample(300, team: "OTHER"), sample(400, serial: "BB"),
+                       sample(500, id: "*"), sample(600, device: "other")]
+        #expect(pick(invalid) == nil)
+        let current = sample(200)
+        #expect(pick(invalid + [current, sample(100)]) == current.binding)
     }
 }

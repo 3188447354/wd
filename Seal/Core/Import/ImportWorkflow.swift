@@ -97,7 +97,10 @@ actor ImportWorkflow {
                 isSelfUpdate: versionCheck.bindsSealUpdate(
                     explicit: isSelfUpdate, certificateImport: certificateImport
                 ),
-                selfUpdateTargetRecordID: selfUpdateTarget?.id
+                selfUpdateTargetRecordID: selfUpdateTarget?.id,
+                offersSealCopy: versionCheck.offersSealCopy(
+                    explicitUpdate: isSelfUpdate, certificateImport: certificateImport
+                )
             )
             state = .awaitingConfirmation(draft)
         } catch is CancellationError {

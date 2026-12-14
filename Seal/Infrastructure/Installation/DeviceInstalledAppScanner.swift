@@ -149,14 +149,32 @@ enum InstalledAppInventoryOperationLease {
 /// 查询类调用用 `BlockingCall.bounded`；设备会话租约在原生调用真正结束前不会释放。
 struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
     private let operationCoordinator: OperationCoordinator?
+    private let pairingStore: PairingStore?
     private let logStore: SealLogStore?
 
     init(
         operationCoordinator: OperationCoordinator? = nil,
+        pairingStore: PairingStore? = nil,
         logStore: SealLogStore? = nil
     ) {
         self.operationCoordinator = operationCoordinator
+        self.pairingStore = pairingStore
         self.logStore = logStore
+    }
+
+    /// 在取得租约后检查，避免等待期间刚好换了配对文件。本地清单和图标不依赖此通道。
+    private func beginPairedScan(
+        kind: OperationCoordinator.Kind = .scanningDeviceInventory,
+        waitForAvailability: Bool = false
+    ) async -> OperationCoordinator.Lease? {
+        guard let lease = await InstalledAppInventoryOperationLease.begin(
+            using: operationCoordinator, kind: kind, waitForAvailability: waitForAvailability
+        ) else { return nil }
+        if let pairingStore, (try? await pairingStore.current())?.isPaired != true {
+            await InstalledAppInventoryOperationLease.end(lease, using: operationCoordinator)
+            return nil
+        }
+        return lease
     }
 
     func scanProfileSummaries() async -> [DeviceProvisioningProfileSummary]? {
@@ -241,7 +259,7 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
         var icons = await InstalledAppScanner().scanIconData(for: normalizedBundleIdentifiers)
         let missing = normalizedBundleIdentifiers.subtracting(icons.keys).sorted()
         guard !missing.isEmpty, Minimuxer.isRemotePairing,
-              let lease = await InstalledAppInventoryOperationLease.begin(using: operationCoordinator) else {
+              let lease = await beginPairedScan() else {
             return icons
         }
         let coordinator = operationCoordinator
@@ -306,8 +324,7 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
         waitForAvailability: Bool,
         allowConnectionRecovery: Bool = true
     ) async -> [DeviceProvisioningProfileSummary]? {
-        guard let operationLease = await InstalledAppInventoryOperationLease.begin(
-            using: operationCoordinator,
+        guard let operationLease = await beginPairedScan(
             kind: .managingDeviceProfiles,
             waitForAvailability: waitForAvailability
         ) else { return nil }
@@ -377,9 +394,7 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
     }
 
     private func userApplications() async -> [DeviceInstalledApplicationSummary]? {
-        guard let operationLease = await InstalledAppInventoryOperationLease.begin(
-            using: operationCoordinator
-        ) else { return nil }
+        guard let operationLease = await beginPairedScan() else { return nil }
         let probeID: UUID
         switch await InstalledAppRefreshProbeGate.inventory.begin() {
         case .ready(let id):

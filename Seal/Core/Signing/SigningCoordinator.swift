@@ -176,7 +176,8 @@ actor SigningCoordinator {
             BatchRefreshResult(
                 total: items.count, succeeded: items.filter { $0.outcome == .succeeded }.count,
                 failed: items.filter { $0.outcome == .failed }.count,
-                needsAction: items.filter { $0.outcome == .needsAction }.count, awaitingConfirmation: 0
+                needsAction: items.filter { $0.outcome == .needsAction }.count,
+                awaitingConfirmation: items.filter { $0.outcome == .awaitingConfirmation }.count
             )
         }
     }
@@ -240,7 +241,8 @@ actor SigningCoordinator {
         var verifiedSecrets: [UUID: AccountSecret] = [:]
         for app in apps {
             let started = ProcessInfo.processInfo.systemUptime
-            var retryDelay = 0
+            let retryStart = ContinuousClock.now
+            var failures = 0
             while true {
                 try Task.checkCancellation()
                 do {
@@ -248,14 +250,16 @@ actor SigningCoordinator {
                         items.append(item)
                         await logPreparedCellularProfile(item, roundToken: token)
                     } else {
-                        reinstalls.append(try await prepareCellularReinstall(app, device: device, startedAt: startedAt))
+                        reinstalls.append(try await prepareCellularReinstall(app, device: device, token: token))
                     }
                     break
                 } catch {
                     try Task.checkCancellation()
-                    if Self.isCellularPreparationTransportFailure(error), await Self.canContinueCurrentRound() {
-                        retryDelay = min(retryDelay + 2, 10)
-                        try await Task.sleep(for: .seconds(retryDelay))
+                    failures += 1
+                    if Self.isCellularPreparationTransportFailure(error),
+                       RenewalExecutionPolicy.mayRetry(failures: failures, elapsed: retryStart.duration(to: .now)),
+                       await Self.canContinueCurrentRound() {
+                        try await Task.sleep(for: .seconds(min(failures, 5) * 2))
                         continue
                     }
                     firstFailure = firstFailure ?? error
@@ -302,40 +306,48 @@ actor SigningCoordinator {
         guard device.caseInsensitiveCompare(batch.deviceIdentifier) == .orderedSame else {
             throw Self.cellularRenewalFailure("配对设备已变更，无法写入这批描述文件。")
         }
-        while let item = batch.items.first {
-            let shouldReadBack = batch.writingAppID == item.app.id
-            batch.writingAppID = item.app.id
-            try saveLegacyCellularBatch(batch)
-            let attemptStarted = ProcessInfo.processInfo.systemUptime
-            do {
-                try Task.checkCancellation()
-                let app = try await writeCellularProfile(
-                    item, checkPreviousWrite: shouldReadBack, stagedCellular: true
-                )
-                batch.settled.append(.init(app: app, outcome: .succeeded,
-                    duration: ProcessInfo.processInfo.systemUptime - attemptStarted, failure: nil))
-            } catch {
-                try Task.checkCancellation()
-                if DeviceChannelTransientPolicy.isTransientChannelFailure(error) { throw error }
-                batch.settled.append(.init(app: item.app, outcome: .failed,
-                    duration: ProcessInfo.processInfo.systemUptime - attemptStarted,
-                    failure: (error as? ImportFailure) ?? Self.cellularRenewalFailure(error.localizedDescription)))
-                try? await logStore?.append(category: .renewal, level: .error, message: "蜂窝续签写入失败：\(item.app.displayName) · \(ErrorDiagnosticFormatter.diagnostic(for: error))")
+        while !batch.items.isEmpty || batch.reinstalls?.isEmpty == false {
+            try Task.checkCancellation()
+            // Both queues are prepared in ordinary-app-first order.
+            if RenewalExecutionPolicy.shouldInstallFirst(
+                hasOrdinaryProfile: batch.items.first?.app.isSeal == false,
+                hasOrdinaryReinstall: batch.reinstalls?.first?.app.isSeal == false,
+                hasAnyProfile: !batch.items.isEmpty
+            ), let item = batch.reinstalls?.first {
+                batch.writingAppID = item.app.id
+                try saveLegacyCellularBatch(batch)
+                if batch.settled.contains(where: { $0.outcome == .awaitingConfirmation }) {
+                    batch.settled.append(.init(app: item.app, outcome: .needsAction, duration: 0,
+                        failure: Self.cellularRenewalFailure("上一项安装尚待确认，本项已保留签名包。")))
+                } else {
+                    let result = try await applyCellularReinstall(item)
+                    batch.settled.append(result)
+                }
+                batch.reinstalls?.removeFirst()
+            } else if let item = batch.items.first {
+                let shouldReadBack = batch.writingAppID == item.app.id
+                batch.writingAppID = item.app.id
+                try saveLegacyCellularBatch(batch)
+                let attemptStarted = ProcessInfo.processInfo.systemUptime
+                do {
+                    try Task.checkCancellation()
+                    let app = try await writeCellularProfile(
+                        item, checkPreviousWrite: shouldReadBack, stagedCellular: true
+                    )
+                    batch.settled.append(.init(app: app, outcome: .succeeded,
+                        duration: ProcessInfo.processInfo.systemUptime - attemptStarted, failure: nil))
+                } catch {
+                    try Task.checkCancellation()
+                    if DeviceChannelTransientPolicy.isTransientChannelFailure(error) { throw error }
+                    batch.settled.append(.init(app: item.app, outcome: .failed,
+                        duration: ProcessInfo.processInfo.systemUptime - attemptStarted,
+                        failure: (error as? ImportFailure) ?? Self.cellularRenewalFailure(error.localizedDescription)))
+                    try? await logStore?.append(category: .renewal, level: .error, message: "蜂窝续签写入失败：\(item.app.displayName) · \(ErrorDiagnosticFormatter.diagnostic(for: error))")
+                }
+                batch.items.removeFirst()
             }
-            batch.items.removeFirst()
             batch.writingAppID = nil
             if batch.items.isEmpty && batch.reinstalls?.isEmpty != false { batch.completedAt = Date() }
-            try saveLegacyCellularBatch(batch)
-        }
-        while let item = batch.reinstalls?.first {
-            try Task.checkCancellation()
-            batch.writingAppID = item.app.id
-            try saveLegacyCellularBatch(batch)
-            let result = try await applyCellularReinstall(item)
-            batch.settled.append(result)
-            batch.reinstalls?.removeFirst()
-            batch.writingAppID = nil
-            if batch.reinstalls?.isEmpty == true { batch.completedAt = Date() }
             try saveLegacyCellularBatch(batch)
         }
         return CellularRenewalResult(startedAt: batch.startedAt, completedAt: batch.completedAt, items: batch.settled)
@@ -358,6 +370,7 @@ actor SigningCoordinator {
         var writingAppID: UUID? = nil
         var needsCellularRestoration: Bool? = nil
         var flushPreparedBeforeMoreOnlineWork: Bool? = nil
+        var preparationFailures: CellularPreparationFailures? = nil
         var attemptToken: String? = nil
         var completedAt: Date? = nil
         var reinstalls: [PreparedCellularReinstall]? = nil
@@ -366,11 +379,14 @@ actor SigningCoordinator {
 
         var readyCount: Int { prepared.count + (reinstalls?.count ?? 0) }
 
+        var hasOrdinaryReady: Bool {
+            prepared.contains(where: { !$0.app.isSeal }) || reinstalls?.contains(where: { !$0.app.isSeal }) == true
+        }
+
         var phase: String {
             CellularRenewalPhasePolicy.phase(
                 hasPending: !pending.isEmpty, readyCount: readyCount,
-                hasOrdinaryReady: prepared.contains(where: { !$0.app.isSeal })
-                    || reinstalls?.contains(where: { !$0.app.isSeal }) == true,
+                hasOrdinaryReady: hasOrdinaryReady,
                 needsRestoration: needsCellularRestoration == true,
                 flushPrepared: flushPreparedBeforeMoreOnlineWork == true
             )
@@ -389,11 +405,19 @@ actor SigningCoordinator {
         cellularMutationInFlight = true
     }
 
-    private var cellularJournalURL: URL {
+    private nonisolated static var cellularJournalURL: URL {
         URL.applicationSupportDirectory.appending(path: "Seal/CellularRenewal.json")
     }
 
-    func beginStagedCellularRenewal() async throws -> String {
+    // A cold-start shortcut must still restore the network it switched off,
+    // even before the view model and the signing services have loaded.
+    nonisolated static func savedCellularRestorationToken() -> String? {
+        guard let data = try? Data(contentsOf: cellularJournalURL),
+              let header = try? JSONDecoder().decode(CellularRestorationRecord.self, from: data) else { return nil }
+        return header.restorationToken
+    }
+
+    func beginStagedCellularRenewal(appIDs: [UUID]? = nil) async throws -> String {
         try await acquireCellularMutation()
         defer { cellularMutationInFlight = false }
         guard let device = await installChannel.storedDeviceIdentifier(), !device.isEmpty else {
@@ -403,9 +427,7 @@ actor SigningCoordinator {
             throw Self.cellularRenewalFailure("请先恢复上次续签关闭的蜂窝数据。")
         }
         let previousToken = (try? readCellularJournal(allowExpired: true))?.activeToken
-        let apps = try await appStore.fetchAll()
-            .filter { RefreshPlanner.isCandidate($0) }
-            .sorted { !$0.isSeal && $1.isSeal }
+        let apps = RefreshPlanner.cellularCandidates(try await appStore.fetchAll(), appIDs: appIDs)
         guard !apps.isEmpty else { throw Self.cellularRenewalFailure("没有可续签的应用。") }
         let journal = CellularRenewalJournal(
             token: UUID().uuidString, startedAt: Date(), device: device, pending: apps
@@ -432,9 +454,7 @@ actor SigningCoordinator {
     }
 
     func stagedCellularRestorationToken() -> String? {
-        guard let journal = try? readCellularJournal(allowExpired: true),
-              journal.needsCellularRestoration == true else { return nil }
-        return journal.activeToken
+        Self.savedCellularRestorationToken()
     }
 
     func stagedCellularResultRoundID(token: String) throws -> UUID {
@@ -463,6 +483,7 @@ actor SigningCoordinator {
         }
         if journal.phase == "prepare" {
             await ShortcutRenewalActivity.update(token, detail: "正在获取描述文件", total: total)
+            let preparationStart = ProcessInfo.processInfo.systemUptime
             var apps = Array(journal.pending.prefix(2))
             if let seal = journal.pending.first(where: { $0.isSeal }),
                !apps.contains(where: { $0.id == seal.id }) {
@@ -506,10 +527,16 @@ actor SigningCoordinator {
             try Task.checkCancellation()
             var unresolved: [AppRecord] = []
             var transportFailure: Error?
+            var failures = journal.preparationFailures ?? CellularPreparationFailures()
             for (index, prepared, item, secret, deferredError) in results {
                 if let deferredError {
-                    unresolved.append(apps[index])
-                    transportFailure = transportFailure ?? deferredError
+                    let app = apps[index]
+                    if failures.shouldDefer(app.id) {
+                        unresolved.append(app)
+                        transportFailure = transportFailure ?? deferredError
+                    } else {
+                        journal.results.append(cellularFailedItem(app, started: preparationStart, error: deferredError))
+                    }
                 } else if let prepared {
                     journal.prepared.append(prepared)
                     await logPreparedCellularProfile(prepared, roundToken: journal.activeToken)
@@ -523,11 +550,11 @@ actor SigningCoordinator {
                     let app = apps[index]
                     let started = ProcessInfo.processInfo.systemUptime
                     do {
-                        let reinstall = try await prepareCellularReinstall(app, device: device, startedAt: journal.startedAt)
+                        let reinstall = try await prepareCellularReinstall(app, device: device, token: journal.token)
                         journal.reinstalls = (journal.reinstalls ?? []) + [reinstall]
                     } catch {
                         try Task.checkCancellation()
-                        if Self.isCellularPreparationTransportFailure(error) {
+                        if Self.isCellularPreparationTransportFailure(error), failures.shouldDefer(app.id) {
                             unresolved.append(app)
                             transportFailure = transportFailure ?? error
                         } else {
@@ -536,6 +563,7 @@ actor SigningCoordinator {
                     }
                 }
             }
+            journal.preparationFailures = failures
             let preparedIDs = Set(apps.map(\.id))
             journal.pending.removeAll { preparedIDs.contains($0.id) }
             journal.pending.append(contentsOf: unresolved)
@@ -543,21 +571,32 @@ actor SigningCoordinator {
             journal.prepared = journal.prepared.filter { !$0.app.isSeal }
                 + journal.prepared.filter { $0.app.isSeal }
             journal.lastChannelFailure = transportFailure.map { _ in "暂时无法连接 Apple 服务" }
-            if transportFailure != nil && (!journal.prepared.isEmpty || journal.reinstalls?.contains(where: { !$0.app.isSeal }) == true) {
-                journal.flushPreparedBeforeMoreOnlineWork = true
-            }
+            journal.flushPreparedBeforeMoreOnlineWork = transportFailure != nil && journal.hasOrdinaryReady
             try saveCellularJournal(journal)
-            if let transportFailure, journal.flushPreparedBeforeMoreOnlineWork != true { throw transportFailure }
+            // Only back off when the whole slice stalled. New items and partial
+            // results must continue even when an earlier account is unreachable.
+            if let transportFailure, journal.phase == "prepare",
+               unresolved.count == apps.count, journal.pending.count == unresolved.count {
+                throw transportFailure
+            }
             return
         }
-        if journal.prepared.isEmpty, let item = journal.reinstalls?.first(where: { !$0.app.isSeal })
-            ?? (journal.pending.isEmpty ? journal.reinstalls?.first : nil) {
+        let ordinaryReinstall = journal.reinstalls?.first(where: { !$0.app.isSeal })
+        if RenewalExecutionPolicy.shouldInstallFirst(
+            hasOrdinaryProfile: journal.prepared.contains(where: { !$0.app.isSeal }),
+            hasOrdinaryReinstall: ordinaryReinstall != nil, hasAnyProfile: !journal.prepared.isEmpty
+        ), let item = ordinaryReinstall ?? (journal.pending.isEmpty ? journal.reinstalls?.first : nil) {
             await ShortcutRenewalActivity.update(token, detail: "正在安装并核验 \(item.app.displayName)", total: total)
             journal.writingAppID = item.app.id
             try saveCellularJournal(journal)
             let result: CellularRenewalItem
             do {
-                result = try await applyCellularReinstall(item)
+                if journal.results.contains(where: { $0.outcome == .awaitingConfirmation }) {
+                    result = .init(app: item.app, outcome: .needsAction, duration: 0,
+                        failure: Self.cellularRenewalFailure("上一项安装尚待确认，本项已保留签名包。"))
+                } else {
+                    result = try await applyCellularReinstall(item)
+                }
             } catch {
                 try Task.checkCancellation()
                 journal.lastChannelFailure = (error as? ImportFailure)?.reason ?? error.localizedDescription
@@ -658,6 +697,7 @@ actor SigningCoordinator {
     }
 
     private func confirmedNewerCellularProfiles(_ current: AppRecord, replacing item: PreparedRenewalProfile) async throws -> Bool {
+        try await validatePreparedSealProfile(item, current: current)
         guard let previousExpiry = item.app.expiryDate, let currentExpiry = current.expiryDate,
               currentExpiry > max(previousExpiry, Date()),
               let main = current.signingTargets.first(where: { $0.bundleIdentifier == item.profile.mappedMainBundleID })
@@ -708,20 +748,20 @@ actor SigningCoordinator {
         let journal = try readCellularJournal(token: token)
         let remaining = journal.pending.count + journal.readyCount
         guard remaining > 0 else { return nil }
-        let succeeded = journal.results.filter { $0.outcome == .succeeded }.count
+        let report = CellularRenewalResult(startedAt: journal.startedAt, completedAt: nil, items: journal.results)
         let reason = journal.lastChannelFailure ?? "本轮续签已暂停"
-        return "\(reason)。已核验 \(succeeded) 个，还有 \(remaining) 个待处理。重新运行将申请新一轮描述文件。"
+        return "\(reason)。\(report.counts.shortcutSummary)另有 \(remaining) 个未完成。重新运行将申请新一轮描述文件。"
     }
 
     func acknowledgeStagedCellularRenewal(token: String) throws {
         _ = try finishStagedCellularRenewal(token: token)
-        try FileManager.default.removeItem(at: cellularJournalURL)
+        try FileManager.default.removeItem(at: Self.cellularJournalURL)
         cellularVerifiedSecrets.removeAll()
     }
 
     private func readCellularJournal(token: String? = nil, allowExpired: Bool = false) throws -> CellularRenewalJournal {
         let journal = try JSONDecoder().decode(
-            CellularRenewalJournal.self, from: Data(contentsOf: cellularJournalURL)
+            CellularRenewalJournal.self, from: Data(contentsOf: Self.cellularJournalURL)
         )
         guard (token == nil || token == journal.activeToken),
               allowExpired || Date().timeIntervalSince(journal.startedAt) < 48 * 60 * 60 else {
@@ -733,7 +773,7 @@ actor SigningCoordinator {
     private func saveCellularJournal(_ journal: CellularRenewalJournal, replacingPreviousRound: Bool = false) throws {
         var journal = journal
         if journal.phase == "done", journal.completedAt == nil { journal.completedAt = Date() }
-        try writeCellularJournal(journal, at: cellularJournalURL,
+        try writeCellularJournal(journal, at: Self.cellularJournalURL,
             identity: .init(token: journal.token, attemptToken: journal.attemptToken),
             replacingPreviousRound: replacingPreviousRound)
     }
@@ -833,6 +873,7 @@ actor SigningCoordinator {
             throw Self.cellularRenewalFailure(RefreshPlanner.reason(for: resolution, hasAddedAccounts: !accounts.isEmpty))
         }
         guard let account = accounts.first(where: { $0.id == accountID }),
+           !app.isSealUpdateCandidate,
            !app.needsIPAImport || ProfileOnlyRenewalPolicy.hasPersistedTargetsForRenewal(app),
            let target = app.mappedBundleIdentifier,
            let serial = ProfileOnlyRenewalPolicy.effectiveCertificateSerialNumber(app: app, liveIdentity: live),
@@ -842,6 +883,18 @@ actor SigningCoordinator {
              targetBundleIdentifier: target, selectedCertificateSerialNumber: serial,
              forceResign: true, installAfterSigning: true
            ) else { return nil }
+
+        // Don't request a profile that the write phase cannot verify.
+        if app.isSeal, live == nil {
+            throw Self.cellularRenewalFailure("请在「已安装」中单独续签 Seal。")
+        }
+        // Both versions of the cellular shortcut and batch prefetch use this path.
+        // nil sends this item to full signing, never to profile injection.
+        if app.isSeal, try await requiresSealBootstrap(app, live: live, accounts: accounts) {
+            try? await logStore?.append(category: .renewal,
+                message: "Seal 首次本机接管：跳过描述文件预取，转完整重签并安装。")
+            return nil
+        }
 
         try Task.checkCancellation()
         do {
@@ -871,8 +924,9 @@ actor SigningCoordinator {
         }
     }
 
-    private func prepareCellularReinstall(_ app: AppRecord, device: String, startedAt: Date) async throws -> PreparedCellularReinstall {
-        guard let current = try await appStore.fetchAll().first(where: { $0.id == app.id }),
+    private func prepareCellularReinstall(_ app: AppRecord, device: String, token: String) async throws -> PreparedCellularReinstall {
+        guard let roundID = UUID(uuidString: token),
+              let current = try await appStore.fetchAll().first(where: { $0.id == app.id }),
               current.belongsInInstalledList, current.mappedBundleIdentifier == app.mappedBundleIdentifier,
               let bundleID = current.mappedBundleIdentifier,
               let previousExpiry = current.effectiveSigningExpirationDate else {
@@ -881,7 +935,7 @@ actor SigningCoordinator {
         let signedApp: AppRecord
         if let snapshot = current.pendingSignedSnapshot,
            snapshot.networkRoute == .cellular, let identity = snapshot.identity,
-           identity.signedAt >= startedAt, identity.bundleIdentifier == bundleID,
+           snapshot.renewalRoundID == roundID, identity.bundleIdentifier == bundleID,
            identity.deviceIdentifier?.caseInsensitiveCompare(device) == .orderedSame,
            snapshot.expiryDate.map({ $0 > max(previousExpiry, Date()) }) == true,
            current.hasSignedArtifact,
@@ -907,10 +961,12 @@ actor SigningCoordinator {
                 appID: current.id, accountID: accountID, requestedBundleIdentifier: bundleID,
                 installAfterSigning: false, forceResign: true, requiresFullReinstall: true,
                 deferredSigningDeviceIdentifier: device, signingNetworkRoute: .cellular,
-                progress: { _ in }, allowsSealCertificateRecovery: false, stagesCellularReinstall: true
+                progress: { _ in }, allowsSealCertificateRecovery: false, stagesCellularReinstall: true,
+                renewalRoundID: roundID
             )
         }
         guard let hash = signedApp.signedIPASHA256, let snapshot = signedApp.pendingSignedSnapshot,
+              snapshot.renewalRoundID == roundID,
               let profileUUID = snapshot.provisioningProfileUUID,
               let expiry = snapshot.expiryDate, expiry > max(previousExpiry, Date()) else {
             throw Self.cellularRenewalFailure("新签名包的有效期没有延长，无法完成续签。")
@@ -953,8 +1009,15 @@ actor SigningCoordinator {
             }
             return success(installed)
         } catch let failure as ImportFailure where MinimuxerInstallChannel.isWaitingForInstallResult(failure) {
-            if item.app.isSeal { throw Self.cellularRenewalFailure("Seal 覆盖安装等待确认。请打开 Seal 核对安装结果，再重新发起续签。") }
-            throw failure
+            let latest = try await appStore.fetchAll().first(where: { $0.id == item.app.id })
+            guard let latest, latest.signedIPASHA256 == item.artifactSHA256 else { throw failure }
+            if !latest.isSeal, latest.signedArtifactStatus == .installed, latest.pendingSignedSnapshot == nil,
+               latest.provisioningProfileUUID?.caseInsensitiveCompare(item.profileUUID) == .orderedSame {
+                return success(latest)
+            }
+            guard latest.isSeal || latest.pendingSignedSnapshot?.installAttemptID != nil else { throw failure }
+            return .init(app: latest, outcome: .awaitingConfirmation,
+                         duration: ProcessInfo.processInfo.systemUptime - started, failure: failure)
         } catch {
             try Task.checkCancellation()
             if DeviceChannelTransientPolicy.isTransientChannelFailure(error) || (error as? ImportFailure)?.code == "SEAL-OP-001" {
@@ -992,6 +1055,25 @@ actor SigningCoordinator {
         )
     }
 
+    // A restored batch may predate a self-update, account change or Keychain change.
+    private func validatePreparedSealProfile(_ item: PreparedRenewalProfile, current: AppRecord) async throws {
+        guard current.isSeal || item.app.isSeal else { return }
+        let live = await liveProfileOnlyIdentity(for: current)
+        guard current.isSeal, item.app.isSeal, !current.usesImportedSigningCertificate,
+              !current.isSealUpdateCandidate,
+              let live, live.teamIdentifier.caseInsensitiveCompare(item.profile.teamID) == .orderedSame,
+              SelfSigningBootstrapPolicy.matchesPreparedSigner(
+                  current: live.certificateSerialNumber, prepared: item.profile.certificateSerialNumber
+              ) else {
+            throw Self.cellularRenewalFailure("Seal 签名身份已变化，请在「已安装」中重新续签 Seal。")
+        }
+        let accounts = try await accountRepository.fetchAll()
+        if try await requiresSealBootstrap(current, live: live, accounts: accounts) {
+            throw Self.cellularRenewalFailure("请在「已安装」中单独续签 Seal，完成首次本机签名。")
+        }
+        try Task.checkCancellation()
+    }
+
     private func writeCellularProfile(
         _ item: PreparedRenewalProfile, checkPreviousWrite: Bool = false, stagedCellular: Bool = false,
         defersTransportRetry: Bool = false
@@ -1001,6 +1083,7 @@ actor SigningCoordinator {
               current.mappedBundleIdentifier == item.app.mappedBundleIdentifier else {
             throw Self.cellularRenewalFailure("应用签名状态已变化，请重新准备。")
         }
+        try await validatePreparedSealProfile(item, current: current)
         let targets = current.signingTargets.map(\.bundleIdentifier)
         let bindings = item.profile.resolvedBindings(forBundleIdentifiers: targets)
         let expectedTargets = [item.profile.mappedMainBundleID] + item.app.extensions.compactMap(\.mappedBundleIdentifier)
@@ -1164,10 +1247,9 @@ actor SigningCoordinator {
         let liveIdentity = await renewalPolicy.liveIdentity(for: app)
         if let liveIdentity {
             guard let knownAccounts = try? await accountRepository.fetchAll() else { return false }
-            let signerHasLocalPrivateKey = await hasLocalPrivateKey(
-                for: liveIdentity.certificateSerialNumber,
-                accounts: knownAccounts
-            )
+            guard let signerHasLocalPrivateKey = try? await hasLocalPrivateKey(
+                for: liveIdentity.certificateSerialNumber, accounts: knownAccounts
+            ) else { return false }
             if SelfSigningBootstrapPolicy.requiresFullResign(
                 isSeal: true,
                 signerSerialNumber: liveIdentity.certificateSerialNumber,
@@ -1175,6 +1257,9 @@ actor SigningCoordinator {
             ) {
                 return false
             }
+        } else {
+            // A recorded serial alone cannot predict a safe parallel self-renewal.
+            return false
         }
         // 已安装签名证书必须可确认；Seal 只有在本机已有匹配私钥后才可走 profile-only。
         guard ProfileOnlyRenewalPolicy.effectiveCertificateSerialNumber(
@@ -1289,7 +1374,8 @@ actor SigningCoordinator {
         onWorkUnits: @escaping @Sendable (SigningWorkUnits) async -> Void = { _ in },
         isCertificateRecoveryRun: Bool = false,
         allowsSealCertificateRecovery: Bool = true,
-        stagesCellularReinstall: Bool = false
+        stagesCellularReinstall: Bool = false,
+        renewalRoundID: UUID = UUID()
     ) async throws -> AppRecord {
         let signingOperationStart = ContinuousClock.now
         try? await logStore?.append(
@@ -1308,10 +1394,28 @@ actor SigningCoordinator {
             )
         }
         if installAfterSigning { app = try await recoverUnsubmittedInstall(app) }
+        let renewingInstalledApp = forceResign && installAfterSigning && app.belongsInInstalledList
+            && !app.isSealUpdateCandidate
+        let mayUsePending = RenewalExecutionPolicy.mayUseArtifact(
+            renewing: renewingInstalledApp, roundID: renewalRoundID,
+            artifactRoundID: app.pendingSignedSnapshot?.renewalRoundID,
+            previousExpiry: app.effectiveSigningExpirationDate,
+            artifactExpiry: app.pendingSignedSnapshot?.expiryDate
+        )
         if installAfterSigning, Self.mayHavePendingNativeInstall(app) {
-            if let settled = try await checkExistingNativeInstall(app) { return settled }
-            if let current = try await appStore.fetchAll().first(where: { $0.id == appID }) {
+            if let settled = try await checkExistingNativeInstall(app, mayResubmit: mayUsePending) {
+                if mayUsePending { return settled }
+                // A late result belongs to the previous transaction. Renew the
+                // verified installation against its new committed baseline.
+                app = settled
+            } else {
+                guard let current = try await fetchRecordForSigning(appID: appID, diagnosticCode: "SEAL-SIGN-404") else {
+                    throw Self.renewalIdentityChanged
+                }
                 app = current
+                guard app.pendingSignedSnapshot?.installAttemptID == nil else {
+                    throw MinimuxerInstallChannel.installReplyUnavailableFailure
+                }
             }
         }
         if app.isSeal == false,
@@ -1618,25 +1722,14 @@ actor SigningCoordinator {
                 )
             }
             if useProfileOnlyRenewal, app.isSeal,
-               let liveProfileOnlyIdentity {
-                let signerHasLocalPrivateKey = await hasLocalPrivateKey(
-                    for: liveProfileOnlyIdentity.certificateSerialNumber,
-                    accounts: knownAccounts,
-                    preferredAccountID: accountID,
-                    preferredSecret: secret
+               try await requiresSealBootstrap(app, live: liveProfileOnlyIdentity, accounts: knownAccounts,
+                                           preferredAccountID: accountID, preferredSecret: secret) {
+                useProfileOnlyRenewal = false
+                try? await logStore?.append(
+                    category: .renewal,
+                    level: .info,
+                    message: "首次本机接管：当前 Seal 签名者没有本机私钥，本次完整重签以生成本机证书。"
                 )
-                if SelfSigningBootstrapPolicy.requiresFullResign(
-                    isSeal: true,
-                    signerSerialNumber: liveProfileOnlyIdentity.certificateSerialNumber,
-                    signerHasLocalPrivateKey: signerHasLocalPrivateKey
-                ) {
-                    useProfileOnlyRenewal = false
-                    try? await logStore?.append(
-                        category: .renewal,
-                        level: .info,
-                        message: "首次本机接管：当前 Seal 签名者没有本机私钥，本次完整重签以生成本机证书。"
-                    )
-                }
             }
             // The channel was verified above; injection still handles connection
             // loss and verifies every fresh profile by reading it back.
@@ -1662,7 +1755,7 @@ actor SigningCoordinator {
                     useProfileOnlyRenewal ? .profileOnly : .fullResign
                 )
             }
-            if installAfterSigning, (!forceResign || app.pendingSignedSnapshot?.identity != nil),
+            if installAfterSigning, mayUsePending, (!forceResign || app.pendingSignedSnapshot?.identity != nil),
                (!isInstalledRenewal || allowsFullReinstall), !requiresFullReinstall,
                MemoryLimitPreference.cachedArtifactMatchesPreference(for: app),
                let cachedInstall = try await installCachedSignedIPAIfPossible(
@@ -1771,117 +1864,149 @@ actor SigningCoordinator {
             }
             let requiresExpirationExtension = stagesCellularReinstall
                 || (isInstalledRenewal && !app.isSealUpdateCandidate && !requiresFullReinstall)
-            let portalResult: PortalSigningResult
-            do {
-                portalResult = try await portal.sign(
-                    app: app,
-                    account: account,
-                    secret: secret,
-                    deviceIdentifier: deviceIdentifier,
-                    originalIPAURL: originalURL,
-                    workspaceRoot: workspaceRoot,
-                    targetBundleIdentifier: targetBundleIdentifier,
-                    preferredIconData: preferredIconData,
-                    selectedCertificateSerialNumber: signSelectedSerial,
-                    profileBaseline: profileBaseline,
-                    requiresExpirationExtension: requiresExpirationExtension,
-                    allowsCertificateRotation: !stagesCellularReinstall,
-                    installedEntitlementsForFallback: installedEntitlementsForFallback,
-                    persistSigningMaterial: { updatedSecret, serialNumber in
-                        try await self.persistNewSigningMaterial(
-                            updatedSecret,
-                            serialNumber: serialNumber,
-                            accountID: accountID,
-                            originalSecret: originalSecret,
-                            originalAccount: originalAccount
-                        )
-                    },
-                    persistRevokedSigningMaterial: { updatedSecret, revokedSerials in
-                        await certificateRotationState.record(revokedSerials)
-                        try await self.recordCertificateRevocations(
-                            revokedSerials,
-                            accountID: accountID
-                        )
-                        try await self.persistRevokedSigningMaterial(
-                            updatedSecret,
-                            revokedSerials: revokedSerials,
-                            accountID: accountID
-                        )
-                    },
-                    progress: { stage in
-                        await progress(SigningStageUpdate(stage: stage, subject: signingSubject))
-                    },
-                    onWorkUnits: onWorkUnits
-                )
-            } catch let failure as ImportFailure where Self.isOrphanCertificateBlocking(failure) {
-                if stagesCellularReinstall, (try? await installChannel.isReady()) != true { throw failure }
-                // 覆盖安装后 keychain 清空：远端仍存在的证书对本机永远不可用
-                // 证书名额已满 → 尝试自动清理非本机证书腾出名额。
-                // 只清理已核验无引用的孤儿；受保护的签名身份保持不变。
-                // 清理后重读 keychain、不带失效选中序列号重签。
-                let cleanupOutcome = try await autoCleanOrphanCertificatesIfPossible(
-                    account: account,
-                    secret: secret
-                )
-                guard cleanupOutcome == .cleaned,
-                      let refreshedSecret = try await keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier) else {
-                    if case .blockedByInUseKeylessCerts(let appNames, let deviceOnlyCount) = cleanupOutcome {
-                        if policy(for: app).allowsRevocationPrompt == false {
-                            // 自动清理回退不弹通用候选列表；Seal 自签失败有独立入口，
-                            // 会定位当前 Seal 证书，并由恢复页的主按钮触发撤销。
-                            throw failure
-                        }
-                        throw Self.inUseKeylessCertificatesFailure(
-                            appNames: appNames,
-                            deviceOnlyCount: deviceOnlyCount
-                        )
-                    }
-                    throw failure
+            let portalResult: PortalSigningResult = try await SigningMaterialQueue.shared.withAccess(accountID) {
+                guard let latest = try await self.keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier) else {
+                    throw CredentialRecoveryPolicy.unavailableKeyFailure(operation: .sign)
                 }
-                // 原绑定已随清理撤销，重试必须不带选中序列号，走「复用剩余证书或新建」。
-                let cleanupRetryWorkspaceRoot = workspaceRoot.appending(
-                    path: "OrphanCleanupRetry-\(UUID().uuidString)"
-                )
-                portalResult = try await portal.sign(
-                    app: app,
-                    account: account,
-                    secret: refreshedSecret,
-                    deviceIdentifier: deviceIdentifier,
-                    originalIPAURL: originalURL,
-                    workspaceRoot: cleanupRetryWorkspaceRoot,
-                    targetBundleIdentifier: targetBundleIdentifier,
-                    preferredIconData: preferredIconData,
-                    selectedCertificateSerialNumber: nil,
-                    profileBaseline: profileBaseline,
-                    requiresExpirationExtension: requiresExpirationExtension,
-                    allowsCertificateRotation: !stagesCellularReinstall,
-                    installedEntitlementsForFallback: installedEntitlementsForFallback,
-                    persistSigningMaterial: { updatedSecret, serialNumber in
-                        try await self.persistNewSigningMaterial(
-                            updatedSecret,
-                            serialNumber: serialNumber,
-                            accountID: accountID,
-                            originalSecret: originalSecret,
-                            originalAccount: originalAccount
-                        )
-                    },
-                    persistRevokedSigningMaterial: { updatedSecret, revokedSerials in
-                        await certificateRotationState.record(revokedSerials)
-                        try await self.recordCertificateRevocations(
-                            revokedSerials,
-                            accountID: accountID
-                        )
-                        try await self.persistRevokedSigningMaterial(
-                            updatedSecret,
-                            revokedSerials: revokedSerials,
-                            accountID: accountID
-                        )
-                    },
-                    progress: { stage in
-                        await progress(SigningStageUpdate(stage: stage, subject: signingSubject))
-                    },
-                    onWorkUnits: onWorkUnits
-                )
+                let currentSecret = secret.preservingSigningMaterial(from: latest)
+                // 多份 Seal 可能共用同一个签名者。此时一律先核对全部引用。
+                let installedRecords = try? await self.appStore.fetchAll()
+                let hasOtherSeal = installedRecords?.contains {
+                    $0.belongsInInstalledList && $0.isStandaloneSealCopy
+                } ?? true
+                let portalResult: PortalSigningResult
+                do {
+                    portalResult = try await self.portal.sign(
+                        app: app,
+                        account: account,
+                        secret: currentSecret,
+                        deviceIdentifier: deviceIdentifier,
+                        originalIPAURL: originalURL,
+                        workspaceRoot: workspaceRoot,
+                        targetBundleIdentifier: targetBundleIdentifier,
+                        preferredIconData: preferredIconData,
+                        selectedCertificateSerialNumber: signSelectedSerial,
+                        profileBaseline: profileBaseline,
+                        requiresExpirationExtension: requiresExpirationExtension,
+                        allowsCertificateRotation: !stagesCellularReinstall && !hasOtherSeal,
+                        installedEntitlementsForFallback: installedEntitlementsForFallback,
+                        persistSigningMaterial: { updatedSecret, serialNumber in
+                            try await self.persistNewSigningMaterial(
+                                updatedSecret,
+                                serialNumber: serialNumber,
+                                accountID: accountID,
+                                originalSecret: originalSecret,
+                                originalAccount: originalAccount
+                            )
+                        },
+                        persistRevokedSigningMaterial: { updatedSecret, revokedSerials in
+                            await certificateRotationState.record(revokedSerials)
+                            try await self.recordCertificateRevocations(
+                                revokedSerials,
+                                accountID: accountID
+                            )
+                            try await self.persistRevokedSigningMaterial(
+                                updatedSecret,
+                                revokedSerials: revokedSerials,
+                                accountID: accountID
+                            )
+                        },
+                        progress: { stage in
+                            await progress(SigningStageUpdate(stage: stage, subject: signingSubject))
+                        },
+                        onWorkUnits: onWorkUnits
+                    )
+                } catch let failure as ImportFailure where Self.isOrphanCertificateBlocking(failure) {
+                    if stagesCellularReinstall, (try? await installChannel.isReady()) != true { throw failure }
+                    // 同一账号可能刚完成证书写入。先复查钥匙串和 Apple 清单，再决定是否需要清理。
+                    try Task.checkCancellation()
+                    guard let refreshed = try await self.keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier) else {
+                        throw failure
+                    }
+                    await self.portal.invalidateCertificatesCache(forTeamIdentifier: account.teamID)
+                    let cleanupOutcome = try await self.autoCleanOrphanCertificatesIfPossible(
+                        account: account,
+                        secret: refreshed
+                    )
+                    guard cleanupOutcome == .cleaned || cleanupOutcome == .reusable,
+                          let refreshedSecret = try await self.keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier) else {
+                        if case .blockedByInUseKeylessCerts(let appNames, let deviceOnlyCount) = cleanupOutcome {
+                            if policy(for: app).allowsRevocationPrompt == false {
+                                // 自动清理回退不弹通用候选列表；Seal 自签失败有独立入口，
+                                // 会定位当前 Seal 证书，并由恢复页的主按钮触发撤销。
+                                throw failure
+                            }
+                            throw Self.inUseKeylessCertificatesFailure(
+                                appNames: appNames,
+                                deviceOnlyCount: deviceOnlyCount
+                            )
+                        }
+                        throw failure
+                    }
+                    // 原绑定已随清理撤销，重试必须不带选中序列号，走「复用剩余证书或新建」。
+                    let cleanupRetryWorkspaceRoot = workspaceRoot.appending(
+                        path: "OrphanCleanupRetry-\(UUID().uuidString)"
+                    )
+                    portalResult = try await self.portal.sign(
+                        app: app,
+                        account: account,
+                        secret: refreshedSecret,
+                        deviceIdentifier: deviceIdentifier,
+                        originalIPAURL: originalURL,
+                        workspaceRoot: cleanupRetryWorkspaceRoot,
+                        targetBundleIdentifier: targetBundleIdentifier,
+                        preferredIconData: preferredIconData,
+                        selectedCertificateSerialNumber: nil,
+                        profileBaseline: profileBaseline,
+                        requiresExpirationExtension: requiresExpirationExtension,
+                        allowsCertificateRotation: false,
+                        installedEntitlementsForFallback: installedEntitlementsForFallback,
+                        persistSigningMaterial: { updatedSecret, serialNumber in
+                            try await self.persistNewSigningMaterial(
+                                updatedSecret,
+                                serialNumber: serialNumber,
+                                accountID: accountID,
+                                originalSecret: originalSecret,
+                                originalAccount: originalAccount
+                            )
+                        },
+                        persistRevokedSigningMaterial: { updatedSecret, revokedSerials in
+                            await certificateRotationState.record(revokedSerials)
+                            try await self.recordCertificateRevocations(
+                                revokedSerials,
+                                accountID: accountID
+                            )
+                            try await self.persistRevokedSigningMaterial(
+                                updatedSecret,
+                                revokedSerials: revokedSerials,
+                                accountID: accountID
+                            )
+                        },
+                        progress: { stage in
+                            await progress(SigningStageUpdate(stage: stage, subject: signingSubject))
+                        },
+                        onWorkUnits: onWorkUnits
+                    )
+                }
+
+                // 历史 P12 被复用时也要持久化当前绑定；只保存新建路径会留下旧绑定。
+                let persistedSecret = try await self.keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier)
+                if persistedSecret != portalResult.updatedSecret {
+                    try await self.persistNewSigningMaterial(
+                        portalResult.updatedSecret,
+                        serialNumber: portalResult.certificateSerialNumber,
+                        accountID: accountID,
+                        originalSecret: persistedSecret ?? originalSecret,
+                        originalAccount: account
+                    )
+                }
+                account.certificateSerialNumber = portalResult.certificateSerialNumber
+                account.selectedCertificateSerialNumber = portalResult.certificateSerialNumber
+                account.status = .verified
+                account.verificationFailureReason = nil
+                account.lastVerifiedAt = Date()
+                try await self.accountRepository.save(account)
+                return portalResult
             }
 
             let signedOutput = portalResult.signedIPAURL
@@ -1904,23 +2029,6 @@ actor SigningCoordinator {
                     : "签名产物插件核验通过：\(signedPluginPaths.joined(separator: "、"))"
             )
 
-            // 历史 P12 被复用时也要持久化当前绑定；只保存新建路径会留下旧绑定。
-            let persistedSecret = try await keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier)
-            if persistedSecret != portalResult.updatedSecret {
-                try await persistNewSigningMaterial(
-                    portalResult.updatedSecret,
-                    serialNumber: portalResult.certificateSerialNumber,
-                    accountID: accountID,
-                    originalSecret: persistedSecret ?? originalSecret,
-                    originalAccount: account
-                )
-            }
-            account.certificateSerialNumber = portalResult.certificateSerialNumber
-            account.selectedCertificateSerialNumber = portalResult.certificateSerialNumber
-            account.status = .verified
-            account.verificationFailureReason = nil
-            account.lastVerifiedAt = Date()
-            try await accountRepository.save(account)
             // 新申请证书路径：portal 返回后序列号才最终确定，再回传一次（幂等）。
             await onCertificateResolved(portalResult.certificateSerialNumber)
 
@@ -1953,6 +2061,9 @@ actor SigningCoordinator {
             }
             app.pendingSignedSnapshot?.installedPluginPaths = signedPluginPaths
             app.pendingSignedSnapshot?.networkRoute = signingNetworkRoute
+            if renewingInstalledApp || stagesCellularReinstall {
+                app.pendingSignedSnapshot?.renewalRoundID = renewalRoundID
+            }
             app.signedArtifactStatus = policy(for: app).statusAfterSigning(
                 originalState: originalState
             )
@@ -1999,8 +2110,8 @@ actor SigningCoordinator {
                         code: "SEAL-CELL-SIGN-001"
                     )
                     throw ImportFailure(
-                        title: "已签名·待安装",
-                        reason: "签名包已保存。\(detail)",
+                        title: "请连接设备后继续安装",
+                        reason: detail,
                         recovery: "在待安装列表重试安装。",
                         code: "SEAL-CELL-SIGN-001",
                         condition: .tunnelUnavailable,
@@ -2159,36 +2270,61 @@ actor SigningCoordinator {
         await policy(for: app).liveIdentity(for: app)
     }
 
+    /// Manual cellular renewal needs the foreground signing UI for certificate recovery.
+    /// The signing path checks again before requesting a profile or issuing a certificate.
+    func needsForegroundSealRenewal(_ app: AppRecord) async -> Bool {
+        guard app.isSeal, !app.usesImportedSigningCertificate else { return false }
+        guard let accounts = try? await accountRepository.fetchAll() else { return true }
+        guard let live = await liveProfileOnlyIdentity(for: app) else { return true }
+        return (try? await requiresSealBootstrap(app, live: live, accounts: accounts)) ?? true
+    }
+
+    private func requiresSealBootstrap(
+        _ app: AppRecord, live: LiveProfileOnlyIdentity?, accounts: [AppleAccountRecord],
+        preferredAccountID: UUID? = nil, preferredSecret: AccountSecret? = nil
+    ) async throws -> Bool {
+        guard app.isSeal, !app.usesImportedSigningCertificate,
+              let serial = ProfileOnlyRenewalPolicy.effectiveCertificateSerialNumber(app: app, liveIdentity: live)
+        else { return false }
+        let hasKey = try await hasLocalPrivateKey(
+            for: serial, accounts: accounts, preferredAccountID: preferredAccountID, preferredSecret: preferredSecret
+        )
+        return SelfSigningBootstrapPolicy.requiresFullResign(
+            isSeal: app.isSeal, signerSerialNumber: serial, signerHasLocalPrivateKey: hasKey
+        )
+    }
+
     private func hasLocalPrivateKey(
         for serialNumber: String,
         accounts: [AppleAccountRecord],
         preferredAccountID: UUID? = nil,
         preferredSecret: AccountSecret? = nil
-    ) async -> Bool {
-        var secrets: [AccountSecret] = []
-        if let preferredSecret {
-            secrets.append(preferredSecret)
+    ) async throws -> Bool {
+        func matches(_ secrets: [AccountSecret]) -> Bool {
+            LocalSigningCertificateLookup.hasMatchingPrivateKey(
+                serialNumber: serialNumber, in: secrets
+            ) { secret, serial in
+                SigningCertificateMaterialPolicy.availableCertificate(secret: secret, serialNumber: serial) != nil
+            }
         }
+        if let preferredSecret, matches([preferredSecret]) { return true }
+        var readError: Error?
         for account in accounts {
             if account.id == preferredAccountID, preferredSecret != nil {
                 continue
             }
-            if let secret = try? await keychain.load(accountID: account.id, accountIdentifier: account.accountIdentifier) {
-                secrets.append(secret)
+            do {
+                if let secret = try await keychain.load(accountID: account.id, accountIdentifier: account.accountIdentifier),
+                   matches([secret]) { return true }
+            } catch {
+                readError = error
             }
         }
-        if let unindexedSecrets = try? await keychain.loadAllSecrets() {
-            secrets.append(contentsOf: unindexedSecrets)
-        }
-        return LocalSigningCertificateLookup.hasMatchingPrivateKey(
-            serialNumber: serialNumber,
-            in: secrets
-        ) { secret, serial in
-            SigningCertificateMaterialPolicy.availableCertificate(
-                secret: secret,
-                serialNumber: serial
-            ) != nil
-        }
+        // A failed query cannot establish that a certificate is missing.
+        let unindexedSecrets = try await keychain.loadAllSecrets()
+        if matches(unindexedSecrets) { return true }
+        if let readError { throw readError }
+        return false
     }
 
     private func shouldUseProfileOnlyRenewal(
@@ -2511,6 +2647,7 @@ actor SigningCoordinator {
         // 原子完成（拿锁后先消费，为真则 reset + start 再注入）。
         // R93② 的判据已同步改到查 actor（见 verify-release-safety.py）。
         var attempt = 0
+        let writeStart = ContinuousClock.now
         while true {
             try Task.checkCancellation()
             attempt += 1
@@ -2553,6 +2690,7 @@ actor SigningCoordinator {
                 break
             } catch {
                 guard !defersTransportRetry, DeviceChannelTransientPolicy.isTransientChannelFailure(error),
+                      RenewalExecutionPolicy.mayRetry(failures: attempt, elapsed: writeStart.duration(to: .now)),
                       await Self.canContinueCurrentRound() else { throw error }
                 guard certificateExpirationDate > Date(),
                       result.materials.allSatisfy({ $0.binding.expirationDate > Date() }) else { throw error }
@@ -2639,6 +2777,7 @@ actor SigningCoordinator {
     }
 
     private enum OrphanCleanupOutcome: Equatable {
+        case reusable
         /// 撤掉 ≥1 张孤儿证书，名额已释放，可重试签名。
         case cleaned
         /// 设备端核验或远端清单不可用：无法精准判定，回退原始错误手动处理。
@@ -2887,6 +3026,10 @@ actor SigningCoordinator {
             secret: storedSecret,
             operation: .validateAccount
         )
+        if candidate.isCurrentSealSigner {
+            try await portal.preflightSealTakeover(account: account, secret: secret, selectedSerial: selectedNormalized)
+            try Task.checkCancellation()
+        }
         let certificateService = ApplePortalCertificateService(logStore: logStore, teamCache: portal.teamCache)
         do {
             try await certificateService.revokeCertificate(
@@ -2987,6 +3130,16 @@ actor SigningCoordinator {
             )
         }
 
+        if inventory.certificates.contains(where: { remote in
+            guard let local = SigningCertificateMaterialPolicy.availableCertificate(
+                secret: secret, serialNumber: remote.serialNumber
+            ) else { return false }
+            return SigningCertificateMaterialPolicy.reuseStatus(local) == .reusable
+        }) {
+            try? await logStore?.append(category: .signing, message: "复查发现可用签名证书，保留已有证书并重试签名")
+            return .reusable
+        }
+
         guard let apps = try? await appStore.fetchAll() else { return .unavailable }
         // Seal 自保护：前置清理绝不碰 Seal 的真实签名证书，哪怕本机已无私钥。
         // 撤了 Seal 下次启动直接「不再可用」，变砖。
@@ -3032,37 +3185,29 @@ actor SigningCoordinator {
         }
 
         let certificateService = ApplePortalCertificateService(logStore: logStore, teamCache: portal.teamCache)
-        var revokedSerials: [String] = []
-        for certificate in plan.revocable {
-            try Task.checkCancellation()
-            if (try? await certificateService.revokeCertificate(
+        // 一次只释放一张，撤销结果未知时不能继续尝试下一张。
+        guard let certificate = plan.revocable.first(where: {
+            CertificateCleanupPolicy.isIOSDevelopmentCertificate(name: $0.certificateName)
+        }) else { return .noCandidates }
+        try Task.checkCancellation()
+        do {
+            try await certificateService.revokeCertificate(
                 serialNumber: certificate.serialNumber,
                 account: account,
                 secret: secret
-            )) != nil {
-                try await recordCertificateRevocations(
-                    [certificate.serialNumber],
-                    accountID: account.id
-                )
-                revokedSerials.append(certificate.serialNumber)
-            }
-        }
-        guard revokedSerials.isEmpty == false else {
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
             try? await logStore?.append(
-                category: .signing,
-                level: .error,
-                message: "证书自动清理失败：\(plan.revocable.count) 张候选全部撤销失败"
+                category: .signing, level: .error,
+                message: "未确认空闲证书撤销结果，停止自动清理"
             )
             return .revokeFailed
         }
-
-        // 绑定还在但本机已无私钥 → 永远不可用，清掉让重试走「无绑定 → 复用剩余或新建」。
+        try await recordCertificateRevocations([certificate.serialNumber], accountID: account.id)
         await clearUnusableCertificateBinding(account: account, secret: secret)
-
-        try? await logStore?.append(
-            category: .signing,
-            message: "证书自动清理完成：撤销 \(revokedSerials.count)/\(plan.revocable.count) 张非本机证书（末尾 \(revokedSerials.map { "…" + SigningCertificateSelectionPolicy.normalizedSerialNumber($0).suffix(6) }.joined(separator: "、"))）"
-        )
+        try? await logStore?.append(category: .signing, message: "已释放一个经设备核验无引用的开发证书名额")
         return .cleaned
     }
 
@@ -3139,10 +3284,12 @@ actor SigningCoordinator {
                   runningMain.bundleIdentifier == targetID else {
                 throw ImportedSigningCertificate.failure("更新运行中的 Seal 需要匹配当前签名团队和 Bundle ID。")
             }
-            if let access = runningMain.signedAccessIdentity {
-                runningSealKeychainGroups = access.keychainAccessGroups ?? [access.applicationIdentifier]
-                if runningMain.status == .signerIdentified { runningSealFallbackAccess = access }
+            guard let original = runningMain.signedAccessIdentity,
+                  let access = try? SealKeychainAccessGroup.verifiedAccess(original) else {
+                throw Self.selfReplacementFailure(.candidateAccessChanged)
             }
+            runningSealKeychainGroups = access.orderedGroups
+            runningSealFallbackAccess = access
         }
         let root = try await fileStore.signingWorkspace(appID: appID)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -3192,9 +3339,9 @@ actor SigningCoordinator {
         }
         let now = Date()
         let targetProfiles = targets.map { target in
-            let candidates = available.count == 1 ? available : available.filter {
-                ImportedSigningCertificate.allows($0.binding.bundleIdentifier, bundleID: target.bundleIdentifier)
-            }
+            let candidates = ImportedSigningCertificate.profileCandidates(
+                available, bundleID: target.bundleIdentifier
+            ) { $0.binding.bundleIdentifier }
             let current = candidates.filter { $0.binding.expirationDate > now }
             return (target: target, profiles: current.isEmpty ? candidates : current)
         }
@@ -3432,7 +3579,9 @@ actor SigningCoordinator {
                 let access = SignedAppAccessIdentity(
                     applicationIdentifier: appID, keychainAccessGroups: groups?.isEmpty == false ? groups : nil
                 )
-                guard access.preservesAccess(from: runningSealFallbackAccess) else {
+                if let mismatch = access.mismatch(from: runningSealFallbackAccess) {
+                    try? await logStore?.append(category: .signing, level: .error,
+                        message: "Seal 证书重签后核验未通过：\(mismatch.rawValue)", code: "SEAL-SELF-117")
                     throw Self.selfReplacementFailure(.candidateAccessChanged)
                 }
             }
@@ -3499,18 +3648,13 @@ actor SigningCoordinator {
             entitlementValidationStatus: unmatchedBundleIDs.isEmpty ? "已按 embedded.mobileprovision 校验" : "由 iOS 核验描述文件",
             to: &app
         )
-        app.signedIPASHA256 = hash
-        app.signedIPAFileSize = nil
-        app.signedIPAModificationDate = nil
         app.pendingSignedSnapshot?.installedPluginPaths = plugins
-        app.signedArtifactStatus = policy(for: app).statusAfterSigning(originalState: originalState)
-        app.lastInstallFailureCode = nil
-        app.lastInstallFailureReason = nil
-        app.state = originalState == .installed ? .installed : .signed
+        SignedArtifactSnapshot.stageCertificateIPA(in: &app, sha256: hash, originalState: originalState)
         try await appStore.save(app)
+        identity.rememberPackage(for: appID, sha256: hash)
         try Task.checkCancellation()
         return try await installSignedArtifact(
-            appID: appID,
+            appID: appID, expectedArtifactSHA256: hash,
             onInstallProgress: onInstallProgress, progress: progress
         )
     }
@@ -3550,7 +3694,7 @@ actor SigningCoordinator {
         pauseCellular: (@Sendable () async -> Bool)?
     ) async throws -> OperationNetworkRoute? {
         let cellularOnly: Bool? = if pauseCellular != nil {
-            try? await RequiresCellularRenewalIntent.requiresCellularRenewal()
+            try? await RequiresCellularRenewalIntent.resolveNetwork()
         } else {
             nil
         }
@@ -3601,6 +3745,7 @@ actor SigningCoordinator {
     ) async throws -> String {
         var attempt = initialError == nil ? 0 : 1
         var recoveryError = initialError
+        let retryStart = ContinuousClock.now
         while true {
             try Task.checkCancellation()
             let generation = channelRecoveryGeneration
@@ -3619,11 +3764,13 @@ actor SigningCoordinator {
             } catch {
                 let mayRetry = DeviceChannelTransientPolicy.isTransientChannelFailure(error)
                     || (recoveryError != nil && error is HardTimeout.TimeoutError)
-                guard mayRetry, await Self.canContinueCurrentRound() else { throw error }
+                guard mayRetry,
+                      RenewalExecutionPolicy.mayRetry(failures: attempt + 1, elapsed: retryStart.duration(to: .now)),
+                      await Self.canContinueCurrentRound() else { throw error }
                 // Retain the original reset reason if a shared recovery times out.
                 if !(error is HardTimeout.TimeoutError) { recoveryError = error }
-                attempt = min(attempt + 1, 5)
-                try await Task.sleep(for: .seconds(attempt * 2))
+                attempt += 1
+                try await Task.sleep(for: .seconds(min(attempt, 5) * 2))
             }
         }
     }
@@ -3666,9 +3813,12 @@ actor SigningCoordinator {
         if resumingAttempt == nil { app = try await recoverUnsubmittedInstall(app) }
         if resumingAttempt == nil, Self.mayHavePendingNativeInstall(app) {
             if let settled = try await checkExistingNativeInstall(app) { return settled }
-            if let current = try await appStore.fetchAll().first(where: { $0.id == appID }) {
-                app = current
+            guard let current = try await appStore.fetchAll().first(where: { $0.id == appID }),
+                  current.signedIPASHA256 == app.signedIPASHA256,
+                  current.pendingSignedSnapshot?.installAttemptID == nil else {
+                throw MinimuxerInstallChannel.installReplyUnavailableFailure
             }
+            app = current
         }
         var validationApp = SignedArtifactSnapshot.installationValidationRecord(from: app)
         guard let signedPath = app.signedIPARelativePath,
@@ -3701,11 +3851,9 @@ actor SigningCoordinator {
                 throw SealPublicOTAInstaller.failure("上一次安装已交给 iOS，请先查看主屏幕上的安装结果。")
             }
         }
-        if usesOTA, !requestsSystemInstallationAgain,
-           app.signedArtifactStatus == .awaitingVerification,
-           await SealLocalOTAInstaller.shared.hasSubmitted(
-               bundleID: bundleIdentifier, artifactSHA256: expectedSHA256
-           ) {
+        // The local server's in-memory handoff disappears on relaunch. The
+        // persisted pending state still requires verification or an explicit retry.
+        if usesOTA, SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app, explicitRetry: requestsSystemInstallationAgain) {
             await progress(.init(stage: .verifying, app: app,
                                  detail: SigningStageUpdate.waitingForInstallConfirmation))
             return app
@@ -3854,6 +4002,8 @@ actor SigningCoordinator {
                 teamIdentifier: validationApp.signingTeamID,
                 markerVersion: SealInstalledAppMarker.markerVersion(in: info, for: bundleIdentifier),
                 artifactMarker: artifactMarker,
+                selfOTASubmitter: Bundle.main.bundleIdentifier?.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+                    ? InstallRecoveryJournalEntry.processToken : nil,
                 canConfirmVersionFromInventory: baseline == nil
                     || baseline?.version != version || baseline?.buildNumber != build,
                 canReconcileFromInventory: artifactMarker != nil || baseline == nil
@@ -4606,6 +4756,7 @@ actor SigningCoordinator {
     private func checkExistingNativeInstall(
         _ app: AppRecord,
         automatic: Bool = false,
+        mayResubmit: Bool = true,
         onInstallProgress: @escaping @Sendable (Double) async -> Void = { _ in },
         progress: @escaping @Sendable (SigningStageUpdate) async -> Void = { _ in }
     ) async throws -> AppRecord? {
@@ -4660,6 +4811,8 @@ actor SigningCoordinator {
         let attemptID = entry.attemptID
         if let marker = entry.artifactMarker,
            await installArtifactIsPresent(marker, bundleID: entry.bundleIdentifier) {
+            // Self OTA is settled by AppRecordRecovery against the newly running binary.
+            guard entry.selfOTASubmitter == nil else { throw pending }
             await settleLateInstall(
                 appID: app.id, attemptID: attemptID,
                 bundleIdentifier: entry.bundleIdentifier,
@@ -4699,14 +4852,14 @@ actor SigningCoordinator {
               entry.artifactMarker.map({ !SealInstalledAppMarker.isArtifactDeclared($0) }) ?? true,
               let current = try await appStore.fetchAll().first(where: { $0.id == app.id }),
               current.pendingSignedSnapshot?.installAttemptID == attemptID else { throw pending }
-        if entry.allowsAutomaticRetry {
+        if mayResubmit, entry.canResubmitAutomatically {
             try Task.checkCancellation()
             return try await installSignedArtifact(
                 appID: app.id, resumingAttempt: entry,
                 onInstallProgress: onInstallProgress, progress: progress
             )
         }
-        // An explicit retry can continue after the user previously cancelled automation.
+        // Proven absent or replaced. Retire this attempt before signing a fresh renewal.
         var available = current
         available.pendingSignedSnapshot?.installAttemptID = nil
         available.signedArtifactStatus = .available
@@ -5326,7 +5479,10 @@ actor SigningCoordinator {
         onInstallProgress: @escaping @Sendable (Double) async -> Void,
         progress: @escaping @Sendable (SigningStageUpdate) async -> Void
     ) async throws -> AppRecord? {
-        while true {
+        // Stop waiting after the confirmation grace plus one device probe.
+        // The journal remains authoritative for late device replies.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(InstallRecoveryJournalEntry.confirmationGrace + 30))
+        while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             guard await Self.canContinueCurrentRound() else { return nil }
             guard let current = try await appStore.fetchAll().first(where: { $0.id == appID }) else { return nil }
@@ -5357,6 +5513,7 @@ actor SigningCoordinator {
                 throw error
             }
         }
+        return nil
     }
 
     private func installArtifactIsPresent(_ marker: String, bundleID: String) async -> Bool {
@@ -5906,8 +6063,9 @@ actor SigningCoordinator {
             return ImportFailure(
                 title: "更新包无法保留 Seal 的数据访问",
                 reason: "更新包的应用标识或钥匙串访问组与当前 Seal 不兼容。",
-                recovery: "请用匹配当前应用标识及访问组的描述文件重新签名",
-                code: "SEAL-SELF-117"
+                recovery: "请保留当前 Seal，使用原团队及匹配原访问组的描述文件签名",
+                code: "SEAL-SELF-117",
+                retryDisposition: .manual
             )
         case .candidateChanged:
             return ImportFailure(

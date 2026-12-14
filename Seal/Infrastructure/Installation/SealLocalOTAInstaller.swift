@@ -35,6 +35,7 @@ final class SealLocalOTAInstaller {
         var backgroundTask = UIBackgroundTaskIdentifier.invalid
         var expiry: Task<Void, Never>?
         var submitted = false
+        var detached = false
 
         init(handoff: Handoff, sourceKey: String, bundleID: String, host: SealLoopbackOTAHost, file: URL) {
             self.handoff = handoff
@@ -244,8 +245,8 @@ final class SealLocalOTAInstaller {
         }
         if let cached { return cached }
         throw ImportFailure(
-            title: "已签名，等待联网安装",
-            reason: "\(failureDetail)签名包已保存。",
+            title: "请联网后继续安装",
+            reason: failureDetail,
             recovery: "联网后继续安装",
             code: Self.identityUnavailableCode,
             action: .reinstallFromSignedArtifact
@@ -306,6 +307,7 @@ final class SealLocalOTAInstaller {
             return false
         }
         current.submitted = true
+        current.detached = false
         trace("已提交系统安装链接，等待清单请求：\(current.bundleID)，任务 \(handoff.id)")
         current.expiry?.cancel()
         current.expiry = Task { [weak self] in
@@ -315,6 +317,15 @@ final class SealLocalOTAInstaller {
                 self?.completedTransfers[current.sourceKey] = ProcessInfo.processInfo.systemUptime
                 self?.trace("传输完成：\(current.bundleID)，任务 \(handoff.id)")
                 NotificationCenter.default.post(name: .sealLocalOTADeliveryFinished, object: nil)
+                // 只有本机供包覆盖了完整字节范围才允许交接。不能在打开链接时中断 HTTPS。
+                if SelfInstallAutoBackground.shouldReturnHomeForLocalOTA(
+                    target: current.bundleID, running: Bundle.main.bundleIdentifier,
+                    submitted: current.submitted, delivered: delivered, detached: current.detached
+                ), self?.sessions[handoff.id] === current {
+                    await SelfInstallAutoBackground.returnHomeAfterLocalOTA(logStore: self?.logStore) {
+                        !current.detached && self?.sessions[handoff.id] === current
+                    }
+                }
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
             } else {
                 self?.trace("供包等待结束：\(current.bundleID)，已请求 IPA=\(current.host.servedIPA)，任务 \(handoff.id)", level: .warning)
@@ -328,6 +339,7 @@ final class SealLocalOTAInstaller {
     /// a file iOS is reading, and it must not prevent another app from installing.
     func detach(bundleID: String) {
         for session in sessions.values where session.bundleID == bundleID {
+            session.detached = true
             trace("用户结束前台等待，供包独立收尾：\(bundleID)，任务 \(session.handoff.id)")
         }
     }

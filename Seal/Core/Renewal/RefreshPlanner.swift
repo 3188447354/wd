@@ -25,12 +25,6 @@ struct RefreshPlanner: Sendable {
                 priority(for: lhs, now: now) < priority(for: rhs, now: now)
             }
             .map { app -> RefreshQueueItem in
-                if app.needsIPAImport, !ProfileOnlyRenewalPolicy.hasPersistedTargetsForRenewal(app) {
-                    return RefreshQueueItem(
-                        appID: app.id, accountID: nil, state: .requiresAction,
-                        requiresActionReason: "请重新导入 \(app.displayName) 的原始 IPA。"
-                    )
-                }
                 // 与单项续签、`beginSigning` **共用同一份判据**（`RenewalAccountResolver`）：
                 // 记录里的 `accountID` 可能是**悬空引用**（删过 Apple ID 再重新添加之后），
                 // 旧写法 `app.accountID ?? fallbackAccountID` 会把它原样带进队列 ⇒
@@ -60,8 +54,26 @@ struct RefreshPlanner: Sendable {
             }
     }
 
+    /// nil selects the full eligible queue. An empty or stale selection must never expand.
+    static func cellularCandidates(_ apps: [AppRecord], appIDs: [UUID]?) -> [AppRecord] {
+        let selected = appIDs.map { Set($0) }
+        return apps.filter { (selected?.contains($0.id) ?? true) && isCandidate($0) }
+            .sorted { !$0.isSeal && $1.isSeal }
+    }
+
+    /// Keep mixed batches intact. A single Seal can present certificate recovery in the app.
+    static func soleSealForCellularRenewal(_ apps: [AppRecord], appIDs: [UUID]?) -> AppRecord? {
+        let candidates = cellularCandidates(apps, appIDs: appIDs)
+        guard candidates.count == 1, let only = candidates.first, only.isSeal else { return nil }
+        return only
+    }
+
     static func isCandidate(_ app: AppRecord) -> Bool {
-        app.belongsInInstalledList && !app.usesImportedSigningCertificate && app.isSealManagedRenewalCandidate
+        guard app.belongsInInstalledList, !app.usesImportedSigningCertificate,
+              app.isSealManagedRenewalCandidate else { return false }
+        // 恢复记录可能已有预留路径和完整描述文件，但还没有原包。单项续签另行判断。
+        // Seal 自身由正在运行的应用注册，不要求用户导入自己的 IPA。
+        return app.isSeal || (!app.needsIPAImport && !app.ipaRelativePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     /// `requiresAction` 的原因文案 —— **一种原因一条文案**，都要能直接照着做。

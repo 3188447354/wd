@@ -11,6 +11,7 @@ struct VerifiedDeviceConnection: Equatable, Sendable {
 enum DeviceConnectionLogContext {
     @TaskLocal static var id: String?
     @TaskLocal static var resetSource: String?
+    @TaskLocal static var batchesPairingLogs = false
 }
 
 protocol InstallChannel: Actor {
@@ -128,7 +129,7 @@ extension InstallChannel {
             throw ImportFailure(
                 title: "设备连接失败",
                 reason: "设备通道尚未就绪，本次签名尚未开始，也未申请新的 Apple 签名资源。",
-                recovery: "确认 iPhone 已解锁并完成配对，检查网络连接后重试",
+                recovery: "请检查网络和回环连接后重试",
                 code: "SEAL-INSTALL-706b",
                 condition: .tunnelUnavailable,
                 action: .retry,

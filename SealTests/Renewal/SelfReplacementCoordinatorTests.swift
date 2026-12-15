@@ -393,7 +393,13 @@ struct SelfUpdateAccessTests {
         }
         let candidate = package([appID, shared])
         #expect(candidate.mainAppAccessMismatch(from: running) == .defaultGroup)
-        #expect(candidate.mainAppAccessMismatch(from: running, verifyTemplate: { _ in throw SelfAccessMismatch.running }) == .defaultGroup)
+        #expect(candidate.mainAppAccessMismatch(from: running, verifyTemplate: { _ in throw SelfAccessMismatch.running }) == .running)
+        let failedRead = SelfAccessMismatch.keychain(.read, -50)
+        #expect(candidate.mainAppAccessMismatch(from: running, verifyTemplate: { _ in throw failedRead }) == failedRead)
+        #expect(failedRead.failure.code == "SEAL-SELF-132")
+        #expect(!failedRead.failure.reason.contains("OSStatus"))
+        #expect(failedRead.diagnostic.contains("OSStatus=-50"))
+        #expect(SelfAccessMismatch.defaultGroup.failure.code == "SEAL-SELF-131")
         #expect(candidate.mainAppAccessMismatch(from: running, verifyTemplate: { $0.desktopTemplateReplacement! }) == nil)
         #expect(package([appID]).mainAppAccessMismatch(from: running, verifyTemplate: { $0.desktopTemplateReplacement! }) == .missingGroup)
     }

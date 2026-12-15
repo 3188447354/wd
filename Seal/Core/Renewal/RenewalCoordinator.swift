@@ -537,11 +537,11 @@ actor RenewalCoordinator {
 
         // Prepare Seal's profile alongside ordinary apps, but never run its device
         // write/self replacement until the other items have settled.
-        var selfPreparations: [UUID: Task<SigningCoordinator.PreparedRenewalProfile?, Never>] = [:]
+        var selfPreparations: [UUID: Task<SigningCoordinator.PreparedRenewalProfile?, Error>] = [:]
         for item in serialLastItems {
             guard item.isExecutable, let app = appsByID[item.appID], app.isSeal else { continue }
             selfPreparations[item.appID] = Task { [signingCoordinator] in
-                await signingCoordinator.prepareSealProfileForRenewal(app: app, expectedDeviceIdentifier: batchDeviceIdentifier)
+                try await signingCoordinator.prepareSealProfileForRenewal(app: app, expectedDeviceIdentifier: batchDeviceIdentifier)
             }
         }
         defer { selfPreparations.values.forEach { $0.cancel() } }
@@ -682,7 +682,7 @@ actor RenewalCoordinator {
         appsByID: [UUID: AppRecord],
         batchDeviceIdentifier: String?,
         allowsFullReinstall: Bool,
-        preparedProfileTask: Task<SigningCoordinator.PreparedRenewalProfile?, Never>? = nil,
+        preparedProfileTask: Task<SigningCoordinator.PreparedRenewalProfile?, Error>? = nil,
         progress: @escaping @Sendable (BatchRefreshEvent) async -> Void
     ) async throws -> (outcome: ProcessItemOutcome, roundItem: RenewalRoundItem) {
         guard item.isExecutable,
@@ -740,7 +740,7 @@ actor RenewalCoordinator {
         appsByID: [UUID: AppRecord],
         batchDeviceIdentifier: String?,
         allowsFullReinstall: Bool,
-        preparedProfileTask: Task<SigningCoordinator.PreparedRenewalProfile?, Never>?,
+        preparedProfileTask: Task<SigningCoordinator.PreparedRenewalProfile?, Error>?,
         progress: @escaping @Sendable (BatchRefreshEvent) async -> Void
     ) async throws -> (outcome: ProcessItemOutcome, roundItem: RenewalRoundItem) {
         try Task.checkCancellation()
@@ -828,7 +828,8 @@ actor RenewalCoordinator {
                 try Task.checkCancellation()
                 try await queueStore.markRunning(appID: item.appID)
                 let latestApp = app
-                let preparedProfile = await preparedProfileTask?.value
+                let preparedProfile = try await preparedProfileTask?.value
+                try Task.checkCancellation()
                 try Task.checkCancellation()
                 let updated = try await signingCoordinator.signAndInstall(
                     appID: item.appID,

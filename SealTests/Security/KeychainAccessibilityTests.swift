@@ -130,3 +130,174 @@ struct KeychainAccessibilityTests {
         #expect(missing.localizedDescription.contains("没有这一项"))
     }
 }
+
+/// 仅用合成条目模拟 Security 返回值，不访问测试设备的真实钥匙串。
+struct SelfUpdateKeychainTests {
+    private final class Store {
+        typealias Query = KeychainPasswordItems.Query
+        let template = "TEAM000001.*"
+        var service = SealKeychainServices.accountVault
+        var account = "example"
+        let target = SignedAppAccessIdentity(applicationIdentifier: "TEAM000001.com.example.seal",
+                                             keychainAccessGroups: ["TEAM000001.com.example.seal", "TEAM000001.shared"])
+        var rows: [Query] = []
+        var original = Data([1, 2])
+        var destination: Data?
+        var reads = 0
+        var adds = 0
+        var fail: SelfAccessMismatch.KeychainStep?
+        var alteredAccount = false
+        var corruptWrite = false
+
+        func row(_ group: String, ref: UInt8 = 1) -> Query {
+            [kSecAttrService as String: service, kSecAttrAccount as String: account,
+             kSecAttrAccessGroup as String: group, kSecValuePersistentRef as String: Data([ref]),
+             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        }
+
+        func run() throws {
+            let items = KeychainPasswordItems(copyMatching: { query in
+                if query[kSecMatchLimit as String] as? String == kSecMatchLimitAll as String {
+                    #expect(query[kSecReturnData as String] == nil)
+                    #expect(query[kSecReturnAttributes as String] as? Bool == true)
+                    #expect(query[kSecReturnPersistentRef as String] as? Bool == true)
+                    if self.fail == .inventory { throw KeychainError(status: errSecParam) }
+                    if self.rows.isEmpty { throw KeychainError(status: errSecItemNotFound) }
+                    return self.rows
+                }
+                #expect(query[kSecMatchLimit as String] as? String == kSecMatchLimitOne as String)
+                #expect(query[kSecReturnData as String] as? Bool == true)
+                if let ref = query[kSecValuePersistentRef as String] as? Data {
+                    self.reads += 1
+                    if self.fail == .read { throw KeychainError(status: errSecItemNotFound) }
+                    var item = try #require(self.rows.first { $0[kSecValuePersistentRef as String] as? Data == ref })
+                    if self.alteredAccount { item[kSecAttrAccount as String] = "other" }
+                    item[kSecValueData as String] = self.original
+                    return item
+                }
+                #expect(query[kSecAttrAccessGroup as String] as? String == self.target.applicationIdentifier)
+                if self.fail == .verify { throw KeychainError(status: errSecInteractionNotAllowed) }
+                return try #require(self.destination)
+            }, add: { insert in
+                self.adds += 1
+                #expect(insert[kSecAttrAccessGroup as String] as? String == self.target.applicationIdentifier)
+                #expect(insert[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+                #expect(insert[kSecAttrSynchronizable as String] as? Bool == false)
+                if self.fail == .add { return errSecMissingEntitlement }
+                if self.destination != nil { return errSecDuplicateItem }
+                self.destination = self.corruptWrite ? Data([0]) : insert[kSecValueData as String] as? Data
+                return errSecSuccess
+            })
+            try items.preserve(service: service, template: template, target: target)
+        }
+    }
+
+    @Test
+    func sameAccountInDifferentGroupsIsReadByReference() throws {
+        let store = Store()
+        let original = store.row(store.template)
+        let current = store.row(store.target.applicationIdentifier, ref: 2)
+        let items = KeychainPasswordItems(copyMatching: { query in
+            let ref = try #require(query[kSecValuePersistentRef as String] as? Data)
+            var result = ref == Data([1]) ? original : current
+            result[kSecValueData as String] = ref
+            return result
+        }, add: { _ in
+            Issue.record("读取条目不应触发写入")
+            return errSecParam
+        })
+        let currentValue = try items.read(current)
+        let originalValue = try items.read(original)
+        #expect(currentValue == Data([2]))
+        #expect(originalValue == Data([1]))
+    }
+
+    @Test
+    func onlyCopiesTemplateItemsAndCanRepeat() throws {
+        let store = Store()
+        try store.run()
+        store.rows = [store.row(store.target.applicationIdentifier, ref: 2), store.row("TEAM000001.shared", ref: 3)]
+        try store.run()
+        #expect(store.reads == 0 && store.adds == 0)
+        store.rows.append(store.row(store.template))
+        try store.run()
+        try store.run()
+        #expect(store.reads == 2)
+        #expect(store.destination == store.original)
+    }
+
+    @Test
+    func distinguishesStatusAndRetriesAfterPartialCopy() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        for (step, status) in [(SelfAccessMismatch.KeychainStep.inventory, errSecParam),
+                               (.read, errSecItemNotFound), (.add, errSecMissingEntitlement),
+                               (.verify, errSecInteractionNotAllowed)] {
+            store.fail = step
+            #expect(throws: SelfAccessMismatch.keychain(step, status)) { try store.run() }
+        }
+        #expect(store.destination == store.original)
+        store.fail = nil
+        try store.run()
+        #expect(store.destination == store.original)
+    }
+
+    @Test
+    func rejectsChangedOrProtectedSourcesBeforeAdding() {
+        let store = Store()
+        store.rows = [store.row("TEAM000002.shared")]
+        #expect(throws: SelfAccessMismatch.keychain(.unexpectedGroup)) { try store.run() }
+        store.rows = [store.row(store.template)]
+        store.rows[0][kSecAttrAccessControl as String] = "protected"
+        #expect(throws: SelfAccessMismatch.keychain(.protectedItem)) { try store.run() }
+        store.rows = [store.row(store.template)]
+        store.alteredAccount = true
+        #expect(throws: SelfAccessMismatch.keychain(.read, errSecDecode)) { try store.run() }
+        #expect(store.adds == 0)
+    }
+
+    @Test
+    func missingReferenceOrCorruptWriteDoesNotPass() {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        store.rows[0].removeValue(forKey: kSecValuePersistentRef as String)
+        #expect(throws: SelfAccessMismatch.keychain(.read, errSecDecode)) { try store.run() }
+        #expect(store.reads == 0 && store.adds == 0)
+        store.rows = [store.row(store.template)]
+        store.corruptWrite = true
+        #expect(throws: SelfAccessMismatch.keychain(.verify)) { try store.run() }
+    }
+
+    @Test
+    func onlyAllowsReencodedProvisioningForItsOwnService() throws {
+        let store = Store()
+        store.account = "provisioning"
+        store.service = SealKeychainServices.remoteAnisetteProvisioning
+        store.rows = [store.row(store.template)]
+        store.original = Data(#"{"identifier":"test","adiPB":"fixture"}"#.utf8)
+        store.destination = Data(#"{"adiPB":"fixture","identifier":"test"}"#.utf8)
+        try store.run()
+        store.service = "test.opaque-key"
+        store.rows = [store.row(store.template)]
+        #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
+    }
+
+    @Test
+    func acceptsReencodedAccountButNeverReplacesConflictingPrivateMaterial() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        var account = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                    authToken: "fixture", password: nil, certificateP12BySerial: ["01": Data([4])])
+        store.original = try JSONEncoder().encode(account)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        store.destination = try encoder.encode(account)
+        #expect(store.original != store.destination)
+        try store.run()
+        account.certificateP12BySerial["01"] = Data([5])
+        let newer = try encoder.encode(account)
+        store.destination = newer
+        #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
+        #expect(store.destination == newer)
+    }
+}

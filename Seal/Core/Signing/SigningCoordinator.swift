@@ -838,7 +838,7 @@ actor SigningCoordinator {
     /// Scoped to the caller's current batch. No profile cache survives into a new run.
     func prepareSealProfileForRenewal(
         app: AppRecord, expectedDeviceIdentifier: String?
-    ) async -> PreparedRenewalProfile? {
+    ) async throws -> PreparedRenewalProfile? {
         guard app.isSeal, !app.usesImportedSigningCertificate else { return nil }
         let savedDevice = if let expectedDeviceIdentifier { expectedDeviceIdentifier }
             else { await installChannel.storedDeviceIdentifier() }
@@ -850,6 +850,11 @@ actor SigningCoordinator {
             let prepared = try await prepareStagedCellularApp(app, device: device, verifiedSecrets: &verifiedSecrets)
             try Task.checkCancellation()
             return prepared
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let failure as ImportFailure where ProvisioningProfileBinding.hasExhaustedRenewalRetry(failure) {
+            // The serial write phase must settle this item, not start a second request pair.
+            throw failure
         } catch {
             if !Task.isCancelled {
                 try? await logStore?.append(category: .renewal, level: .info,
@@ -3290,9 +3295,16 @@ actor SigningCoordinator {
                   runningMain.bundleIdentifier == targetID else {
                 throw ImportedSigningCertificate.failure("更新运行中的 Seal 需要匹配当前签名团队和 Bundle ID。")
             }
-            guard let original = runningMain.signedAccessIdentity,
-                  let access = try? SealKeychainAccessGroup.verifiedAccess(original) else {
+            guard let original = runningMain.signedAccessIdentity else {
                 throw Self.selfReplacementFailure(.candidateAccessChanged)
+            }
+            let access: SignedAppAccessIdentity
+            do {
+                access = try SealKeychainAccessGroup.verifiedAccess(original)
+            } catch let mismatch as SelfAccessMismatch {
+                try? await logStore?.append(category: .signing, level: .error,
+                    message: "Seal 证书重签前核验未通过：\(mismatch.diagnostic)", code: mismatch.failure.code)
+                throw mismatch.failure
             }
             runningSealKeychainGroups = access.orderedGroups
             runningSealFallbackAccess = access
@@ -3587,7 +3599,7 @@ actor SigningCoordinator {
                 )
                 if let mismatch = access.mismatch(from: runningSealFallbackAccess) {
                     try? await logStore?.append(category: .signing, level: .error,
-                        message: "Seal 证书重签后核验未通过：\(mismatch.rawValue)", code: "SEAL-SELF-117")
+                        message: "Seal 证书重签后核验未通过：\(mismatch.diagnostic)", code: "SEAL-SELF-117")
                     throw Self.selfReplacementFailure(.candidateAccessChanged)
                 }
             }

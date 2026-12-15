@@ -419,7 +419,8 @@ actor ApplePortalSigningService {
         let task: Task<LegacyBox<ALTAppIDInventory>, Error>
     }
 
-    private static let profileRequestClockTolerance: TimeInterval = 10 * 60
+    private typealias PreviousProfile = ProvisioningProfileBinding.PreviousProfile
+    private var recentRenewalResponses = ProvisioningProfileBinding.RecentResponses()
     private let anisetteProvider: any AnisetteProvider
     private let signingWorkspace: SigningWorkspace
     private let logStore: SealLogStore?
@@ -1003,7 +1004,7 @@ actor ApplePortalSigningService {
                                               bundle: main.bundleIdentifier)
             try Task.checkCancellation()
         } catch let mismatch as SelfAccessMismatch {
-            await diagnostic("撤销前检查未通过，保留当前证书：\(mismatch.rawValue)", level: .error)
+            await diagnostic("撤销前检查未通过，保留当前证书：\(mismatch.diagnostic)", level: .error)
             throw mismatch.failure
         } catch {
             await diagnostic("撤销前未能完成授权核对，保留当前证书", level: .warning)
@@ -1158,7 +1159,9 @@ actor ApplePortalSigningService {
         let profileAnisette = freshAnisette
         session = makeSession(for: secret, anisetteData: profileAnisette)
         await progress(.preparingAppID)
-        let requestedAt = ProvisioningProfileBinding.renewalRequestBoundary(Date())
+        // Each response is checked against its own clock before being added to the batch.
+        let requestedAt = ProvisioningProfileBinding.downloadBoundary(Date())
+        let renewal = RenewalHistory(app: app)
         let recordedGroupsKey = ALTEntitlement.appGroups.rawValue
         // Rebuilding potentials from the original IPA must preserve the installed main
         // app's granted memory entitlement when that fact is available in the record.
@@ -1186,6 +1189,7 @@ actor ApplePortalSigningService {
             do {
                 preparation = try await renewalProvisioningProfiles(
                     targets: targets,
+                    renewal: renewal,
                     mappedMainBundleID: targetBundleIdentifier,
                     team: team,
                     session: session,
@@ -1212,6 +1216,7 @@ actor ApplePortalSigningService {
                     appURL: prepared.appURL,
                     workspace: prepared,
                     recordedSealGroups: recordedSealGroups,
+                    renewal: renewal,
                     team: team,
                     session: session,
                     progress: progress,
@@ -1230,6 +1235,7 @@ actor ApplePortalSigningService {
                 appURL: prepared.appURL,
                 workspace: prepared,
                 recordedSealGroups: recordedSealGroups,
+                renewal: renewal,
                 team: team,
                 session: session,
                 progress: progress,
@@ -1591,6 +1597,8 @@ actor ApplePortalSigningService {
                 workspace: prepared,
                 requestSealWidgetGroup: app.isSeal,
                 requestOptionalFeatures: true,
+                renewal: requiresExpirationExtension
+                    ? RenewalHistory(app: profileBaseline ?? app, fallbackTargets: app.signingTargets) : nil,
                 team: team,
                 session: session,
                 progress: progress,
@@ -1662,9 +1670,8 @@ actor ApplePortalSigningService {
                 requestedEntitlements: profilePreparation.requestedEntitlements,
                 extensionProfileStrategy: profilePreparation.extensionProfileStrategy,
                 independentExtensionBundleIdentifiers: profilePreparation.independentExtensionBundleIdentifiers,
-                requestedAfter: requiresExpirationExtension
-                    ? ProvisioningProfileBinding.renewalRequestBoundary(profileRequestStartedAt)
-                    : profileRequestStartedAt.addingTimeInterval(-Self.profileRequestClockTolerance)
+                fetchedProfiles: profilePreparation.profiles,
+                requestedAfter: ProvisioningProfileBinding.downloadBoundary(profileRequestStartedAt)
             )
             guard let mainBinding = profileBindings[prepared.mappedMainBundleID] else {
                 throw Self.failure(
@@ -2684,6 +2691,7 @@ actor ApplePortalSigningService {
         recordedSealGroups: [String: [String]] = [:],
         requestSealWidgetGroup: Bool = false,
         requestOptionalFeatures: Bool = false,
+        renewal: RenewalHistory? = nil,
         team: ALTTeam,
         session: ALTAppleAPISession,
         progress: @escaping @Sendable (SigningStage) async -> Void,
@@ -3271,7 +3279,11 @@ actor ApplePortalSigningService {
                 let profile = try await fetchProvisioningProfile(
                     for: preparedAppID.appID,
                     team: team,
-                    session: session
+                    session: session,
+                    renewalBaselines: renewal?.baselines(
+                        for: preparedAppID.mapped, mainID: mappedMainBundleID,
+                        targets: expectedBundleIdentifiers, independent: independentExtensionBundleIdentifiers
+                    )
                 )
                 profiles.append(profile)
                 // 真实信号：描述文件也是一份一份取的，分母是 Phase 1 已就绪的个数。
@@ -3331,6 +3343,7 @@ actor ApplePortalSigningService {
     /// 缺少 App ID 时由调用方回落到 IPA 能力解析与标准 App ID 准备流程。
     private func renewalProvisioningProfiles(
         targets: [ProfileOnlyRenewalTarget],
+        renewal: RenewalHistory,
         mappedMainBundleID: String,
         team: ALTTeam,
         session: ALTAppleAPISession,
@@ -3407,16 +3420,22 @@ actor ApplePortalSigningService {
         var profiles: [ALTProvisioningProfile] = []
         for prepared in preparedAppIDs {
             try Task.checkCancellation()
+            let baselines = renewal.baselines(
+                for: prepared.mapped, mainID: mappedMainBundleID,
+                targets: expectedBundleIdentifiers, independent: independentExtensionBundleIdentifiers
+            )
             let profile = try await fetchProvisioningProfile(
                 for: prepared.appID,
                 team: team,
-                session: session
+                session: session,
+                renewalBaselines: baselines
             )
             if let target = targets.first(where: { $0.mappedBundleIdentifier == prepared.mapped }) {
                 profiles.append(try await restoreRenewalAppGroupsIfNeeded(
                     profile: profile, appID: prepared.appID, target: target,
                     team: team, session: session, certificateSerial: appGroupRepair.certificateSerial,
-                    deviceIdentifier: appGroupRepair.deviceIdentifier, requestedAfter: appGroupRepair.requestedAfter
+                    deviceIdentifier: appGroupRepair.deviceIdentifier, requestedAfter: appGroupRepair.requestedAfter,
+                    renewalBaselines: baselines
                 ))
             } else {
                 profiles.append(profile)
@@ -3455,6 +3474,7 @@ actor ApplePortalSigningService {
         certificateSerial: String,
         deviceIdentifier: String,
         requestedAfter: Date,
+        renewalBaselines: [PreviousProfile],
         allowRecordRefresh: Bool = true
     ) async throws -> ALTProvisioningProfile {
         let key = ALTEntitlement.appGroups.rawValue
@@ -3501,12 +3521,12 @@ actor ApplePortalSigningService {
             guard allowRecordRefresh else { return profile }
             // The cached App ID was replaced. Verify the current record's profile before attempting a write.
             let freshProfile = try await fetchProvisioningProfile(
-                for: current, team: team, session: session
+                for: current, team: team, session: session, renewalBaselines: renewalBaselines
             )
             return try await restoreRenewalAppGroupsIfNeeded(
                 profile: freshProfile, appID: current, target: target, team: team, session: session,
                 certificateSerial: certificateSerial, deviceIdentifier: deviceIdentifier,
-                requestedAfter: requestedAfter, allowRecordRefresh: false
+                requestedAfter: requestedAfter, renewalBaselines: renewalBaselines, allowRecordRefresh: false
             )
         }
         let available = try await fetchAppGroups(team: team, session: session)
@@ -3526,7 +3546,7 @@ actor ApplePortalSigningService {
         try await submitAppGroupAssignment(groups, appID: current, team: team, session: session)
         await diagnostic("快续签：已恢复当前团队的 \(expected.count) 个应用组绑定，重新申请描述文件")
         return try await fetchProvisioningProfile(
-            for: current, team: team, session: session
+            for: current, team: team, session: session, renewalBaselines: renewalBaselines
         )
     }
 
@@ -3633,7 +3653,8 @@ actor ApplePortalSigningService {
     private func fetchProvisioningProfile(
         for appID: ALTAppID,
         team: ALTTeam,
-        session: ALTAppleAPISession
+        session: ALTAppleAPISession,
+        renewalBaselines: [PreviousProfile]? = nil
     ) async throws -> ALTProvisioningProfile {
         // Each signing operation requests its own profile. Retry a confirmed stale
         // response once, but never remove a profile while preparing its replacement.
@@ -3641,7 +3662,8 @@ actor ApplePortalSigningService {
             try await requestProvisioningProfile(
                 appID: appID,
                 team: team,
-                session: session
+                session: session,
+                renewalBaselines: renewalBaselines
             )
         }
     }
@@ -3649,10 +3671,10 @@ actor ApplePortalSigningService {
     private func requestProvisioningProfile(
         appID: ALTAppID,
         team: ALTTeam,
-        session: ALTAppleAPISession
+        session: ALTAppleAPISession,
+        renewalBaselines: [PreviousProfile]?
     ) async throws -> ALTProvisioningProfile {
         let requestStartedAt = Date()
-        let requestedAfter = requestStartedAt.addingTimeInterval(-Self.profileRequestClockTolerance)
         let firstBox: LegacyBox<ALTProvisioningProfile> = try await withAppleTimeout(30) {
             try await withCheckedThrowingContinuation {
                 continuation in
@@ -3674,13 +3696,17 @@ actor ApplePortalSigningService {
         do {
             try validateFreshProfile(
                 candidate,
-                requestedAfter: requestedAfter
+                requestStartedAt: requestStartedAt, renewalBaselines: renewalBaselines
             )
             return candidate
-        } catch let failure as ImportFailure where [
-            "SEAL-PROFILE-315", "SEAL-PROFILE-315a", "SEAL-PROFILE-316"
-        ].contains(failure.code) {
-            await diagnostic("描述文件首次结果未通过本轮有效期核验，立即在同一 Apple 会话重新申请一次", level: .warning)
+        } catch let failure as ImportFailure where ProvisioningProfileBinding.canReapply(after: failure) {
+            await diagnostic("描述文件未通过核验（\(failure.code)），重新申请一次", level: .warning)
+            try Task.checkCancellation()
+            if renewalBaselines != nil && failure.code == "SEAL-PROFILE-315a" {
+                // Do not ask for a second issuance in the same CMS clock second.
+                try await Task.sleep(for: .seconds(1))
+            }
+            let retryStartedAt = Date()
             let retryBox: LegacyBox<ALTProvisioningProfile> = try await withAppleTimeout(30) {
                 try await withCheckedThrowingContinuation { continuation in
                     let callback = ContinuationBox(continuation)
@@ -3694,22 +3720,34 @@ actor ApplePortalSigningService {
                     }
                 }
             }
-            try validateFreshProfile(
-                retryBox.value,
-                requestedAfter: requestedAfter
-            )
+            do {
+                try validateFreshProfile(
+                    retryBox.value,
+                    requestStartedAt: retryStartedAt, renewalBaselines: renewalBaselines
+                )
+            } catch let second as ImportFailure where renewalBaselines != nil
+                && ProvisioningProfileBinding.canReapply(after: second) {
+                throw ProvisioningProfileBinding.exhaustedRenewalFailure(second)
+            }
             return retryBox.value
         }
     }
 
     private func validateFreshProfile(
         _ profile: ALTProvisioningProfile,
-        requestedAfter: Date
+        requestStartedAt: Date, renewalBaselines: [PreviousProfile]?
     ) throws {
+        let receivedAt = Date()
         let binding = try ProvisioningProfileReader().binding(from: profile.data)
-        try binding.validateFreshness(
-            requestedAfter: requestedAfter
-        )
+        if let renewalBaselines {
+            try recentRenewalResponses.record(binding)
+            try binding.validateRenewalResponse(
+                requestStartedAt: requestStartedAt, portalDate: profile.portalResponseDate,
+                previous: renewalBaselines, now: receivedAt
+            )
+        } else {
+            try binding.validateFreshness(requestedAfter: ProvisioningProfileBinding.downloadBoundary(requestStartedAt))
+        }
     }
 
 
@@ -4023,6 +4061,7 @@ actor ApplePortalSigningService {
         requestedEntitlements: [String: [String: ProvisioningEntitlementValue]],
         extensionProfileStrategy: AppExtensionProfileStrategy,
         independentExtensionBundleIdentifiers: Set<String>,
+        fetchedProfiles: [ALTProvisioningProfile],
         requestedAfter: Date
     ) throws -> [String: ProvisioningProfileBinding] {
         let reader = ProvisioningProfileReader()
@@ -4039,6 +4078,15 @@ actor ApplePortalSigningService {
                 )
             }
             let data = try Data(contentsOf: profileURL)
+            // Only the exact CMS bytes validated during the portal request can be installed.
+            if requiresExpirationExtension, !fetchedProfiles.contains(where: { $0.data == data }) {
+                throw Self.failure(
+                    title: "描述文件校验失败",
+                    reason: "签名包中的描述文件与本轮申请结果不一致。",
+                    recovery: "重新续签",
+                    code: "SEAL-PROFILE-315a"
+                )
+            }
             let binding = try reader.binding(from: data)
                 .validated(
                     expectedTeamID: teamID,
@@ -4077,36 +4125,42 @@ actor ApplePortalSigningService {
         mainProfileOf previousApp: AppRecord?,
         requiresExpirationExtension: Bool
     ) throws {
-        let previousUUID = previous?.profileUUID ?? previousApp?.provisioningProfileUUID
-        let sameUUID = previousUUID?.caseInsensitiveCompare(binding.profileUUID ?? "") == .orderedSame
-        if sameUUID {
-            throw Self.failure(
-                title: "Apple 没有更新描述文件",
-                reason: "Apple 返回了和上一份相同的描述文件 UUID，当前安装未变更。",
-                recovery: "稍后重试签名或续签",
-                code: "SEAL-PROFILE-315a"
+        try binding.validateAdvance(
+            over: RenewalHistory.baseline(target: previous, main: previousApp),
+            requiresExpirationExtension: requiresExpirationExtension
+        )
+    }
+
+    /// Run the same comparison before signing, while a single stale response can still
+    /// be retried. One main profile may also serve several installed extensions.
+    private struct RenewalHistory {
+        let app: AppRecord
+        var fallbackTargets: [SigningTargetRecord] = []
+
+        static func baseline(target: SigningTargetRecord?, main: AppRecord?) -> PreviousProfile {
+            PreviousProfile(
+                uuid: target?.profileUUID ?? main?.provisioningProfileUUID,
+                creationDate: target?.profileCreationDate ?? main?.provisioningProfileCreationDate,
+                expirationDate: target?.profileExpirationDate ?? main?.provisioningProfileExpirationDate ?? main?.expiryDate
             )
         }
-        if let previousCreationDate = previous?.profileCreationDate ?? previousApp?.provisioningProfileCreationDate {
-            guard let creationDate = binding.creationDate, creationDate > previousCreationDate else {
-                throw Self.failure(
-                    title: "Apple 没有更新描述文件",
-                    reason: "Apple 返回的描述文件生成时间没有晚于 Seal 记录的上一份，已停止续签，没有安装旧文件。",
-                    recovery: "稍后重新续签；如果持续出现，请导出日志",
-                    code: "SEAL-PROFILE-315a"
-                )
+
+        func baselines(
+            for profileID: String, mainID: String, targets: [String], independent: Set<String>
+        ) -> [PreviousProfile] {
+            let history = app.signingTargets + fallbackTargets
+            return targets.compactMap { id in
+                let owner = independent.contains(id) ? id : mainID
+                guard owner == profileID else { return nil }
+                let target = history.first { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame }
+                if target == nil, id != mainID, let ext = app.extensions.first(where: {
+                    $0.mappedBundleIdentifier?.caseInsensitiveCompare(id) == .orderedSame
+                }) {
+                    return PreviousProfile(uuid: ext.provisioningProfileUUID, creationDate: nil,
+                                           expirationDate: ext.provisioningProfileExpirationDate)
+                }
+                return Self.baseline(target: target, main: id == mainID ? app : nil)
             }
-        }
-        if requiresExpirationExtension,
-           let previousExpiration = previous?.profileExpirationDate
-               ?? previousApp?.provisioningProfileExpirationDate ?? previousApp?.expiryDate,
-           binding.expirationDate <= previousExpiration {
-            throw Self.failure(
-                title: "描述文件有效期未延长",
-                reason: "Apple 返回的到期时间没有比当前描述文件更晚，当前安装未变更。",
-                recovery: "稍后重试续签；如果持续出现，请导出日志",
-                code: "SEAL-PROFILE-315a"
-            )
         }
     }
 
@@ -4180,7 +4234,7 @@ actor ApplePortalSigningService {
                     access, data: data, team: main.teamIdentifier, bundle: mainBundleID
                 )
             } catch let mismatch as SelfAccessMismatch {
-                await diagnostic("Seal 重签前检查未通过：\(mismatch.rawValue)", level: .error)
+                await diagnostic("Seal 重签前检查未通过：\(mismatch.diagnostic)", level: .error)
                 throw mismatch.failure
             }
         }

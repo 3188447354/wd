@@ -76,22 +76,61 @@ struct SignedTargetIdentity: Codable, Equatable, Sendable {
 }
 
 /// 只记录差异类型，不输出团队、组名或用户凭据。
-enum SelfAccessMismatch: String, Error, Sendable {
-    case running = "当前签名身份不可读或已变化"
-    case candidate = "新包签名身份不可读"
-    case profile = "无法确认主描述文件授权"
-    case team = "签名团队不一致"
-    case bundle = "Bundle ID 不一致"
-    case identifier = "application-identifier 不一致"
-    case defaultGroup = "keychain-access-groups 默认组变化"
-    case missingGroup = "keychain-access-groups 缺少原访问组"
-    case unauthorizedDefault = "描述文件未授权原默认钥匙串组"
-    case unauthorizedGroup = "描述文件未授权原附加钥匙串组"
+enum SelfAccessMismatch: Error, Equatable, Sendable {
+    case running
+    case candidate
+    case profile
+    case team
+    case bundle
+    case identifier
+    case defaultGroup
+    case missingGroup
+    case unauthorizedDefault
+    case unauthorizedGroup
+    case keychain(KeychainStep, Int32? = nil)
+
+    enum KeychainStep: String, Sendable {
+        case inventory = "枚举条目"
+        case unexpectedGroup = "原访问组无法确认"
+        case protectedItem = "条目保护条件无法保留"
+        case read = "读取原条目"
+        case add = "写入新组"
+        case verify = "回读新组"
+        case conflict = "同名凭据不一致"
+    }
+
+    var diagnostic: String {
+        switch self {
+        case .running: "当前签名身份不可读或已变化"
+        case .candidate: "新包签名身份不可读"
+        case .profile: "无法确认主描述文件授权"
+        case .team: "签名团队不一致"
+        case .bundle: "Bundle ID 不一致"
+        case .identifier: "application-identifier 不一致"
+        case .defaultGroup: "keychain-access-groups 默认组变化"
+        case .missingGroup: "keychain-access-groups 缺少原访问组"
+        case .unauthorizedDefault: "描述文件未授权原默认钥匙串组"
+        case .unauthorizedGroup: "描述文件未授权原附加钥匙串组"
+        case let .keychain(step, status):
+            "本机凭据核验失败（\(step.rawValue)）" + (status.map { " OSStatus=\($0)" } ?? "")
+        }
+    }
 
     var failure: ImportFailure {
-        ImportFailure(
+        if case let .keychain(step, _) = self {
+            return ImportFailure(
+                title: "请保留当前 Seal",
+                reason: "暂时无法确认更新后能否继续使用本机凭据。",
+                recovery: step == .conflict
+                    ? "请导出诊断日志联系作者，请勿卸载 Seal。"
+                    : "请重新打开 Seal 后重试。若仍失败，请导出诊断日志联系作者。",
+                code: "SEAL-SELF-132",
+                retryDisposition: .manual
+            )
+        }
+        return ImportFailure(
             title: "已停止 Seal 自签操作",
-            reason: rawValue,
+            reason: diagnostic,
             recovery: "请保留当前 Seal，使用原团队及匹配原访问组的描述文件签名",
             code: "SEAL-SELF-131",
             retryDisposition: .manual
@@ -283,8 +322,13 @@ struct CandidateIdentity: Codable, Equatable, Sendable {
         guard next.bundleIdentifier == current.bundleIdentifier else { return .bundle }
         if let replacement = currentAccess.desktopTemplateReplacement, let verifyTemplate {
             if let mismatch = nextAccess.mismatch(from: replacement) { return mismatch }
-            guard (try? verifyTemplate(currentAccess)) == replacement else { return .defaultGroup }
-            return nil
+            do {
+                return try verifyTemplate(currentAccess) == replacement ? nil : .defaultGroup
+            } catch let mismatch as SelfAccessMismatch {
+                return mismatch
+            } catch {
+                return .keychain(.verify)
+            }
         }
         return nextAccess.mismatch(from: currentAccess)
     }

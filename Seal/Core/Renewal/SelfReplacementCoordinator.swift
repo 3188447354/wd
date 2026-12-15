@@ -188,7 +188,8 @@ actor SelfReplacementCoordinator: SelfReplacing {
         try SealReplacementVersion.validate(candidate.version, running: running.version)
         if let mismatch = candidate.mainAppAccessMismatch(from: running, verifyTemplate: SealKeychainAccessGroup.verifiedAccess) {
             try? await logStore?.append(category: .installation, level: .error,
-                message: "Seal 安装前核验未通过：\(mismatch.rawValue)", code: "SEAL-SELF-117")
+                message: "Seal 安装前核验未通过：\(mismatch.diagnostic)", code: "SEAL-SELF-117")
+            if case .keychain = mismatch { throw mismatch.failure }
             throw SelfReplacementFailure.candidateAccessChanged
         }
         // 跨大版本更新（如旧测试版 → 新版）时主程序/扩展组合本来就会不同：

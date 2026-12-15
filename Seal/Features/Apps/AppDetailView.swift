@@ -10,6 +10,7 @@ struct AppDetailView: View {
     @State private var showExtensions = false
     @State private var showPlugins = false
 
+    let onImport: () -> Void
     var inlineAction: (() -> Void)? = nil
 
     var body: some View {
@@ -73,14 +74,8 @@ struct AppDetailView: View {
                                 .sealPrimaryAction(cornerRadius: 14)
                             }
                             if app.needsIPAImport {
-                                Button("导入 IPA") {
-                                    dismiss()
-                                    Task { @MainActor in
-                                        try? await Task.sleep(for: .milliseconds(250))
-                                        viewModel.presentImporter()
-                                    }
-                                }
-                                .sealOutlineAction(cornerRadius: 14)
+                                Button("导入 IPA", action: onImport)
+                                    .sealOutlineAction(cornerRadius: 14)
                             }
                         }
                     }

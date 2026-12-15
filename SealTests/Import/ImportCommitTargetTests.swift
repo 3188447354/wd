@@ -3,7 +3,7 @@ import Testing
 @testable import Seal
 
 struct ImportCommitTargetTests {
-    @Test func onlyManualCertificateVersionChangesOfferSealCopyInDrawer() {
+    @Test func manualVersionChangesOfferCopyOnlyForTheRunningSeal() {
         let changes: [VersionCheckResult] = [
             .upgrade(oldVersion: "1", newVersion: "2"),
             .downgrade(oldVersion: "2", newVersion: "1"),
@@ -11,16 +11,16 @@ struct ImportCommitTargetTests {
             .buildDowngrade(oldBuild: "2", newBuild: "1", version: "1")
         ]
         for change in changes {
-            #expect(change.offersSealCopy(explicitUpdate: false, certificateImport: true))
-            #expect(!change.offersSealCopy(explicitUpdate: true, certificateImport: true))
-            #expect(!change.offersSealCopy(explicitUpdate: false, certificateImport: false))
+            #expect(change.offersSealCopy(explicitUpdate: false, hasRunningTarget: true))
+            #expect(!change.offersSealCopy(explicitUpdate: true, hasRunningTarget: true))
+            #expect(!change.offersSealCopy(explicitUpdate: false, hasRunningTarget: false))
         }
         let others: [VersionCheckResult] = [
             .newApp, .unreadableVersion, .alreadyLatest(version: "1", installedAppID: UUID()),
             .missingInstalledVersion(newVersion: "1"), .sameVersionRecovery(version: "1")
         ]
         for result in others {
-            #expect(!result.offersSealCopy(explicitUpdate: false, certificateImport: true))
+            #expect(!result.offersSealCopy(explicitUpdate: false, hasRunningTarget: true))
         }
     }
 

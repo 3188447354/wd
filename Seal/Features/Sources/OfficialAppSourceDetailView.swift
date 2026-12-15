@@ -13,6 +13,7 @@ struct OfficialAppSourceDetailView: View {
     private let onImportAccepted: () -> Void
     @State private var presentation: AppSheet?
     @State private var errorMessage: String?
+    @State private var ipaExport: SourceIPAExportRequest?
     @State private var pluginShare: SourcePluginShare?
 
     private struct OfficialDetails: Identifiable {
@@ -91,6 +92,7 @@ struct OfficialAppSourceDetailView: View {
             performDownloadAction(app: app, source: source, version: version)
         }
         .sourcePluginShare($pluginShare)
+        .modifier(SourceIPAExportPresenter(downloads: sources, request: $ipaExport))
         .sheet(item: $presentation) { item in
             switch item {
             case .details(let item):
@@ -196,7 +198,7 @@ struct OfficialAppSourceDetailView: View {
                     },
                     onGet: { performDownloadAction(app: app, source: source, version: $0) }, onUnlock: actions.onUnlock,
                     availability: (item.locked, item.downloadable),
-                    downloads: sources,
+                    downloads: sources, ipaExport: $ipaExport,
                     downloadID: AppSourceDownloadStatus.key(app: app, source: source)))
             }
         )

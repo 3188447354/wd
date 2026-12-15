@@ -144,6 +144,26 @@ private func installIPAUsingActivePairingTransport(
 
 actor MinimuxerInstallChannel: InstallChannel {
     private var diagnosticSessionRevision: UInt64 = 0
+    private struct CellularSubmission {
+        let attempt: UUID
+        let bundleID: String
+        let started: OSAllocatedUnfairLock<ContinuousClock.Instant?>
+        let revision: UInt64
+        let verifiedHost: String?
+    }
+    private var cellularSubmission: CellularSubmission?
+
+    func pendingCellularSubmission(for bundleID: String) async -> PendingCellularSubmission? {
+        guard let pending = cellularSubmission, pending.bundleID == bundleID,
+              let started = pending.started.withLock({ $0 }) else { return nil }
+        let sameSession = pending.revision == diagnosticSessionRevision
+            && cachedDeviceRouteKind == .externalTunnel && cachedStartRoute == .cellularOffline
+            && verifiedTunnelHost?.routeSignature == cachedTunnelRouteSignature
+            && verifiedTunnelHost?.host == pending.verifiedHost
+        return .init(attempt: pending.attempt, startedAt: started,
+                     verifiedHost: sameSession ? pending.verifiedHost : nil)
+    }
+
     private var activeDiagnosticAttempts: Set<String> = []
 
     private let pairingStore: PairingStore
@@ -2657,7 +2677,7 @@ actor MinimuxerInstallChannel: InstallChannel {
             try Task.checkCancellation()
             attempt += 1
             try Self.requireUploadCapacity(ipaData.count)
-            let enteredNativeSubmission = OSAllocatedUnfairLock(initialState: false)
+            let submittedAt = OSAllocatedUnfairLock(initialState: Optional<ContinuousClock.Instant>.none)
             do {
                 try await requireReady()
                 // 第一次尝试前做一次**有界**的缓存会话活性探测。
@@ -2665,7 +2685,7 @@ actor MinimuxerInstallChannel: InstallChannel {
                 if attempt == 1 { await probeCachedSessionIfStale() }
                 let syncProgress: @Sendable (Double) -> Void = { [onProgress] p in
                     if p >= nativeInstallSubmissionProgress {
-                        enteredNativeSubmission.withLock { $0 = true }
+                        submittedAt.withLock { if $0 == nil { $0 = .now } }
                     }
                     // 上传进度 0→100% 逐值透传；到达 100%（p == 1.0）即视为上传结束、立即
                     // 发 1.01 把阶段切到「正在安装」，而不是等 Rust 在预检（连 instproxy +
@@ -2704,13 +2724,30 @@ actor MinimuxerInstallChannel: InstallChannel {
                     // 没有它，一次卡住的普通安装在日志上就是一段**完全空白**
                     // （2026-09-17 真机卡了 9 分多钟，导出的日志里一行都没有）。
                     let heartbeat = beginInstallHeartbeat("安装", budget: mergedTimeout)
-                    defer { heartbeat.cancel() }
+                    // The UI also displays "installing" at 100% upload. Only the native
+                    // 101 marker above can start the cellular recovery grace period.
+                    let submissionID = UUID()
+                    if installRoute == .cellularOffline {
+                        // Reuse the identity checked by this channel. Do not open another
+                        // device service or change the session while installd is running.
+                        let verified = cachedDeviceRouteKind == .externalTunnel && expectedDevice != nil
+                            && cachedDeviceIdentifier == expectedDevice && verifiedTunnelHost != nil
+                            && verifiedTunnelHost?.routeSignature == cachedTunnelRouteSignature
+                        cellularSubmission = CellularSubmission(
+                            attempt: submissionID, bundleID: bundleID, started: submittedAt,
+                            revision: diagnosticSessionRevision, verifiedHost: verified ? verifiedTunnelHost?.host : nil
+                        )
+                    }
+                    defer {
+                        if cellularSubmission?.attempt == submissionID { cellularSubmission = nil }
+                        heartbeat.cancel()
+                    }
                     let outcome = await offThread(
                         seconds: mergedTimeout,
                         cancelsWorkOnTimeout: false,
                         onLateCompletion: { result in
                             if case .failure(let error) = result,
-                               enteredNativeSubmission.withLock({ $0 }),
+                               submittedAt.withLock({ $0 != nil }),
                                Self.isUncertainInstallReply(error.description) {
                                 await onLateCompletion(.failure(.init(
                                     description: error.description, installReplyUnavailable: true
@@ -2798,7 +2835,7 @@ actor MinimuxerInstallChannel: InstallChannel {
                     break
                 }
                 let packageMissing = detail.contains("MissingPackagePath")
-                if enteredNativeSubmission.withLock({ $0 }), !packageMissing {
+                if submittedAt.withLock({ $0 != nil }), !packageMissing {
                     // OperationFailed is a device reply. A lost transport reply
                     // leaves installd free to complete after our connection ended.
                     if !Self.isUncertainInstallReply(detail) { break }

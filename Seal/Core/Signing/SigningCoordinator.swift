@@ -1355,7 +1355,7 @@ actor SigningCoordinator {
         deferredSigningDeviceIdentifier: String? = nil,
         signingNetworkRoute: OperationNetworkRoute? = nil,
         prefetchedRenewalProfile: PreparedRenewalProfile? = nil,
-        pauseCellularForInstallation: (@Sendable () async -> Bool)? = nil,
+        pauseCellularForInstallation: (@Sendable () async throws -> Bool)? = nil,
         connectWiFiVPN: (@Sendable () async -> Bool)? = nil,
         onCellularInstallationFinished: @Sendable () async -> Void = {},
         // 阶段信号**自带主体**（见 `SigningStageUpdate`）：证书轮换子流程推进的是
@@ -3244,7 +3244,7 @@ actor SigningCoordinator {
 
     func installDistributionUpdate(
         _ app: AppRecord,
-        pauseCellularForInstallation: (@Sendable () async -> Bool)? = nil,
+        pauseCellularForInstallation: (@Sendable () async throws -> Bool)? = nil,
         onHandoff: @escaping @MainActor @Sendable () -> Void
     ) async throws {
         guard let selfReplacement else { throw IdentityReadFailure.incompleteIdentity }
@@ -3709,7 +3709,7 @@ actor SigningCoordinator {
 
     private func connectPreparedAppleIDInstallation(
         _ deviceIdentifier: String,
-        pauseCellular: (@Sendable () async -> Bool)?,
+        pauseCellular: (@Sendable () async throws -> Bool)?,
         connectWiFiVPN: (@Sendable () async -> Bool)? = nil
     ) async throws -> OperationNetworkRoute? {
         let cellularOnly: Bool? = if pauseCellular != nil {
@@ -3739,23 +3739,22 @@ actor SigningCoordinator {
         return route
     }
 
+    nonisolated static func cellularSwitchFailure(
+        _ title: String = "无法切换蜂窝网络",
+        reason: String = "快捷指令没有完成蜂窝网络切换。",
+        recovery: String = "检查「Seal 自动续签」的名称和回环 VPN，允许访问「设置」后重试安装。"
+    ) -> ImportFailure {
+        ImportFailure(title: title, reason: reason, recovery: recovery,
+                      code: "SEAL-CELL-SIGN-002", condition: .tunnelUnavailable,
+                      action: .reinstallFromSignedArtifact, retryDisposition: .manual,
+                      operation: .install, origin: .deviceChannel)
+    }
+
     private func startCellularInstallationChannel(
-        _ pauseCellular: (@Sendable () async -> Bool)?
+        _ pauseCellular: (@Sendable () async throws -> Bool)?
     ) async throws -> String {
         guard let pauseCellular else { return try await startInstallChannelInCurrentRound() }
-        guard await pauseCellular() else {
-            throw ImportFailure(
-                title: "无法切换蜂窝网络",
-                reason: "快捷指令没有完成蜂窝网络切换。",
-                recovery: "检查「Seal 自动续签」的名称和回环 VPN，允许访问「设置」后重试安装。",
-                code: "SEAL-CELL-SIGN-002",
-                condition: .tunnelUnavailable,
-                action: .reinstallFromSignedArtifact,
-                retryDisposition: .manual,
-                operation: .install,
-                origin: .deviceChannel
-            )
-        }
+        guard try await pauseCellular() else { throw Self.cellularSwitchFailure() }
         return try await startInstallChannelInCurrentRound(stagedCellular: true)
     }
 
@@ -3818,7 +3817,7 @@ actor SigningCoordinator {
     func installSignedArtifact(
         appID: UUID,
         showsConnectionStage: Bool = true,
-        pauseCellularForInstallation: (@Sendable () async -> Bool)? = nil,
+        pauseCellularForInstallation: (@Sendable () async throws -> Bool)? = nil,
         connectWiFiVPN: (@Sendable () async -> Bool)? = nil,
         usesCellularLoopback: Bool = false,
         expectedArtifactSHA256: String? = nil,

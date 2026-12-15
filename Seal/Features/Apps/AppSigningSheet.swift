@@ -47,8 +47,14 @@ struct AppSigningSheet: View {
     @State private var hasManuallySelectedCredential = false
     @State private var targetBundleID = ""
     @State private var hasUserEditedBundleID = false
-    @State private var isBundleIDEditorPresented = false
-    @State private var editingCertificateID = false
+    private struct BundleIDEdit: Identifiable {
+        let id = UUID()
+        let record: AppRecord
+        let initialValue: String
+        let certificateID: String?
+    }
+    @State private var bundleIDEdit: BundleIDEdit?
+    @State private var hasOpenedBundleIDEditor = false
     @State private var loadedCredentials = false
     @State private var certificateReadFailed = false
     @State private var isNameEditorPresented = false
@@ -177,18 +183,27 @@ struct AppSigningSheet: View {
             // 旧快照 `app`：继续停留只会让用户点下去撞 SEAL-SIGN-404。
             // `apps` 由 load() 整表替换、不会瞬时清空，因此这里关抽屉不会误伤
             // 正在签名中的记录（它的 id 始终在列表里，变的只是 state）。
+            if let edit = bundleIDEdit, isWorkingRecordMissing || !BundleIDPolicy.isEditable(workingApp)
+                || edit.record.ipaRelativePath != workingApp.ipaRelativePath {
+                bundleIDEdit = nil
+            }
             if isWorkingRecordMissing {
                 dismiss()
             } else if isPendingUpdate {
                 selectDefaultCredential()
             }
         }
-        .sheet(isPresented: $isBundleIDEditorPresented) {
+        .sheet(item: $bundleIDEdit) { edit in
             if BundleIDPolicy.isEditable(workingApp) {
-                BundleIDEditorSheet(initialValue: displayBundleIdentifier, allowsEmoji: editingCertificateID) { value in
-                    let forCertificate = editingCertificateID
+                BundleIDEditorSheet(
+                    initialValue: edit.initialValue,
+                    certificateID: edit.certificateID,
+                    checks: $certificateChecks,
+                    checking: $checkingCertificates
+                ) { value in
+                    let forCertificate = edit.certificateID != nil
                     let saved = await viewModel.updatePreferredBundleIdentifier(
-                        for: workingApp, value: value, forCertificate: forCertificate
+                        for: edit.record, value: value, forCertificate: forCertificate
                     )
                     if saved && !forCertificate {
                         targetBundleID = value
@@ -492,7 +507,8 @@ struct AppSigningSheet: View {
             distributionAction = action
             return
         }
-        guard !Task.isCancelled, !isWorkingRecordMissing, !isRunning, !isInstallingSignedArtifact else { return }
+        guard !Task.isCancelled, !isWorkingRecordMissing, !isRunning, !isInstallingSignedArtifact,
+              !hasManuallySelectedCredential, !hasOpenedBundleIDEditor else { return }
         if installsExistingSignedArtifact {
             installSignedArtifact()
             return
@@ -712,13 +728,19 @@ struct AppSigningSheet: View {
     private var bundleIDSummaryRows: some View {
         if BundleIDPolicy.isEditable(workingApp) {
             Button {
-                editingCertificateID = useImportedCertificate || usesLockedCertificate
-                isBundleIDEditorPresented = true
+                hasOpenedBundleIDEditor = true
+                let id = importedCertificate?.id
+                bundleIDEdit = BundleIDEdit(record: workingApp, initialValue: displayBundleIdentifier, certificateID: id)
+                // Cached packages normally skip checks. Keep this task alive if the editor closes.
+                if let id, installsExistingSignedArtifact, certificateChecks[id] == nil, !checkingCertificates {
+                    Task { await checkCertificates() }
+                }
             } label: {
                 bundleIDRow(title: "Bundle ID", value: displayBundleIdentifier, showsDisclosure: true)
             }
             .buttonStyle(.plain)
-            .disabled(!loadedCredentials || (usesLockedCertificate && !useImportedCertificate))
+            .disabled(!loadedCredentials || (usesLockedCertificate && !useImportedCertificate)
+                      || (selectionPrompt != nil && !selectableCertificates.isEmpty))
         } else {
             bundleIDRow(title: "Bundle ID", value: displayBundleIdentifier)
         }
@@ -1046,6 +1068,10 @@ struct AppSigningSheet: View {
     private func primaryActionTitle(for presentation: AppOperationPresentation) -> String {
         if installsExistingSignedArtifact { return isInstallingSignedArtifact ? "正在安装" : "安装" }
         if !loadedCredentials { return "读取中…" }
+        if footerStatus == .mismatch, BundleIDPolicy.isEditable(workingApp),
+           let id = selectedCertificateID, certificateChecks[id]?.fixedBundleIDs().isEmpty == false {
+            return "请修改 Bundle ID 或更换证书"
+        }
         if let action = footerStatus?.action { return action }
         if let selectionPrompt { return selectionPrompt }
         if usesLockedCertificate, !useImportedCertificate {
@@ -1154,9 +1180,12 @@ struct AppSigningSheet: View {
             selectedAccountID = previous.usesImportedSigningCertificate ? nil : previous.accountID
         } else if isNewImport {
             selectedAccountID = credentialChoice == .singleAccount ? selectableAccounts.first?.id : nil
-            if credentialChoice == .singleCertificate, let item = selectableCertificates.first,
-               status(for: item).permitsSigning {
-                selectedCertificateID = item.id
+            if credentialChoice == .singleCertificate, let item = selectableCertificates.first {
+                // A pending check determines the editor mode, never permission to sign.
+                let check = certificateChecks[item.id]
+                let canCorrectID = BundleIDPolicy.isEditable(workingApp)
+                    && check?.status().permitsSigning == true && check?.fixedBundleIDs().isEmpty == false
+                selectedCertificateID = check == nil || status(for: item).permitsSigning || canCorrectID ? item.id : nil
             } else {
                 selectedCertificateID = nil
             }
@@ -1317,7 +1346,7 @@ private struct HighlightedBundleIDTextField: UIViewRepresentable {
         }
 
         func setHighlightedText(_ value: String, on textField: UITextField) {
-            let selectedRange = textField.selectedTextRange
+            let selectedRange = textField.text == value ? textField.selectedTextRange : nil
             textField.attributedText = BundleIDSealHighlighter.attributedString(value)
             textField.typingAttributes = BundleIDSealHighlighter.defaultTypingAttributes
             if let selectedRange {
@@ -1419,28 +1448,67 @@ struct AppIconSelectionSheet: View {
     }
 }
 
+/// Only Save writes to the app record. Undo restores even an unfinished manual edit.
+struct BundleIDEditorDraft {
+    private(set) var value: String
+    private(set) var previous: String?
+
+    init(_ initialValue: String) { value = initialValue }
+
+    var text: String {
+        get { value }
+        set {
+            value = newValue
+            previous = nil
+        }
+    }
+
+    mutating func fill(_ id: String, from check: PaidCertificateCheck?) {
+        guard check?.fixedBundleIDs().contains(id) == true, value != id else { return }
+        previous = value
+        value = id
+    }
+
+    mutating func undo() {
+        if let previous { text = previous }
+    }
+}
+
 private struct BundleIDEditorSheet: View {
-    let initialValue: String
-    let allowsEmoji: Bool
+    let certificateID: String?
+    @Binding private var checks: [String: PaidCertificateCheck]
+    @Binding private var checking: Bool
+    private var certificate: PaidCertificateCheck? { certificateID.flatMap { checks[$0] } }
     let onSave: (String) async -> Bool
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: String
+    @State private var draft: BundleIDEditorDraft
     @State private var isSaving = false
 
-    init(initialValue: String, allowsEmoji: Bool, onSave: @escaping (String) async -> Bool) {
-        self.initialValue = initialValue
-        self.allowsEmoji = allowsEmoji
+    init(initialValue: String, certificateID: String?,
+         checks: Binding<[String: PaidCertificateCheck]>, checking: Binding<Bool>,
+         onSave: @escaping (String) async -> Bool) {
+        self.certificateID = certificateID
+        _checks = checks
+        _checking = checking
         self.onSave = onSave
-        _draft = State(initialValue: initialValue)
+        _draft = State(initialValue: BundleIDEditorDraft(initialValue))
     }
 
     var body: some View {
-        SealDrawer(title: "修改应用 ID", heightTier: .compact) {
+        SealDrawer(title: "修改 Bundle ID", heightTier: .compact) {
             VStack(alignment: .leading, spacing: 10) {
-                HighlightedBundleIDTextField(text: $draft)
+                HighlightedBundleIDTextField(text: $draft.text)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 48)
                     .background(Color.sealSurfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityIdentifier("bundleIDEditor.input")
+                if let ids = certificate?.fixedBundleIDs(), !ids.isEmpty {
+                    certificateActions(ids)
+                } else if certificateID != nil && certificate == nil && checking {
+                    Text("正在检测证书…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 if let error = validationError {
                     Text(error)
                         .font(.caption)
@@ -1449,14 +1517,16 @@ private struct BundleIDEditorSheet: View {
                 }
             }
             .padding(.bottom, 12)
+            .disabled(isSaving)
         } footer: {
             HStack(spacing: 12) {
                 Button("取消") { dismiss() }
                     .sealOutlineAction(cornerRadius: 12)
+                    .disabled(isSaving)
                 Button {
                     isSaving = true
                     Task { @MainActor in
-                        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let value = trimmed
                         let saved = await onSave(value)
                         isSaving = false
                         if saved { dismiss() }
@@ -1472,8 +1542,56 @@ private struct BundleIDEditorSheet: View {
         .interactiveDismissDisabled(isSaving)
     }
 
+    private var trimmed: String { draft.value.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func certificateActions(_ ids: [String]) -> some View {
+        let matches = ids.contains(trimmed)
+        return VStack(alignment: .leading, spacing: 0) {
+            if matches {
+                HStack {
+                    Text(draft.previous == nil ? "与证书一致" : "已填入")
+                        .foregroundStyle(Color.sealSuccess)
+                    Spacer()
+                    if draft.previous != nil {
+                        Button("撤销") { draft.undo() }
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("bundleIDEditor.undo")
+                    }
+                }
+                .frame(minHeight: 44)
+            }
+            if ids.count > 1 {
+                Menu {
+                    ForEach(ids, id: \.self) { id in
+                        Button(id) { draft.fill(id, from: certificate) }
+                    }
+                } label: {
+                    Text(matches ? "更换 Bundle ID" : "选择证书的 Bundle ID")
+                        .frame(minHeight: 44)
+                }
+                .menuIndicator(.hidden)
+                .accessibilityIdentifier("bundleIDEditor.choose")
+            } else if !matches, let id = ids.first {
+                Button {
+                    draft.fill(id, from: certificate)
+                } label: {
+                    Text("使用证书的 Bundle ID 签名")
+                        .frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("bundleIDEditor.useCertificate")
+                Text(id)
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .tint(Color.sealAccent)
+        .padding(.horizontal, 3)
+    }
+
     private var validationError: String? {
-        BundleIDPolicy.validationError(for: draft, allowsEmoji: allowsEmoji)
+        BundleIDPolicy.validationError(for: draft.value, allowsEmoji: certificateID != nil)
     }
 }
 

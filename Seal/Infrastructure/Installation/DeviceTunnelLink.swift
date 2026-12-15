@@ -21,6 +21,40 @@ enum DeviceNetworkPathPolicy {
     }
 }
 
+/// Session-local evidence only. Do not persist or log interface identities.
+struct CellularTunnelEvidence: Equatable, Sendable {
+    struct Link: Equatable, Sendable {
+        let index: UInt32
+        let name: String
+        let address: String
+        let mask: String
+    }
+    enum Kind: String, Sendable {
+        case dedicated = "专用路由"
+        case shared = "共享路由"
+        case unknown = "未确定"
+        case changed = "隧道变化"
+    }
+    let link: Link?
+    let deviceRoutes: Set<String>
+    let carriesDefaultIPv4: Bool
+    let legacyMatch: Bool
+
+    var hasStandardRoute: Bool { deviceRoutes.contains("10.7.0.1") }
+
+    /// An offline transition can change the default route and path revision.
+    /// Compare the tunnel itself and use the *online* default-route evidence.
+    func classify(after current: Self, verifiedHost: String?) -> Kind {
+        guard let link, let active = current.link else { return .unknown }
+        guard link == active else { return .changed }
+        guard let host = verifiedHost, !host.isEmpty else { return .unknown }
+        if hasStandardRoute || current.hasStandardRoute ||
+            deviceRoutes.contains(host) || current.deviceRoutes.contains(host) { return .dedicated }
+        guard carriesDefaultIPv4, !host.contains(":"), host != link.address else { return .unknown }
+        return .shared
+    }
+}
+
 /// 发现 Seal 可用的所有隧道设备地址，不按 VPN App 名称或 IP 网段设置白名单。
 ///
 /// 从活动的 `utun*` 接口及其单主机路由收集对端 IP、本机隧道 IP、已知设备回环 IP，
@@ -146,6 +180,7 @@ enum DeviceTunnelLink {
         var peers: [String] = []
         var peer: String? { peers.isEmpty ? nil : peers.sorted().joined(separator: ",") }
         var routedPeers: [String] = []
+        var carriesDefaultIPv4 = false
     }
 
     /// 是否存在可用的隧道接口。
@@ -230,12 +265,34 @@ enum DeviceTunnelLink {
         }.joined(separator: ", ")
     }
 
-    // A 10.7.x.x address by itself can belong to an unrelated VPN.
-    static func hasStandardLoopbackRoute() async -> Bool {
+    // Limit the workaround to the interface layout observed in the two
+    // reports. A /30 mask alone does not identify a shared tunnel.
+    static func matchesSharedCellularTunnel(
+        _ addresses: [(host: String, mask: String)], dedicatedRoute: Bool
+    ) -> Bool {
+        guard !dedicatedRoute, addresses.count == 1, let address = addresses.first else { return false }
+        return address.host == "172.19.0.1" && address.mask == "255.255.255.252"
+    }
+
+    /// Reuse the route dump used to check the loopback. Additional active IPv4
+    /// tunnels are ambiguous. Ignore inactive, IPv6-only system interfaces.
+    static func cellularTunnelEvidence() async -> CellularTunnelEvidence {
         await Task.detached(priority: .utility) {
-            records(includingRoutes: true).contains {
-                $0.peers.contains("10.7.0.1") || $0.routedPeers.contains("10.7.0.1")
+            let interfaces = records(includingRoutes: true)
+            let destinations = Set(interfaces.flatMap { $0.peers + $0.routedPeers })
+            let links = interfaces.flatMap { record in
+                record.addresses.compactMap { address -> CellularTunnelEvidence.Link? in
+                    guard ipv4Value(address.host) != nil else { return nil }
+                    return .init(index: record.index, name: record.name, address: address.host, mask: address.mask)
+                }
             }
+            let link = links.count == 1 && links[0].index != 0 ? links[0] : nil
+            return CellularTunnelEvidence(
+                link: link, deviceRoutes: destinations,
+                carriesDefaultIPv4: interfaces.contains { $0.index == link?.index && $0.carriesDefaultIPv4 },
+                legacyMatch: matchesSharedCellularTunnel(links.map { ($0.address, $0.mask) },
+                                                       dedicatedRoute: destinations.contains("10.7.0.1"))
+            )
         }.value
     }
 
@@ -383,7 +440,8 @@ enum DeviceTunnelLink {
         return interfaces.map { interface in
             var interface = interface
             let ownAddresses = Set(interface.addresses.map(\.host))
-            interface.routedPeers = (routes[interface.index] ?? []).filter { !ownAddresses.contains($0) }
+            interface.carriesDefaultIPv4 = routes.defaults.contains(interface.index)
+            interface.routedPeers = (routes.hosts[interface.index] ?? []).filter { !ownAddresses.contains($0) }
             return interface
         }
     }
@@ -449,7 +507,7 @@ enum DeviceTunnelLink {
 
 }
 
-/// Read-only IPv4 /32 and IPv6 /128 host routes. iOS exposes NET_RT_DUMP2 in <sys/socket.h>, but
+/// Read-only host routes and IPv4 default-route evidence. iOS exposes NET_RT_DUMP2 in <sys/socket.h>, but
 /// omits <net/route.h>; the RTM_GET2 field offsets below follow Darwin's rt_msghdr2 ABI.
 enum TunnelHostRoutes {
     private static let headerSize = 92
@@ -463,44 +521,53 @@ enum TunnelHostRoutes {
     private static let gatewayAddress: UInt32 = 1 << 1
     private static let netmaskAddress: UInt32 = 1 << 2
 
-    static func read(interfaceIndices: Set<UInt32>) -> [UInt32: [String]] {
-        guard !interfaceIndices.isEmpty else { return [:] }
-        var combined: [UInt32: Set<String>] = [:]
-        for family in [AF_INET, AF_INET6] {
-            for (index, addresses) in read(family: family, interfaceIndices: interfaceIndices) {
-                combined[index, default: []].formUnion(addresses)
-            }
-        }
-        return combined.mapValues { $0.sorted() }
+    struct Snapshot {
+        var hosts: [UInt32: [String]] = [:]
+        var defaults: Set<UInt32> = []
     }
 
-    private static func read(family: Int32, interfaceIndices: Set<UInt32>) -> [UInt32: [String]] {
+    static func read(interfaceIndices: Set<UInt32>) -> Snapshot {
+        guard !interfaceIndices.isEmpty else { return Snapshot() }
+        var combined = read(family: AF_INET, interfaceIndices: interfaceIndices)
+        for (index, addresses) in read(family: AF_INET6, interfaceIndices: interfaceIndices).hosts {
+            combined.hosts[index] = Array(Set(combined.hosts[index, default: []] + addresses)).sorted()
+        }
+        return combined
+    }
+
+    private static func read(family: Int32, interfaceIndices: Set<UInt32>) -> Snapshot {
         var mib = [CTL_NET, PF_ROUTE, 0, family, NET_RT_DUMP2, 0]
         for _ in 0..<2 {
             var length = 0
             guard sysctl(&mib, u_int(mib.count), nil, &length, nil, 0) == 0,
-                  (headerSize...1_048_576).contains(length) else { return [:] }
+                  (headerSize...1_048_576).contains(length) else { return Snapshot() }
             var snapshot = Data(count: length)
             let result = snapshot.withUnsafeMutableBytes {
                 sysctl(&mib, u_int(mib.count), $0.baseAddress, &length, nil, 0)
             }
             if result == 0 {
-                guard (0...snapshot.count).contains(length) else { return [:] }
+                guard (0...snapshot.count).contains(length) else { return Snapshot() }
                 return snapshot.withUnsafeBytes {
-                    parse(UnsafeRawBufferPointer(rebasing: $0[..<length]), interfaceIndices: interfaceIndices)
+                    snapshotRoutes(UnsafeRawBufferPointer(rebasing: $0[..<length]), interfaceIndices: interfaceIndices)
                 }
             }
-            guard errno == ENOMEM else { return [:] }
+            guard errno == ENOMEM else { return Snapshot() }
         }
-        return [:]
+        return Snapshot()
     }
 
     static func parse(_ bytes: UnsafeRawBufferPointer, interfaceIndices: Set<UInt32>) -> [UInt32: [String]] {
+        snapshotRoutes(bytes, interfaceIndices: interfaceIndices).hosts
+    }
+
+    static func snapshotRoutes(_ bytes: UnsafeRawBufferPointer, interfaceIndices: Set<UInt32>) -> Snapshot {
         var routes: [UInt32: Set<String>] = [:]
+        var coverage: [UInt32: UInt8] = [:]
+        var complete = true
         var cursor = 0
         while bytes.count - cursor >= 4 {
             let size = Int(bytes.loadUnaligned(fromByteOffset: cursor, as: UInt16.self))
-            guard size >= 4, size <= bytes.count - cursor else { break }
+            guard size >= 4, size <= bytes.count - cursor else { complete = false; break }
             let start = cursor
             cursor += size
             guard size >= headerSize + 8, bytes[start + 2] == routeMessageVersion,
@@ -522,6 +589,12 @@ enum TunnelHostRoutes {
             case AF_INET6: addressOffset = 8; addressSize = 16
             default: continue
             }
+            // Do not add default or split-default routes to peer candidates.
+            // Scoped routes only apply when explicitly selecting an interface.
+            if family == AF_INET, flags & (hostRoute | 0x01000000) == 0,
+               let half = defaultIPv4Coverage(bytes, destination: destination, end: cursor, addresses: addresses) {
+                coverage[index, default: 0] |= half
+            }
             guard addressLength >= addressOffset + addressSize,
                   flags & hostRoute != 0 || hasHostMask(bytes, after: destination, end: cursor,
                     addresses: addresses, addressOffset: addressOffset, addressSize: addressSize)
@@ -537,7 +610,35 @@ enum TunnelHostRoutes {
             }
             if let address { routes[index, default: []].insert(address) }
         }
-        return routes.mapValues { $0.sorted() }
+        let defaults = complete && cursor == bytes.count ? Set(coverage.compactMap { $0.value == 3 ? $0.key : nil }) : []
+        return Snapshot(hosts: routes.mapValues { $0.sorted() }, defaults: defaults)
+    }
+
+    // Darwin may encode a /0 mask with sa_len=0. Compact masks omit trailing zeros.
+    // Require either a default route or both matching /1s on the same interface.
+    private static func defaultIPv4Coverage(
+        _ bytes: UnsafeRawBufferPointer, destination: Int, end: Int, addresses: UInt32
+    ) -> UInt8? {
+        guard addresses & netmaskAddress != 0, bytes[destination] >= 8,
+              bytes[(destination + 5)...(destination + 7)].allSatisfy({ $0 == 0 }) else { return nil }
+        let first = bytes[destination + 4]
+        guard first == 0 || first == 128 else { return nil }
+        var offset = destination + alignedLength(bytes[destination])
+        if addresses & gatewayAddress != 0 {
+            guard offset < end, bytes[offset] >= 2 else { return nil }
+            offset += alignedLength(bytes[offset])
+        }
+        guard offset < end, alignedLength(bytes[offset]) <= end - offset else { return nil }
+        let length = Int(bytes[offset])
+        if length == 0 { return first == 0 ? 3 : nil }
+        guard (5...16).contains(length), bytes[offset + 1] == 0 || bytes[offset + 1] == UInt8(AF_INET),
+              bytes[(offset + 5)..<(offset + min(length, 8))].allSatisfy({ $0 == 0 }) else { return nil }
+        switch (first, bytes[offset + 4]) {
+        case (0, 0): return 3
+        case (0, 128): return 1
+        case (128, 128): return 2
+        default: return nil
+        }
     }
 
     /// Darwin routing sockaddrs are four-byte aligned. Compact masks must contain

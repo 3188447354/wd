@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct AboutView: View {
+    @AppStorage(SealUsageConsent.key) private var usageConsent = SealUsageConsent.undecided
     @ObservedObject var updateCoordinator: UpdatePresentationCoordinator
     private var version: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
@@ -121,6 +122,16 @@ struct AboutView: View {
                 navigationRow("用户协议")
             }
             .buttonStyle(.plain)
+            Divider()
+            NavigationLink { UsageSharingSettings() } label: {
+                HStack(spacing: 12) {
+                    infoRow("共享使用数据", usageConsent == .allowed ? "开启" : "关闭")
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -228,3 +239,35 @@ struct AboutView: View {
 }
 
 
+
+private struct UsageSharingSettings: View {
+    @AppStorage(SealUsageConsent.key) private var choice = SealUsageConsent.undecided
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("共享使用数据", isOn: Binding(
+                    get: { choice == .allowed },
+                    set: { choice = $0 ? .allowed : .declined }
+                ))
+                .padding(.horizontal, 16)
+                .frame(minHeight: 54)
+                .sealContentCard(.standard)
+                Text("帮助开发者了解各版本的使用情况。")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.sealTextSecondary)
+                DisclosureGroup(SealUsageConsent.detailTitle) {
+                    Text(SealUsageConsent.details)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.sealTextSecondary)
+                        .padding(.top, 8)
+                }
+                .tint(.sealAccent)
+            }
+            .padding(20)
+        }
+        .navigationTitle("使用统计")
+        .navigationBarTitleDisplayMode(.inline)
+        .sealScreenBackground()
+    }
+}

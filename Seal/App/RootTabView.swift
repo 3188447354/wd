@@ -3,7 +3,6 @@ import SwiftUI
 // 只 import ActivityKit 会编译不过。
 import WidgetKit
 import UIKit
-import UserNotifications
 
 private struct ExternalJITRequest {
     let bundleIdentifier: String?
@@ -44,8 +43,12 @@ struct RootTabView: View {
     @AppStorage("firstRun.appID") private var firstRunAppID = ""
     @AppStorage("firstRun.active") private var firstRunIsActive = false
     @State private var isFirstRunWelcomePresented = false
-    @State private var setupPrompt: SetupPrompt?
+    @State private var isVPNSetupPresented = false
     @State private var permissionsFinished = false
+    @AppStorage(SealUsageConsent.key) private var usageConsent = SealUsageConsent.undecided
+    @State private var usageAvailable = false
+    @State private var usageAlertPresented = false
+    @State private var usageDetailsRequested = false
     @State private var firstRunIgnoredImportID: UUID?
     @State private var firstRunCompletedNow = false
     @State private var selection: AppSection = .apps
@@ -110,7 +113,7 @@ struct RootTabView: View {
         let operationRouting = operationRouting(lifecycle)
         let urls = urlHandling(operationRouting)
         let appearance = appearancePresentation(urls)
-        return permissionHandling(firstRunHandling(integrityPresentation(appearance)))
+        return usageHandling(permissionHandling(firstRunHandling(integrityPresentation(appearance))))
             .task { await sourcesViewModel.loadLocalCache() }
             .task { await sourcesViewModel.loadOfficialPublicCache() }
             .task { await sourcesViewModel.restoreSourceDownloadStatus() }
@@ -204,6 +207,7 @@ struct RootTabView: View {
             }
         }
         .task(id: scenePhase) {
+            usageAvailable = false
             guard scenePhase == .active else { return }
             appsViewModel.resumeCellularInstallationAfterLaunch()
             if settingsViewModel.pairingRecord == nil {
@@ -211,6 +215,7 @@ struct RootTabView: View {
             }
             guard let config = await SealClientConfigurationStore.shared.configuration(force: true),
                   !Task.isCancelled else { return }
+            usageAvailable = config.usageStatistics == true
             if let shouldShow = config.showAppCollection, shouldShow != showsAppCollection {
                 showsAppCollection = shouldShow
             }
@@ -835,26 +840,70 @@ struct RootTabView: View {
         // Each column constrains its own content; the tab controller owns the whole window.
     }
 
-    private enum SetupPrompt: String, Identifiable {
-        case vpn, notifications
-        var id: String { rawValue }
-        var title: String { self == .vpn ? "开启内置回环" : "开启通知" }
-        var action: String { self == .vpn ? "允许配置" : "开启通知" }
-        var message: String {
-            self == .vpn
-                ? "配对、签名或续签需要连接设备时，Seal 会自动连接。可在「我的」→「设备」关闭。"
-                : "接收应用到期提醒、配对码和续签结果。"
-        }
+    private static let notificationOfferKey = "seal.setup.offeredNotifications.v1"
+
+    private var usageAction: SealUsageConsent.Action {
+        guard usageAvailable, permissionsFinished, scenePhase == .active, appsViewModel.appListLoadState != .loading,
+              !ProcessInfo.processInfo.arguments.contains(uiTestingAgreementAcceptedArgument) else { return .none }
+        let idle = selection == .apps && firstRunStatus != SealFirstRunEntry.welcome && !firstRunIsActive
+            && !isFirstRunWelcomePresented && !isVPNSetupPresented && !isTamperWarningPresented
+            && !shouldPresentIntegrityWarning && !launchCheckInProgress && !wantsAppearanceSheet
+            && sheetArbiter.isIdle && !wantsRemoteNoticePresentation && presentedAnnouncement == nil
+            && updateCoordinator.presentedNotice == nil && liveJITFailure == nil && activeExternalJITRequest == nil
+            && incomingURLQueue.requests.isEmpty && canPresentDeferredUpdate
+        return usageConsent.action(available: usageAvailable, foreground: scenePhase == .active,
+                                   idle: idle, details: usageDetailsRequested)
     }
 
-    private static let notificationOfferKey = "seal.setup.offeredNotifications.v1"
+    private func usageHandling<Content: View>(_ content: Content) -> some View {
+        let action = usageAction
+        return content
+            .alert(usageDetailsRequested ? SealUsageConsent.detailTitle : SealUsageConsent.title,
+                   isPresented: $usageAlertPresented) {
+                if !usageDetailsRequested {
+                    Button(SealUsageConsent.detailTitle) { usageDetailsRequested = true }
+                }
+                Button("允许共享") { usageConsent = .allowed }
+                Button("不共享", role: .cancel) { usageConsent = .declined }
+            } message: {
+                Text(usageDetailsRequested ? SealUsageConsent.details : SealUsageConsent.invitation)
+            }
+            .task(id: action) {
+                switch action {
+                case .none: return
+                case .ask, .details:
+                    // Let previous UIKit alerts finish dismissing, including the first page of this alert.
+                    do {
+                        try await Task.sleep(for: .milliseconds(action == .details ? 350 : 1200))
+                        while hasPresentedUIKitModal {
+                            try await Task.sleep(for: .milliseconds(350))
+                        }
+                    } catch { return }
+                    guard !Task.isCancelled, !usageAlertPresented, usageAction == action,
+                          UIApplication.shared.applicationState == .active else { return }
+                    usageAlertPresented = true
+                case .report:
+                    guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                          !Task.isCancelled else { return }
+                    let current = Bundle.main.bundleIdentifier ?? ""
+                    let record = appsViewModel.installedApps.first {
+                        SelfAppRecordSelection.matchesSealBundleIdentifier(current, record: $0)
+                    }
+                    let kind: SealUsageStatistics.SigningKind = record?.usesImportedSigningCertificate == true
+                        ? .certificate : (record?.accountID != nil ? .account : .unknown)
+                    await SealUsageStatistics.shared.record(version: version,
+                        system: ProcessInfo.processInfo.operatingSystemVersion.majorVersion, signing: kind)
+                }
+            }
+    }
 
     private func permissionHandling<Content: View>(_ content: Content) -> some View {
         content
-            .alert(item: $setupPrompt) { prompt in
-                Alert(title: Text(prompt.title), message: Text(prompt.message),
-                      primaryButton: .default(Text(prompt.action)) { respond(to: prompt, allow: true) },
-                      secondaryButton: .cancel(Text("稍后")) { respond(to: prompt, allow: false) })
+            .alert("开启内置回环", isPresented: $isVPNSetupPresented) {
+                Button("允许配置") { respondToVPNSetup(allow: true) }
+                Button("稍后", role: .cancel) { respondToVPNSetup(allow: false) }
+            } message: {
+                Text("配对、签名或续签需要连接设备时，Seal 会自动连接。可在「我的」→「设备」关闭。")
             }
             .task(id: scenePhase) {
                 if scenePhase == .active {
@@ -868,23 +917,16 @@ struct RootTabView: View {
             }
     }
 
-    private func respond(to prompt: SetupPrompt, allow: Bool) {
+    private func respondToVPNSetup(allow: Bool) {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
-            switch prompt {
-            case .vpn:
-                let tunnel = SealPacketTunnelController.shared
-                if allow { await tunnel.configureForAutomaticUse() }
-                else { tunnel.skipSetup() }
-            case .notifications:
-                if allow { await settingsViewModel.requestWelcomeNotifications() }
-            }
+            if allow { await SealPacketTunnelController.shared.configureForAutomaticUse() }
             await advancePermissions()
         }
     }
 
     private func advancePermissions() async {
-        guard !permissionsFinished, setupPrompt == nil else { return }
+        guard !permissionsFinished, !isVPNSetupPresented else { return }
         if ProcessInfo.processInfo.arguments.contains(uiTestingAgreementAcceptedArgument) {
             permissionsFinished = true
             return
@@ -892,17 +934,7 @@ struct RootTabView: View {
         let controller = SealPacketTunnelController.shared
         await controller.refreshStatus()
         let defaults = UserDefaults.standard
-        var next: SetupPrompt?
-        if controller.shouldOfferSetup {
-            next = .vpn
-        } else if !defaults.bool(forKey: Self.notificationOfferKey) {
-            if await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .notDetermined {
-                next = .notifications
-            } else {
-                defaults.set(true, forKey: Self.notificationOfferKey)
-            }
-        }
-        guard let next else {
+        guard controller.shouldOfferSetup || !defaults.bool(forKey: Self.notificationOfferKey) else {
             permissionsFinished = true
             return
         }
@@ -911,12 +943,18 @@ struct RootTabView: View {
               !sheetArbiter.isIdle || !canPresentDeferredUpdate || !incomingURLQueue.requests.isEmpty {
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
         }
-        guard !Task.isCancelled else { return }
-        switch next {
-        case .vpn: controller.skipSetup()
-        case .notifications: defaults.set(true, forKey: Self.notificationOfferKey)
+        guard !Task.isCancelled, !permissionsFinished, !isVPNSetupPresented else { return }
+        if controller.shouldOfferSetup {
+            controller.skipSetup()
+            isVPNSetupPresented = true
+            return
         }
-        setupPrompt = next
+        // The scheduler checks for .notDetermined before showing the system prompt.
+        if !defaults.bool(forKey: Self.notificationOfferKey) {
+            defaults.set(true, forKey: Self.notificationOfferKey)
+            await settingsViewModel.requestWelcomeNotifications()
+        }
+        permissionsFinished = true
     }
 
     private func firstRunHandling<Content: View>(_ content: Content) -> some View {
@@ -1362,7 +1400,7 @@ struct RootTabView: View {
     }
 
     private var wantsRemoteNoticePresentation: Bool {
-        permissionsFinished && (updateCoordinator.presentedNotice != nil || !pendingAnnouncements.isEmpty)
+        permissionsFinished && !usageAlertPresented && (updateCoordinator.presentedNotice != nil || !pendingAnnouncements.isEmpty)
             && sheetArbiter.isIdle
             && scenePhase == .active
             && firstRunStatus != SealFirstRunEntry.welcome

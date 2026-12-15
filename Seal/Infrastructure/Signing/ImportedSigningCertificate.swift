@@ -329,6 +329,13 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         if app.isSeal || app.replacesInstalledAppID != nil || app.belongsInInstalledList {
             return try BundleIDPolicy.targetBundleIdentifier(for: app, allowsEmoji: true)
         }
+        // A new certificate signature must never inherit an Apple ID draft.
+        if BundleIDPolicy.isEditable(app) {
+            if let draft = requested ?? app.certificateBundleIDDraft { return draft }
+            if app.belongsInSignedList, app.signedArtifactUsesImportedCertificate,
+               let signed = app.signedArtifactBundleIdentifier { return signed }
+            return app.originalBundleIdentifier
+        }
         return requested ?? app.preferredBundleIdentifier ?? app.originalBundleIdentifier
     }
 
@@ -484,6 +491,21 @@ struct PaidCertificateCheck: Sendable {
     let expires: Date
     let profiles: [Profile]
     let revocation: ImportedSigningCertificate.RevocationStatus
+
+    // Suggestions belong to this exact package of profiles, not the signer or team.
+    // Don't filter by the current draft: a mismatch is precisely when a user needs them.
+    func fixedBundleIDs(now: Date = Date()) -> [String] {
+        guard starts <= now, expires > now, revocation != .revoked else { return [] }
+        var ids = Set<String>()
+        for profile in profiles where profile.expires > now {
+            let id = profile.pattern
+            guard !id.contains("*"), id == id.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.hasPrefix("."), !id.hasSuffix("."), !id.contains(".."),
+                  BundleIDPolicy.validationError(for: id) == nil else { continue }
+            ids.insert(id)
+        }
+        return ids.sorted()
+    }
 
     func status(bundleID: String? = nil, now: Date = Date()) -> Status {
         if revocation == .revoked { return .revoked }

@@ -50,7 +50,7 @@ actor ImportWorkflow {
         self.makeID = makeID
     }
 
-    func prepare(sourceURL: URL, isSelfUpdate: Bool = false) async {
+    func prepare(sourceURL: URL, isSelfUpdate: Bool = false, directlyToPending: Bool = false) async {
         guard canPrepare else { return }
         await discardRetryDraft()
         if let cleanupFailure = lastCleanupFailure {
@@ -65,42 +65,45 @@ actor ImportWorkflow {
             stagedIPA = staged
             try Task.checkCancellation()
             let parsed = try parser.parse(url: staged.url)
-            let selfUpdateTarget: AppRecord?
-            let certificateImport = runningSealUsesDistributionCertificate
-                && matchesRunningSealSource(parsed)
-            if isSelfUpdate || certificateImport {
-                let records: [AppRecord]
-                do {
-                    records = try await appStore.fetchAll()
-                } catch {
+            let matchesRunning = matchesRunningSealSource(parsed)
+            let certificateImport = runningSealUsesDistributionCertificate && matchesRunning
+            let requiresTarget = isSelfUpdate || certificateImport
+            let records: [AppRecord]
+            do {
+                records = try await appStore.fetchAll()
+            } catch {
+                if requiresTarget {
                     throw Self.selfUpdateIdentityFailure(
                         reason: "无法读取当前 Seal 的本机记录，已停止更新以保护 Apple ID 和本机数据。"
                     )
                 }
-                selfUpdateTarget = try requireSelfUpdateTarget(
-                    parsed: parsed,
-                    records: records
-                )
+                records = []
+            }
+            let selfUpdateTarget: AppRecord?
+            if requiresTarget {
+                selfUpdateTarget = try requireSelfUpdateTarget(parsed: parsed, records: records)
+            } else if !directlyToPending, matchesRunning {
+                // Apple ID 签名版手动导入也核对当前实例。保留旧安装记录的原有匹配回退。
+                selfUpdateTarget = try? requireSelfUpdateTarget(parsed: parsed, records: records)
             } else {
                 selfUpdateTarget = nil
             }
-            // 版本检查：找同 Bundle ID 的已存在记录，比较版本
-            let versionCheck = try await checkVersion(
-                parsed: parsed,
-                selfUpdateTarget: selfUpdateTarget
+            let versionCheck = await checkVersion(
+                parsed: parsed, selfUpdateTarget: selfUpdateTarget, records: records
+            )
+            let offersCopy = !directlyToPending && versionCheck.offersSealCopy(
+                explicitUpdate: isSelfUpdate, hasRunningTarget: selfUpdateTarget != nil
             )
             let draft = ImportDraft(
                 appID: makeID(),
                 parsedIPA: parsed,
                 stagedIPA: staged,
                 versionCheck: versionCheck,
-                isSelfUpdate: versionCheck.bindsSealUpdate(
+                isSelfUpdate: offersCopy || versionCheck.bindsSealUpdate(
                     explicit: isSelfUpdate, certificateImport: certificateImport
                 ),
-                selfUpdateTargetRecordID: selfUpdateTarget?.id,
-                offersSealCopy: versionCheck.offersSealCopy(
-                    explicitUpdate: isSelfUpdate, certificateImport: certificateImport
-                )
+                selfUpdateTargetRecordID: (requiresTarget || offersCopy) ? selfUpdateTarget?.id : nil,
+                offersSealCopy: offersCopy
             )
             state = .awaitingConfirmation(draft)
         } catch is CancellationError {
@@ -126,20 +129,9 @@ actor ImportWorkflow {
     /// - 低版本 → .downgrade（需二次确认）
     private func checkVersion(
         parsed: ParsedIPA,
-        selfUpdateTarget: AppRecord?
-    ) async throws -> VersionCheckResult {
-        let records: [AppRecord]
-        do {
-            records = try await appStore.fetchAll()
-        } catch {
-            // 普通 IPA 可继续按新应用导入；明确的 Seal 自更新不能 fail-open。
-            if selfUpdateTarget != nil {
-                throw Self.selfUpdateIdentityFailure(
-                    reason: "无法读取 Seal 更新目标，已停止更新以保护 Apple ID 和本机数据。"
-                )
-            }
-            return .newApp
-        }
+        selfUpdateTarget: AppRecord?,
+        records: [AppRecord]
+    ) async -> VersionCheckResult {
         // 找同 Bundle ID 的已存在记录（包括 Seal 自更新）
         let existingSeal = selfUpdateTarget ?? Self.existingSealRecord(
                 for: parsed,

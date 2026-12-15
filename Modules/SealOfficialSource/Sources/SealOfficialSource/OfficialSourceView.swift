@@ -506,7 +506,7 @@ public struct OfficialSourceView: View {
                         .background(OfficialSourceScrollObserver { offset, height, remaining, moving, dragging, velocityY in
                             let shouldShow = showBackToTop ? offset > height : offset >= height * 2
                             if shouldShow != showBackToTop {
-                                withAnimation(.easeInOut(duration: 0.2)) { showBackToTop = shouldShow }
+                                showBackToTop = shouldShow
                             }
                             if remaining <= height { loadMoreAppsIfNeeded() }
                             endHint.update(offset: Double(offset), remaining: Double(remaining),
@@ -517,23 +517,14 @@ public struct OfficialSourceView: View {
                     .coordinateSpace(name: appListCoordinateSpace)
                     .scrollBounceBehavior(.always)
                     .overlay(alignment: .bottomTrailing) {
-                        if showBackToTop {
-                            Button {
-                                withAnimation(.smooth(duration: 0.42)) {
-                                    scrollProxy.scrollTo(appListTopAnchor, anchor: .top)
-                                }
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(style.accent)
-                                    .frame(width: 48, height: 48)
-                            }
-                            .buttonStyle(.plain)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                            .accessibilityLabel("回到顶部")
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 16)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        SourceListBackToTopButton(isVisible: showBackToTop, scrollToTop: {
+                            scrollProxy.scrollTo(appListTopAnchor, anchor: .top)
+                        }) {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(style.accent)
+                                .frame(width: 48, height: 48)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                         }
                     }
                     .onChange(of: search) { _, _ in

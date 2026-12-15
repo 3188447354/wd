@@ -86,8 +86,14 @@ struct ImportWorkflowTests {
         #expect(records.contains { $0.id == installed.id && $0.version == "1.1.1.17" })
     }
 
-    @Test(arguments: ["1.1.1.16", "1.1.1.18"], ["com.mjorb.seal", "app.example.installed"])
-    func certificateSealDifferentVersionCanBeImportedIndependently(version: String, sourceID: String) async throws {
+    @Test(arguments: ["1.1.1.16", "1.1.1.18"], [true, false])
+    func differentSealVersionCanBeImportedIndependently(version: String, certificate: Bool) async throws {
+        for sourceID in ["com.mjorb.seal", "app.example.installed"] {
+            try await verifySealCopy(version: version, sourceID: sourceID, certificate: certificate)
+        }
+    }
+
+    private func verifySealCopy(version: String, sourceID: String, certificate: Bool) async throws {
         let environment = try makeEnvironment()
         defer { try? FileManager.default.removeItem(at: environment.root) }
         let runningID = "app.example.installed"
@@ -105,10 +111,11 @@ struct ImportWorkflowTests {
         defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
         let workflow = ImportWorkflow(
             parser: IPAParserService(), fileStore: environment.fileStore, appStore: environment.appStore,
-            runningSealBundleIdentifier: runningID, runningSealUsesDistributionCertificate: true
+            runningSealBundleIdentifier: runningID, runningSealUsesDistributionCertificate: certificate
         )
         await workflow.prepare(sourceURL: source)
         let draft = try requireDraft(await workflow.state)
+        #expect(draft.isSelfUpdate)
         #expect(draft.offersSealCopy)
         #expect(draft.selfUpdateTargetRecordID == installed.id)
         await workflow.confirm(target: .newCopy)
@@ -123,6 +130,44 @@ struct ImportWorkflowTests {
         let records = try await environment.appStore.fetchAll()
         #expect(records.count == 2)
         #expect(records.contains { $0.id == installed.id && $0.version == installed.version && $0.belongsInInstalledList })
+    }
+
+    @Test(arguments: [true, false])
+    func updateAndDownloadEntriesKeepTheirExistingTargets(certificate: Bool) async throws {
+        let environment = try makeEnvironment()
+        defer { try? FileManager.default.removeItem(at: environment.root) }
+        let runningID = "app.example.installed"
+        let installed = AppRecord(
+            originalBundleIdentifier: "com.mjorb.seal", mappedBundleIdentifier: runningID,
+            name: "Seal", version: "1.0", buildNumber: "1", size: 1, state: .installed,
+            ipaRelativePath: "", isSeal: true, importedAt: Date()
+        )
+        try await environment.appStore.save(installed)
+        let source = try IPAArchiveFixture.make(apps: [
+            .init(directoryName: "Seal.app", bundleIdentifier: "com.mjorb.seal",
+                  name: "Seal", version: "1.0", buildNumber: "2")
+        ])
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let workflow = ImportWorkflow(
+            parser: IPAParserService(), fileStore: environment.fileStore, appStore: environment.appStore,
+            runningSealBundleIdentifier: runningID, runningSealUsesDistributionCertificate: certificate
+        )
+        await workflow.prepare(sourceURL: source, isSelfUpdate: true)
+        let update = try requireDraft(await workflow.state)
+        #expect(update.isSelfUpdate && !update.offersSealCopy)
+        #expect(update.selfUpdateTargetRecordID == installed.id)
+        await workflow.cancel()
+
+        await workflow.prepare(sourceURL: source, directlyToPending: true)
+        let download = try requireDraft(await workflow.state)
+        #expect(!download.offersSealCopy)
+        #expect(download.isSelfUpdate == certificate)
+        await workflow.cancel()
+
+        await workflow.prepare(sourceURL: source)
+        let manual = try requireDraft(await workflow.state)
+        #expect(manual.offersSealCopy && manual.selfUpdateTargetRecordID == installed.id)
+        await workflow.cancel()
     }
 
     @Test

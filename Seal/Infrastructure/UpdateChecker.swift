@@ -713,6 +713,7 @@ struct SealClientConfiguration: Decodable, Sendable {
 
     let schemaVersion: Int
     let showAppCollection: Bool?
+    let usageStatistics: Bool?
     let appCollectionMaintenance: SealAppCollectionMaintenance?
     let announcements: [Announcement]
     let links: Links

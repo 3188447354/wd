@@ -199,6 +199,33 @@ struct ContinuePendingCellularInstallationIntent: AppIntent {
 /// One foreground installation. Only a verified result for the original app
 /// may release the selected external VPN. Never infer success from an exit URL.
 struct InstallationVPNRun {
+    enum Completion: Equatable { case answerExisting, stayInSeal, checkWiFiCleanup }
+
+    static func completion(hasRequest: Bool, isRenewal: Bool) -> Completion {
+        if hasRequest { return .answerExisting }
+        return isRenewal ? .stayInSeal : .checkWiFiCleanup
+    }
+
+    enum RestoreMode {
+        case compatibility, observe, trial
+
+        static var current: Self {
+            #if DEBUG && SEAL_SHARED_TUNNEL_TRIAL
+            return .trial
+            #elseif SEAL_LEGACY_CELLULAR_RESTORE
+            return .compatibility
+            #else
+            return .observe
+            #endif
+        }
+
+        func permits(_ kind: CellularTunnelEvidence.Kind, legacy: Bool) -> Bool {
+            // A different live tunnel cannot be controlled by the old request.
+            guard kind != .changed else { return false }
+            return legacy || (self == .trial && kind == .shared)
+        }
+    }
+
     enum Path { case wifi, cellular, cleanup }
     let id: UUID
     let appID: UUID
@@ -208,6 +235,37 @@ struct InstallationVPNRun {
     private(set) var decided = false
     private(set) var returned = false
     var receivedPlan = false
+    static let cellularRestoreDelay: Duration = .seconds(12)
+    var supportsResultCheck = false
+    private(set) var releasedCellularEarly = false
+    var beforePause: CellularTunnelEvidence?
+    var observedAttempt: UUID?
+    private(set) var restorationPending = false
+
+    mutating func requestedPause(request: UUID, evidence: CellularTunnelEvidence?) {
+        guard id == request, path == .cellular, !returned, !decided, !restorationPending else { return }
+        restorationPending = true
+        beforePause = evidence
+    }
+
+    mutating func confirmRestoration(request: UUID) {
+        guard request == id else { return }
+        restorationPending = false
+    }
+
+    /// Finish just the data-off step. This must never grant VPN disconnect
+    /// permission, confirm installation, or cause another submission.
+    mutating func releaseCellularIfStalled(
+        request: UUID, app: UUID, submittedAt: ContinuousClock.Instant,
+        sharedTunnel: Bool, now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        guard request == id, app == appID, path == .cellular, receivedPlan, supportsResultCheck, restorationPending,
+              !returned, !decided, !expired, verified == nil, !releasedCellularEarly,
+              sharedTunnel, submittedAt >= startedAt, now - submittedAt >= Self.cellularRestoreDelay else { return false }
+        releasedCellularEarly = true
+        return true
+    }
+
     var expired: Bool { startedAt.duration(to: .now) >= .seconds(900) }
 
     mutating func finish(app: UUID, installed: Bool, cancelled: Bool) {
@@ -229,7 +287,7 @@ struct InstallationVPNRun {
     }
 
     func shouldDisconnect(request: UUID, mode: String, ticket: String) -> Bool {
-        guard id == request, !decided, !returned, verified == true, !expired, mode == "disconnect" else { return false }
+        guard id == request, !decided, !returned, !restorationPending, verified == true, !expired, mode == "disconnect" else { return false }
         if path == .cleanup { return ticket == "install-cleanup" }
         return ticket == "install-connect" || ticket == "install-keep"
     }
@@ -238,11 +296,6 @@ struct InstallationVPNRun {
 /// The remote pairing service can be offline until cellular data is paused.
 /// Check the tunnel route first. The installation channel still verifies device identity.
 enum InstallationVPN {
-    private static func hasRoute() async -> Bool {
-        if await DeviceTunnelLink.hasStandardLoopbackRoute() { return true }
-        return await hasReachableService()
-    }
-
     // An idle utun or stale host route alone must not skip the Connect action.
     static func hasReachableService() async -> Bool {
         guard let interfaces = await DeviceTunnelLink.shortcutTunnelSnapshot(),
@@ -270,17 +323,30 @@ enum InstallationVPN {
         return action
     }
 
-    static func waitForRoute() async -> Bool {
-        let deadline = ContinuousClock.now + .seconds(8)
-        var seen = false
+    static func waitForReachableServiceAfterError() async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(3)
         repeat {
             guard !Task.isCancelled else { return false }
-            let ready = await hasRoute()
-            if ready && seen { return !Task.isCancelled }
-            seen = ready
-            try? await Task.sleep(for: .milliseconds(250))
+            if await hasReachableService() { return true }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return false }
         } while ContinuousClock.now < deadline
         return false
+    }
+
+    static func waitForRoute(cellular: Bool = false) async -> CellularTunnelEvidence? {
+        let deadline = ContinuousClock.now + .seconds(cellular ? 12 : 8)
+        var previous: CellularTunnelEvidence?
+        repeat {
+            guard !Task.isCancelled else { return nil }
+            let route = await DeviceTunnelLink.cellularTunnelEvidence()
+            let ready = route.hasStandardRoute ? true : await hasReachableService()
+            if ready, let previous, (!cellular || previous.link == route.link) {
+                return Task.isCancelled ? nil : route
+            }
+            previous = ready ? route : nil
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return nil }
+        } while ContinuousClock.now < deadline
+        return nil
     }
 }
 
@@ -330,7 +396,7 @@ struct RequiresCellularRenewalIntent: AppIntent {
         throw unknownNetwork
     }
 
-    static func requiresCellularRenewal() async throws -> Bool {
+    static func requiresCellularRenewal(rechecking: Bool = false) async throws -> Bool {
         let wifi = NWPathMonitor(requiredInterfaceType: .wifi)
         let cellular = NWPathMonitor(requiredInterfaceType: .cellular)
         defer {
@@ -349,6 +415,8 @@ struct RequiresCellularRenewalIntent: AppIntent {
             guard w == .unavailable, c == .usable else {
                 throw Self.unknownNetwork
             }
+            // Inspection has already waited for both the initial network and VPN.
+            if rechecking { return true }
             // Confirm the constrained paths again after transient route changes.
             try await Task.sleep(for: .milliseconds(350))
             if Self.status(wifi.currentPath, interface: .wifi) == .usable { return false }
@@ -544,8 +612,11 @@ struct PrepareRenewalVPNIntent: LiveActivityIntent {
             return .result(value: action)
         }
         guard route == "renew" else { return .result(value: "skip") }
-        let model = await shortcutRenewalModel()
-        let work = await model?.hasShortcutVPNWork() == true
+        guard let model = await shortcutRenewalModel() else {
+            throw ImportFailure(title: "Seal 尚未就绪", reason: "无法检查续签队列。",
+                                recovery: "打开 Seal 后重新运行快捷指令。", code: "SEAL-RENEW-CELLULAR")
+        }
+        let work = try await model.hasShortcutVPNWork()
         var active = vpnMode == "disconnect" ? nil : await DeviceTunnelLink.shortcutTunnelSnapshot()
         if work, active?.isEmpty == false, !SealVPNRoutePolicy.usesBuiltInTunnel,
            !(await InstallationVPN.hasReachableService()) {
@@ -912,7 +983,16 @@ struct NeedsStagedCellularRestorationIntent: LiveActivityIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
         guard let interruptedToken = SigningCoordinator.savedCellularRestorationToken() else {
-            return .result(value: false)
+            guard token.isEmpty, let model = SealAppEnvironment.container?.appsViewModel,
+                  let id = model.interruptedInstallationRestorationID() else { return .result(value: false) }
+            if await DeviceTunnelLink.hasUsableCellular() {
+                model.confirmInstallationRestoration(id: id)
+                return .result(value: false)
+            }
+            guard await RequiresCellularRenewalIntent.waitForCellularPath(available: false, timeout: 2) else {
+                return .result(value: false)
+            }
+            return .result(value: !Task.isCancelled && model.interruptedInstallationRestorationID() == id)
         }
         return .result(value: token.isEmpty || token == interruptedToken)
     }
@@ -926,9 +1006,10 @@ struct ConfirmCellularRestorationIntent: LiveActivityIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
         guard let model = await shortcutRenewalModel() else { return .result(value: false) }
         let interruptedToken = await model.stagedCellularRestorationTokenForShortcut()
-        guard await RequiresCellularRenewalIntent.waitForCellularPath(available: true, timeout: 6) else {
-            return .result(value: false)
-        }
+        let installation = model.interruptedInstallationRestorationID()
+        guard await RequiresCellularRenewalIntent.waitForCellularPath(available: true, timeout: 6),
+              !Task.isCancelled else { return .result(value: false) }
+        if let installation { model.confirmInstallationRestoration(id: installation) }
         if let interruptedToken {
             return .result(value: await model.confirmStagedCellularRestorationForShortcut(token: interruptedToken))
         }

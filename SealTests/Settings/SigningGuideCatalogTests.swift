@@ -21,6 +21,35 @@ struct SigningGuideCatalogTests {
         #expect(tunnel.steps.contains { $0.contains("内置回环") } == builtIn)
     }
 
+    @Test(arguments: [true, false], [true, false])
+    func uninstallHelpUsesAvailableTunnelAndExplainsRefresh(phone: Bool, builtIn: Bool) throws {
+        let groups = SigningGuideCatalog.groups(phonePairing: phone, builtInTunnel: builtIn)
+        let index = SigningGuideSearchIndex(groups)
+        let faq = try #require(groups.first { $0.title == "常见问题" })
+        let article = try #require(faq.articles.first { $0.title.contains("卸载") })
+        #expect(article.steps.first?.contains("内置回环") == builtIn)
+        #expect(article.steps.last?.contains("下拉刷新") == true)
+        #expect(article.answers.contains { $0.text.contains("从主屏幕移除") })
+        #expect(article.answers.contains { $0.text.contains("30 秒") })
+        for query in ["卸载", "桌面卸载", "没开回环", "已安装不消失", "下拉刷新", "xiezai", "zhuomianxiezai"] {
+            #expect(index.results(for: query).first?.articles.first?.id == article.id, "query \(query)")
+        }
+    }
+
+    @Test
+    func findsDownloadCenterByNameAndCommonActions() throws {
+        let groups = SigningGuideCatalog.groups(phonePairing: true, builtInTunnel: false)
+        let index = SigningGuideSearchIndex(groups)
+        let section = try #require(groups.first { $0.title == "更多功能" })
+        let article = try #require(section.articles.first { $0.title == "下载中心" })
+        for query in ["下载中心", "xiazaizhongxin", "xzzx", "暂停下载", "批量导入", "下载记录", "删除下载"] {
+            #expect(index.results(for: query).first?.articles.first?.id == article.id, "query \(query)")
+        }
+        for query in ["导入待安装", "导出 LiveContainer", "添加到待签名应用", "移除下载记录"] {
+            #expect(index.results(for: query).flatMap(\.articles).contains { $0.id == article.id })
+        }
+    }
+
     @Test
     func findsTitlesAnswersAndCommonSearchNames() {
         let groups = SigningGuideCatalog.groups(phonePairing: true, builtInTunnel: true)
@@ -33,6 +62,10 @@ struct SigningGuideCatalogTests {
         #expect(titles("vpn").contains(SigningGuideCatalog.shortcut.title))
         #expect(titles("小组件").contains("免费 Apple ID 能装几个？"))
         #expect(titles("udid").contains("付费证书能装几个？"))
+        #expect(titles("分享 IPA").first == "分享 IPA")
+        #expect(titles("补导IPA").first == "导入 IPA")
+        #expect(titles("验证页").first == "添加软件源")
+        #expect(titles("选择版本").first == "添加软件源")
         #expect(titles("没有这篇教程").isEmpty)
     }
 

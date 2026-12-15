@@ -239,6 +239,113 @@ struct ShortcutVPNRunTests {
 
 struct InstallationVPNRunTests {
     @Test
+    func directWiFiRenewalNeverLaunchesCleanupButAnswersAnExistingRequest() {
+        // Includes fallback to a full reinstall. The operation, not the signing strategy, decides.
+        #expect(InstallationVPNRun.completion(hasRequest: false, isRenewal: true) == .stayInSeal)
+        #expect(InstallationVPNRun.completion(hasRequest: false, isRenewal: false) == .checkWiFiCleanup)
+        for renewal in [true, false] {
+            #expect(InstallationVPNRun.completion(hasRequest: true, isRenewal: renewal) == .answerExisting)
+        }
+    }
+
+    @Test
+    func newTunnelEvidenceIsObservationalUnlessExplicitlyTesting() {
+        typealias Mode = InstallationVPNRun.RestoreMode
+        for kind in [CellularTunnelEvidence.Kind.shared, .dedicated, .unknown, .changed] {
+            for legacy in [true, false] {
+                let baseline = legacy && kind != .changed
+                #expect(Mode.compatibility.permits(kind, legacy: legacy) == baseline)
+                #expect(Mode.observe.permits(kind, legacy: legacy) == baseline)
+                #expect(Mode.trial.permits(kind, legacy: legacy) == (baseline || kind == .shared))
+            }
+        }
+    }
+
+    @Test(arguments: ["install-connect", "install-keep"])
+    func disconnectRequiresConfirmedRestorationOfThisRequest(ticket: String) {
+        let id = UUID(), app = UUID()
+        var run = InstallationVPNRun(id: id, appID: app, path: .cellular)
+        run.requestedPause(request: id, evidence: nil)
+        run.finish(app: app, installed: true, cancelled: false)
+        run.confirmRestoration(request: UUID())
+        #expect(run.restorationPending)
+        #expect(!run.shouldDisconnect(request: id, mode: "disconnect", ticket: ticket))
+        var timeout = run
+        let expiredDecision = timeout.consume(request: id, mode: "disconnect", ticket: ticket)
+        #expect(!expiredDecision)
+        timeout.confirmRestoration(request: id)
+        #expect(!timeout.shouldDisconnect(request: id, mode: "disconnect", ticket: ticket))
+        run.confirmRestoration(request: id)
+        #expect(!run.restorationPending)
+        #expect(!run.shouldDisconnect(request: id, mode: "keep", ticket: ticket))
+        #expect(run.shouldDisconnect(request: id, mode: "disconnect", ticket: ticket))
+    }
+
+    @Test
+    func onlyObservedSharedRouteQualifiesForDataRestoration() {
+        let shared = (host: "172.19.0.1", mask: "255.255.255.252")
+        let local = (host: "10.7.1.1", mask: "255.255.255.255")
+        #expect(DeviceTunnelLink.matchesSharedCellularTunnel([shared], dedicatedRoute: false))
+        #expect(!DeviceTunnelLink.matchesSharedCellularTunnel([], dedicatedRoute: false))
+        #expect(!DeviceTunnelLink.matchesSharedCellularTunnel([shared], dedicatedRoute: true))
+        #expect(!DeviceTunnelLink.matchesSharedCellularTunnel([local], dedicatedRoute: true))
+        #expect(!DeviceTunnelLink.matchesSharedCellularTunnel([shared, local], dedicatedRoute: false))
+        #expect(!DeviceTunnelLink.matchesSharedCellularTunnel([("198.18.0.1", shared.mask)], dedicatedRoute: false))
+        #expect(!DeviceTunnelLink.matchesSharedCellularTunnel([(shared.host, local.mask)], dedicatedRoute: false))
+    }
+
+    @Test(arguments: ["keep", "disconnect"])
+    func earlyCellularRestoreDoesNotAuthorizeDisconnect(mode: String) {
+        let id = UUID(), app = UUID()
+        var run = InstallationVPNRun(id: id, appID: app, path: .cellular)
+        run.receivedPlan = true
+        run.supportsResultCheck = true
+        let submitted = run.startedAt + .seconds(45)
+        func release(_ seconds: Int) -> Bool {
+            run.releaseCellularIfStalled(request: id, app: app, submittedAt: submitted,
+                                          sharedTunnel: true, now: submitted + .seconds(seconds))
+        }
+        #expect(!release(12))
+        run.requestedPause(request: id, evidence: nil)
+        #expect(!release(11))
+        #expect(release(12))
+        #expect(!release(13))
+        #expect(run.verified == nil)
+        #expect(!run.shouldDisconnect(request: id, mode: mode, ticket: "install-connect"))
+        run.finish(app: app, installed: true, cancelled: false)
+        #expect(!run.shouldDisconnect(request: id, mode: mode, ticket: "install-connect"))
+        run.confirmRestoration(request: id)
+        let disconnect = run.consume(request: id, mode: mode, ticket: "install-connect")
+        #expect(disconnect == (mode == "disconnect"))
+    }
+
+    @Test
+    func excludesUnrelatedAndCompletedInstallationsFromEarlyRestore() {
+        let id = UUID(), app = UUID()
+        for path in [InstallationVPNRun.Path.cellular, .wifi, .cleanup] {
+            var run = InstallationVPNRun(id: id, appID: app, path: path)
+            run.requestedPause(request: id, evidence: nil)
+            let issued = run.startedAt
+            func release(_ request: UUID, _ target: UUID, _ at: ContinuousClock.Instant, shared: Bool = true) -> Bool {
+                run.releaseCellularIfStalled(request: request, app: target, submittedAt: at,
+                                              sharedTunnel: shared, now: issued + .seconds(60))
+            }
+            #expect(!release(id, app, issued))
+            run.receivedPlan = true
+            #expect(!release(id, app, issued))
+            run.supportsResultCheck = true
+            #expect(!release(id, app, issued, shared: false))
+            #expect(!release(UUID(), app, issued))
+            #expect(!release(id, UUID(), issued))
+            #expect(!release(id, app, issued - .seconds(1)))
+            if path != .cellular { #expect(!release(id, app, issued)) }
+            run.finish(app: app, installed: false, cancelled: true)
+            #expect(!release(id, app, issued))
+            #expect(!run.releasedCellularEarly)
+        }
+    }
+
+    @Test
     func anEarlyReturnPreventsALateDisconnect() {
         let id = UUID(), app = UUID()
         var run = InstallationVPNRun(id: id, appID: app, path: .wifi)

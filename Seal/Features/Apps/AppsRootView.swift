@@ -134,6 +134,7 @@ struct AppsRootView: View {
         .onChange(of: sheetArbiter.isIdle) { _, _ in openSigningWidgetApp() }
         .onChange(of: scenePhase) { phase in
             guard phase == .active else { return }
+            _ = consumeDeferredInstalledIPAImport()
             requestSettledBackgroundBatchResultPresentation()
             guard hasStartedInitialAppLoad else { return }
             viewModel.recheckLocalOTAInstallations()
@@ -234,6 +235,8 @@ struct AppsRootView: View {
 
     private func handleSheetTransition(from previous: ArbitratedSheet?, to current: ArbitratedSheet?) {
         if current == nil {
+            // 导入可能在另一张排队的抽屉退场后才能继续。
+            if consumeDeferredInstalledIPAImport() || viewModel.isImporterPresented { return }
             presentInstalledRowIfReady()
             // 恢复失败释放的空结果不能立即再次认领，等待下一次业务事件。
             if previous != .batchResult && sheetArbiter.isIdle {
@@ -268,6 +271,7 @@ struct AppsRootView: View {
                 // 根层从“我的”切回“应用”后重试；前一次若在后台或 tab 不可见时到达，
                 // 通知标记仍保留，直到结果抽屉实际出现才清除。
                 guard isActive else {
+                    deferredInstalledIPAImport = false
                     installedRowIntent = nil
                     cancelPendingIPAShare()
                     if !isDeletingPendingApps { endPendingAppSelection() }
@@ -372,7 +376,8 @@ struct AppsRootView: View {
                     if isSelectingPendingApps {
                         Text("已选择 \(selectedPendingAppIDs.count) 项")
                     } else if let selected {
-                        AppDetailView(appID: selected.id, viewModel: viewModel, inlineAction: {
+                        AppDetailView(appID: selected.id, viewModel: viewModel,
+                                      onImport: requestInstalledIPAImport, inlineAction: {
                             openApp(selected, in: mode)
                         })
                         .id(selected.id)
@@ -512,10 +517,7 @@ struct AppsRootView: View {
                     installedActionApp = nil
                     detailApp = nil
                 },
-                onImport: {
-                    deferredInstalledIPAImport = true
-                    installedActionApp = nil
-                }
+                onImport: requestInstalledIPAImport
             )
             .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.hidden)
@@ -547,10 +549,8 @@ struct AppsRootView: View {
                     )
                 }
         }
-        .sheet(item: $detailApp, onDismiss: {
-            _ = sheetArbiter.sheetDidDismiss(.detail)
-        }) { app in
-            AppDetailView(appID: app.id, viewModel: viewModel)
+        .sheet(item: $detailApp, onDismiss: detailSheetDismissed) { app in
+            AppDetailView(appID: app.id, viewModel: viewModel, onImport: requestInstalledIPAImport)
         }
         .alert(deleteAlertTitle, isPresented: Binding(
             get: { pendingDeleteApp != nil || isShowingPendingDeleteConfirmation },
@@ -1303,7 +1303,8 @@ struct AppsRootView: View {
     }
 
     private func requestInstalledRow(_ app: AppRecord, destination: InstalledRowIntent.Destination) {
-        guard installedActionApp == nil, detailApp == nil else { return }
+        guard installedActionApp == nil, detailApp == nil, !deferredInstalledIPAImport,
+              !viewModel.isImporterPresented else { return }
         installedRowIntent = InstalledRowIntent(id: app.id, destination: destination)
         guard sheetArbiter.isIdle else { return }
         // 有真实、可恢复的批次结果时先交给它；失效的通知不能一直拦截点击。
@@ -1508,8 +1509,26 @@ struct AppsRootView: View {
         consumeDeferredRenewalIfArbitrationAllows()
     }
 
+    // 两个入口都由应用页关闭当前抽屉。文件选择器只能在 onDismiss 释放呈现层后打开。
+    private func requestInstalledIPAImport() {
+        guard !deferredInstalledIPAImport, !viewModel.isImporterPresented else { return }
+        switch sheetArbiter.current {
+        case .detail, .installedAction:
+            deferredInstalledIPAImport = true
+            installedRowIntent = nil
+            dismissCurrentArbitratedSheet()
+        default:
+            break
+        }
+    }
+
+    private func detailSheetDismissed() {
+        _ = sheetArbiter.sheetDidDismiss(.detail)
+        _ = consumeDeferredInstalledIPAImport()
+    }
+
     private func consumeDeferredInstalledIPAImport() -> Bool {
-        guard deferredInstalledIPAImport, sheetArbiter.isIdle else { return false }
+        guard deferredInstalledIPAImport, sheetArbiter.isIdle, isActiveTab, scenePhase == .active else { return false }
         deferredInstalledIPAImport = false
         viewModel.presentImporter(reportConflict: true)
         return true

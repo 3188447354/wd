@@ -1,5 +1,11 @@
 import Foundation
 
+struct PendingCellularSubmission: Sendable, Equatable {
+    let attempt: UUID
+    let startedAt: ContinuousClock.Instant
+    let verifiedHost: String?
+}
+
 struct VerifiedDeviceConnection: Equatable, Sendable {
     let deviceIdentifier: String
     let usesTunnel: Bool
@@ -32,6 +38,8 @@ protocol InstallChannel: Actor {
     func requireReadyForSigning() async throws
     func verifiedDeviceIdentifier() async -> String?
     func verifiedConnectionSnapshot() async -> VerifiedDeviceConnection?
+    /// Native submission time only while an ordinary cellular install is awaiting its reply.
+    func pendingCellularSubmission(for bundleID: String) async -> PendingCellularSubmission?
     func storedDeviceIdentifier() async -> String?
     func reset() async
     /// 清除「失败熔断」，让下一次 `start()` 真正重跑完整隧道诊断。
@@ -122,6 +130,7 @@ extension InstallChannel {
     func startForStagedCellularRenewal() async throws -> String { try await startForCellularRenewal() }
     func verifiedDeviceIdentifier() async -> String? { nil }
     func verifiedConnectionSnapshot() async -> VerifiedDeviceConnection? { nil }
+    func pendingCellularSubmission(for bundleID: String) async -> PendingCellularSubmission? { nil }
     func storedDeviceIdentifier() async -> String? { nil }
     func reset() async {}
 

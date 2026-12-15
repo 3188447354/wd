@@ -37,8 +37,8 @@ enum VersionCheckResult: Equatable, Sendable {
 
 extension VersionCheckResult {
     /// 同一构建已有独立的选择弹窗，应用内主动检查更新仍只走自更新。
-    func offersSealCopy(explicitUpdate: Bool, certificateImport: Bool) -> Bool {
-        guard certificateImport, !explicitUpdate else { return false }
+    func offersSealCopy(explicitUpdate: Bool, hasRunningTarget: Bool) -> Bool {
+        guard hasRunningTarget, !explicitUpdate else { return false }
         switch self {
         case .upgrade, .downgrade, .buildUpgrade, .buildDowngrade: return true
         case .newApp, .alreadyLatest, .sameVersionRecovery, .missingInstalledVersion, .unreadableVersion:

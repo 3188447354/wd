@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import StikJIT
 
 struct InstalledAppActionSheet: View {
     let app: AppRecord
@@ -18,6 +19,8 @@ struct InstalledAppActionSheet: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var jitPhase: JITPhase = .idle
+    @State private var showJITScripts = false
+    @State private var selectedScript: JITScriptLibrary.Choice = .automatic
     @State private var jitFailure: ImportFailure?
     @State private var pendingJITFailure: ImportFailure?
     /// 每次开启用一个新的 ID；取消后旧任务的结果不再回写界面。
@@ -114,6 +117,13 @@ struct InstalledAppActionSheet: View {
                     .sealPrimaryAction(cornerRadius: 14)
                 }
             }
+        }
+        .task(id: JITEligibility.Install(app)) {
+            selectedScript = JITScriptLibrary.assignment(for: jitBundleIdentifier)
+            await viewModel.refreshLocalJITPermission(for: app)
+        }
+        .sheet(isPresented: $showJITScripts) {
+            JITScriptManager(appName: app.displayName, bundleID: jitBundleIdentifier, selection: $selectedScript)
         }
         .alert(item: $jitFailure) { failure in
             Alert(
@@ -305,14 +315,17 @@ struct InstalledAppActionSheet: View {
 
     // MARK: - JIT
 
-    /// 所有有 Bundle ID 的已安装应用都允许发起 JIT；Seal 自身不显示闪电按钮
-    /// （给 Seal 自己开 JIT 没有意义，也容易误触）。
     private var canEnableJIT: Bool {
-        jitBundleIdentifier.isEmpty == false && app.isSeal == false
+        let selection = JITEligibility.Install(app)
+        return !isRunningSeal && viewModel.canEnableJIT(for: selection, requestedID: selection.bundleID)
     }
 
-    private var jitBundleIdentifier: String {
-        app.mappedBundleIdentifier ?? app.preferredBundleIdentifier ?? app.originalBundleIdentifier
+    private var jitBundleIdentifier: String { JITEligibility.Install(app).bundleID }
+
+    private func selectScript(_ choice: JITScriptLibrary.Choice) {
+        JITScriptLibrary.assign(choice, to: jitBundleIdentifier)
+        selectedScript = choice
+        startJIT()
     }
 
     /// 应用名右侧的闪电：主题色待机；点击后聚能；成功变金色并释放。
@@ -344,11 +357,27 @@ struct InstalledAppActionSheet: View {
         .buttonStyle(.plain)
         .disabled(jitPhase == .launching || jitPhase == .done)
         .contextMenu {
-            if jitPhase == .idle {
-                Button("通用脚本") { startJIT(scriptName: "universal") }
-                Button("旧版脚本") { startJIT(scriptName: "legacy") }
-                Button("Geode") { startJIT(scriptName: "Geode") }
-                Button("maciOS") { startJIT(scriptName: "maciOS") }
+            if jitPhase == .idle, StikJIT.isTXMPresent != false {
+                Button {
+                    selectScript(.automatic)
+                } label: {
+                    if selectedScript == .automatic { Label("自动选择", systemImage: "checkmark") }
+                    else { Text("自动选择") }
+                }
+                ForEach(JITScriptLibrary.builtins, id: \.self) { name in
+                    Button {
+                        selectScript(.bundled(name))
+                    } label: {
+                        if selectedScript == .bundled(name) {
+                            Label(JITScriptLibrary.title(name), systemImage: "checkmark")
+                        } else { Text(JITScriptLibrary.title(name)) }
+                    }
+                }
+                if case .local(let name, _) = selectedScript {
+                    Button { startJIT() } label: { Label(name, systemImage: "checkmark") }
+                }
+                Divider()
+                Button("管理脚本") { showJITScripts = true }
             }
         }
         .accessibilityLabel(
@@ -358,7 +387,10 @@ struct InstalledAppActionSheet: View {
                     ? "正在为\(app.displayName)开启 JIT"
                     : jitPhase == .done ? "JIT 已启用" : "为\(app.displayName)开启 JIT"
         )
-        .accessibilityHint(jitPhase == .launching ? "正在等待设备返回 JIT 结果" : "")
+        .accessibilityHint(
+            jitPhase == .launching ? "正在等待设备返回 JIT 结果"
+                : jitPhase == .idle && StikJIT.isTXMPresent != false ? "长按可选择或管理脚本" : ""
+        )
     }
 
     private var jitActiveColor: Color {
@@ -417,11 +449,11 @@ struct InstalledAppActionSheet: View {
         }
     }
 
-    private func startJIT(scriptName: String? = nil) {
-        guard jitPhase == .idle else { return }
+    private func startJIT() {
+        guard canEnableJIT, jitPhase == .idle else { return }
         pendingJITFailure = nil
         beginChargeAnimation()
-        let bundleIdentifier = jitBundleIdentifier
+        let install = JITEligibility.Install(app)
         let displayName = app.displayName
         let runID = UUID()
         jitRunID = runID
@@ -435,9 +467,9 @@ struct InstalledAppActionSheet: View {
             guard jitPhase == .handoff, jitRunID == runID else { return }
             setJITPhase(.launching)
             let failure = await viewModel.enableJIT(
-                bundleIdentifier: bundleIdentifier,
+                bundleIdentifier: install.bundleID,
                 appName: displayName,
-                requestedScriptName: scriptName
+                expectedInstall: install
             )
             guard jitRunID == runID else { return }
             if let failure {

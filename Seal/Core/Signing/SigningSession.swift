@@ -66,7 +66,8 @@ struct SigningSession: Identifiable, Equatable, Sendable {
     let account: AppleAccountRecord?
     let importedCertificateID: String?
     let importedCertificateName: String?
-    let appGroupChoices: CertificateAppGroups.Choices
+    var appGroupChoices: CertificateAppGroups.Choices
+    var groupReview: CertificateAppGroups.Review?
     let requestedBundleIdentifier: String?
     // var：签名开始时可能为 nil（签名时才申请证书），证书确定后由回调回写，
     // 让进度/失败回看界面显示真实证书而非“未准备”。

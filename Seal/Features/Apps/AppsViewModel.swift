@@ -217,7 +217,7 @@ private final class JITScriptProgressCollector: @unchecked Sendable {
 
     func append(_ line: String) {
         guard let localized = Self.localize(line) else { return }
-        record(localized, startsScript: localized == "脚本开始附加目标进程")
+        record(localized, startsScript: localized == "脚本开始附加目标进程" || localized == "设备已确认附加目标进程")
     }
 
     func record(_ stage: String, startsScript: Bool = false) {
@@ -624,6 +624,7 @@ final class AppsViewModel: ObservableObject {
     private var localOTAReconciliationTask: Task<Void, Never>?
     private var automaticStorageTask: Task<Void, Never>?
     private var installedRecordRecoveryTask: Task<Void, Never>?
+    private var groupResponse: (sessionID: UUID, result: AsyncStream<CertificateAppGroups.Choices>.Continuation)?
     private var signingTask: Task<Void, Never>? {
         didSet { refreshBackgroundWorkActivity() }
     }
@@ -684,6 +685,48 @@ final class AppsViewModel: ObservableObject {
     /// 近期因「未受信任」失败的 JIT 目标：冷却期内不再发起原生 launch，
     /// 避免 iOS 反复弹出「未受信任的开发者」把手机卡住（真机反馈）。
     private var untrustedJITTargets: [String: Date] = [:]
+    @Published private var installedJITPermissions: [JITEligibility.Install: Bool] = [:]
+
+    func canOfferJIT(for app: AppRecord) -> Bool {
+        let key = JITEligibility.Install(app)
+        return JITEligibility.canOffer(app, devicePermission: installedJITPermissions[key])
+    }
+
+    // The sheet may still hold its original record when a background refresh finishes.
+    func canEnableJIT(for selection: JITEligibility.Install, requestedID: String) -> Bool {
+        installedApps.contains {
+            selection.matches($0, requestedID: requestedID) && canOfferJIT(for: $0)
+        }
+    }
+
+    func refreshLocalJITPermission(for app: AppRecord) async {
+        let key = JITEligibility.Install(app)
+        guard !app.isSeal, JITEligibility.isTarget(key.bundleID),
+              let permission = await InstalledAppScanner().jitPermission(for: key.bundleID),
+              !Task.isCancelled, installedApps.contains(where: { JITEligibility.Install($0) == key }),
+              installedJITPermissions[key] != false, installedJITPermissions[key] != permission else { return }
+        installedJITPermissions[key] = permission
+    }
+
+    // A failed scan is not proof of an uninstall. Replace only with a verified inventory.
+    private func updateJITPermissions(_ snapshot: [DeviceInstalledApplicationSummary], records: [AppRecord]) {
+        let inventory = Dictionary(snapshot.map { ($0.bundleIdentifier.lowercased(), $0) },
+                                   uniquingKeysWith: { first, _ in first })
+        var permissions: [JITEligibility.Install: Bool] = [:]
+        for app in records where !app.isSeal {
+            let key = JITEligibility.Install(app)
+            guard let device = inventory[key.bundleID.lowercased()],
+                  device.shortVersion.isEmpty || device.shortVersion == key.version,
+                  device.buildNumber.isEmpty || device.buildNumber == key.build,
+                  device.teamIdentifier == nil || key.team == nil || device.teamIdentifier == key.team
+            else {
+                permissions[key] = false
+                continue
+            }
+            permissions[key] = device.profileValidated == false ? false : device.allowsJITDebugging
+        }
+        if installedJITPermissions != permissions { installedJITPermissions = permissions }
+    }
     private let untrustedJITCooldown: TimeInterval = 600
     private var hasLoaded = false
     private var loadGeneration = 0
@@ -979,6 +1022,7 @@ final class AppsViewModel: ObservableObject {
     }
 
     func finalizeOperationDismissal() {
+        if signingSession?.groupReview != nil { cancelSigning() }
         if isSigningCancellationDismissing {
             isSigningCancellationDismissing = false
             signingSession = nil
@@ -2574,6 +2618,7 @@ final class AppsViewModel: ObservableObject {
                 return false
             }
 
+            let inventoryRecords = installedApps
             let deviceSnapshot: [DeviceInstalledApplicationSummary]?
             if let installedAppScanner {
                 if operationCoordinator?.hasConflict(for: .scanningDeviceInventory) == true {
@@ -2631,6 +2676,10 @@ final class AppsViewModel: ObservableObject {
                     code: "SEAL-INSTALL-739"
                 )
                 return false
+            }
+
+            if let deviceSnapshot {
+                updateJITPermissions(deviceSnapshot, records: inventoryRecords)
             }
 
             // 两种清单路径都先核实 Seal 阳性对照，再完整收集缺失项，最后才改记录。
@@ -3406,44 +3455,9 @@ final class AppsViewModel: ObservableObject {
         shouldOpenSettings = true
     }
 
-    /// 通过 InstallationProxy 读取全部用户应用，供 JIT 列表展示；不预先按签名来源筛选。
-    func scanDeviceApplicationsForJIT() async -> DeviceJITApplicationScanResult? {
-        guard let installChannel, let installedAppScanner else { return nil }
-        do {
-            let deviceIdentifier = try await installChannel.start()
-            try? await logStore?.append(
-                category: .system,
-                level: .info,
-                message: "JIT 应用扫描：设备通道已就绪（\(deviceIdentifier.suffix(6))），读取全部用户应用。",
-                code: "SEAL-JIT-010"
-            )
-            guard let result = await installedAppScanner.scanJITApplications() else {
-                try? await logStore?.append(
-                    category: .system,
-                    level: .warning,
-                    message: "JIT 应用扫描失败：InstallationProxy 未能读取设备应用清单。",
-                    code: "SEAL-JIT-011"
-                )
-                return nil
-            }
-            if result.issue == .installationProxyFallback {
-                try? await logStore?.append(
-                    category: .system,
-                    level: .info,
-                    message: "JIT 应用扫描完成：已展示全部用户应用 \(result.candidateApplicationCount) 个，成功读取图标 \(result.iconCount) 个。",
-                    code: "SEAL-JIT-012"
-                )
-            }
-            return result
-        } catch {
-            try? await logStore?.append(
-                category: .system,
-                level: .warning,
-                message: "JIT 应用扫描失败：设备会话未就绪，未读取设备 App 清单。\(error)",
-                code: "SEAL-JIT-013"
-            )
-            return nil
-        }
+    private static var jitScriptChanged: ImportFailure {
+        ImportFailure(title: "请重新选择 JIT 脚本", reason: "无法确认应用或脚本仍与上次选择一致。",
+                      recovery: "长按闪电按钮，选择适用于该应用的脚本。", code: "SEAL-JIT-026")
     }
 
     private var activeJITProgress: JITScriptProgressCollector?
@@ -3460,7 +3474,7 @@ final class AppsViewModel: ObservableObject {
         appName: String,
         processID: Int32? = nil,
         externalScript: VerifiedJITScript.Selection? = nil,
-        requestedScriptName: String? = nil,
+        expectedInstall: JITEligibility.Install? = nil,
         sourceScheme: String? = nil,
         keepLiveContainerInBackground: Bool = false
     ) async -> ImportFailure? {
@@ -3469,7 +3483,7 @@ final class AppsViewModel: ObservableObject {
             return ImportFailure(
                 title: "无法启用 JIT",
                 reason: "请求没有有效的 Bundle ID 或进程 ID。",
-                recovery: "从 JIT 应用列表选择应用后重试",
+                recovery: "在「已安装」中点开应用，再点闪电按钮。",
                 code: "SEAL-JIT-001"
             )
         }
@@ -3493,22 +3507,34 @@ final class AppsViewModel: ObservableObject {
             )
             return Self.untrustedJITFailure(appName: appName)
         }
-        if let app = apps.first(where: {
-            $0.belongsInInstalledList && $0.usesImportedSigningCertificate
-                && $0.mappedBundleIdentifier?.caseInsensitiveCompare(normalizedBundleIdentifier) == .orderedSame
-        }), let target = app.signingTargets.first(where: {
-            $0.bundleIdentifier.caseInsensitiveCompare(normalizedBundleIdentifier) == .orderedSame
-        }),
-           target.entitlements["get-task-allow"] == .bool(false) {
-            let failure = ImportFailure(
-                title: "这份签名未授权调试",
-                reason: "当前安装版本的描述文件关闭了 get-task-allow。",
-                recovery: "使用允许开发调试的描述文件重签并安装，再启用 JIT。",
-                code: "SEAL-JIT-022"
-            )
-            try? await logStore?.append(category: .system, level: .warning,
-                                       message: "JIT：\(appName) 已安装的 P12 描述文件未授权调试。", code: failure.code)
-            return failure
+        if let expectedInstall, let record = installedApps.first(where: {
+            expectedInstall.matches($0, requestedID: normalizedBundleIdentifier)
+        }) {
+            await refreshLocalJITPermission(for: record)
+        }
+        let installedRecord = installedApps.first {
+            JITEligibility.Install($0).bundleID.caseInsensitiveCompare(normalizedBundleIdentifier) == .orderedSame
+        }
+        // In-app and Shortcuts actions must still match the confirmed installation.
+        // A guest request may refer to a host that Seal did not install.
+        func confirmedTarget() -> Bool {
+            guard !Task.isCancelled, let expectedInstall else { return false }
+            return canEnableJIT(for: expectedInstall, requestedID: normalizedBundleIdentifier)
+        }
+        let eligible: Bool
+        if sourceScheme == nil || expectedInstall != nil {
+            eligible = confirmedTarget()
+        } else if let installedRecord {
+            eligible = JITEligibility.permission(for: installedRecord,
+                devicePermission: installedJITPermissions[.init(installedRecord)]) != false
+        } else {
+            eligible = normalizedBundleIdentifier.isEmpty || JITEligibility.isTarget(normalizedBundleIdentifier)
+        }
+        guard eligible else {
+            return ImportFailure(title: "无法启用 JIT",
+                reason: "当前安装版本未确认调试权限。",
+                recovery: "刷新已安装列表，或用允许调试的描述文件重新签名并安装。",
+                code: "SEAL-JIT-022")
         }
         guard let operationCoordinator else {
             return ImportFailure(
@@ -3529,35 +3555,37 @@ final class AppsViewModel: ObservableObject {
         }
         let txmPresence = StikJIT.isTXMPresent
         let requiresStikJIT = txmPresence != false
-        let scriptResource: String?
+        let scriptChoice: JITScriptLibrary.Choice?
+        let customSource: String?
         if requiresStikJIT {
-            switch externalScript ?? VerifiedJITScript.selection(name: requestedScriptName, payload: nil) {
-            case .bundled(let resource):
-                scriptResource = resource
-            case .automatic:
-                let installedRecord = apps.first {
-                    $0.belongsInInstalledList
-                        && ($0.mappedBundleIdentifier ?? $0.originalBundleIdentifier)
-                            .caseInsensitiveCompare(normalizedBundleIdentifier) == .orderedSame
-                }
-                scriptResource = VerifiedJITScript.defaultResource(
-                    for: installedRecord?.name ?? appName,
-                    bundleIdentifier: installedRecord?.originalBundleIdentifier ?? normalizedBundleIdentifier
-                )
-            case .unsupported:
-                let failure = ImportFailure(
-                    title: "没有可用的 JIT 脚本",
-                    reason: "此请求指定的脚本与 Seal 内置脚本不匹配。",
-                    recovery: "在发起请求的应用中选择对应的内置脚本，再试一次。",
-                    code: "SEAL-JIT-019"
-                )
-                try? await logStore?.append(category: .system, level: .warning,
-                                           message: failure.reason, code: failure.code)
-                return failure
+            let assignment = JITScriptLibrary.assignment(for: normalizedBundleIdentifier)
+            guard let choice = VerifiedJITScript.resolve(
+                externalScript, assignment: assignment, appName: installedRecord?.name ?? appName,
+                bundleID: installedRecord?.originalBundleIdentifier ?? normalizedBundleIdentifier
+            ) else {
+                return ImportFailure(title: "没有可用的 JIT 脚本",
+                    reason: "外部请求中的脚本与内置脚本不匹配。",
+                    recovery: "请在发起请求的应用中选择内置脚本。",
+                    code: "SEAL-JIT-019")
             }
+            scriptChoice = choice
+            if case .local = choice {
+                guard confirmedTarget(), processID == nil, externalScript == nil, sourceScheme == nil
+                else { return Self.jitScriptChanged }
+                do {
+                    customSource = try await Task.detached(priority: .userInitiated) {
+                        try JITScriptLibrary.shared.trustedSource(for: choice)
+                    }.value
+                } catch { return Self.jitScriptChanged }
+                guard !Task.isCancelled, JITScriptLibrary.assignment(for: normalizedBundleIdentifier) == choice,
+                      confirmedTarget()
+                else { return Self.jitScriptChanged }
+            } else { customSource = nil }
         } else {
-            scriptResource = nil
+            scriptChoice = nil
+            customSource = nil
         }
+        let scriptResource = customSource == nil ? scriptChoice?.name : "自定义"
 
         guard let operationLease = operationCoordinator.begin(.enablingJIT) else {
             return operationCoordinator.conflictFailure(requested: .enablingJIT)
@@ -3730,7 +3758,7 @@ final class AppsViewModel: ObservableObject {
         let jitWork: @Sendable () throws -> Void = {
             try jitProgress.checkYield()
             if requiresStikJIT {
-                guard let scriptResource else { throw StikJITError.scriptUnavailable }
+                guard let scriptChoice else { throw StikJITError.scriptUnavailable }
                 guard let pairingFileURL else {
                     throw NSError(
                         domain: "Seal.JIT",
@@ -3742,7 +3770,14 @@ final class AppsViewModel: ObservableObject {
                     .appendingPathComponent("Seal/StikJIT", isDirectory: true)
                 try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
                 let paths = DDIPaths.default(in: caches)
-                let selectedScript = try VerifiedJITScript.officialScript(named: scriptResource)
+                let selectedScript: StikJIT.Script
+                switch scriptChoice {
+                case .bundled(let name): selectedScript = try VerifiedJITScript.officialScript(named: name)
+                case .local:
+                    guard let customSource else { throw StikJITError.scriptUnavailable }
+                    selectedScript = .customBase64(Data(customSource.utf8).base64EncodedString())
+                case .automatic: throw StikJITError.scriptUnavailable
+                }
                 let verifiedScript = try VerifiedJITScript.prepare(selectedScript)
                 let configuration = StikJIT.Configuration(
                     deviceAddress: Minimuxer.tunnelHost,
@@ -3781,6 +3816,7 @@ final class AppsViewModel: ObservableObject {
                 logLiveContainerStage("已取得目标 PID \(targetPID)，正在连接调试服务")
                 // Use the prepared-session entry point so the verified device
                 // setup is not repeated after the target has been selected.
+                if customSource != nil { jitProgress.record("开始执行自定义脚本", startsScript: true) }
                 try StikJIT.enableJIT(
                     targetPID: targetPID,
                     pairingFile: pairingFileURL,
@@ -3813,6 +3849,20 @@ final class AppsViewModel: ObservableObject {
                 try Minimuxer.debugApp(appId: normalizedBundleIdentifier)
             }
         }
+        // Every entry point can foreground the target before the debug service replies.
+        // Request only the system handoff allowance, never the renewal audio session.
+        var handoffTask = UIBackgroundTaskIdentifier.invalid
+        @MainActor func endHandoff() {
+            guard handoffTask != .invalid else { return }
+            let task = handoffTask
+            handoffTask = .invalid
+            UIApplication.shared.endBackgroundTask(task)
+        }
+        handoffTask = UIApplication.shared.beginBackgroundTask(withName: "Seal JIT") {
+            MainActor.assumeIsolated { endHandoff() }
+        }
+        defer { endHandoff() }
+
         // Keep the operation and pairing leases until the native call returns.
         // Dismissing progress only dismisses the UI.
         nativeCleanupOwnsProgress = true
@@ -5713,6 +5763,34 @@ final class AppsViewModel: ObservableObject {
         return try await signingCoordinator.previewAppGroups(for: app, identity: identity, bundleID: bundleID)
     }
 
+    private func confirmGroups(_ review: CertificateAppGroups.Review, sessionID: UUID) async throws
+        -> CertificateAppGroups.Choices {
+        guard !Task.isCancelled, signingSession?.id == sessionID,
+              selectedOperationApp?.id == signingSession?.app.id else { throw CancellationError() }
+        let (responses, result) = AsyncStream.makeStream(of: CertificateAppGroups.Choices.self,
+                                                         bufferingPolicy: .bufferingOldest(1))
+        groupResponse = (sessionID, result)
+        signingSession?.groupReview = review
+        defer {
+            result.finish()
+            if groupResponse?.sessionID == sessionID { groupResponse = nil }
+            if signingSession?.id == sessionID { signingSession?.groupReview = nil }
+        }
+        for await accepted in responses {
+            guard !Task.isCancelled, signingSession?.id == sessionID else { break }
+            signingSession?.appGroupChoices.merge(accepted) { current, _ in current }
+            return accepted
+        }
+        throw CancellationError()
+    }
+
+    func acceptGroups(_ choices: CertificateAppGroups.Choices, sessionID: UUID) {
+        guard let response = groupResponse, response.sessionID == sessionID,
+              signingSession?.id == sessionID, signingSession?.groupReview?.accepts(choices) == true else { return }
+        response.result.yield(choices)
+        response.result.finish()
+    }
+
     func startSigningWithImportedCertificate(
         _ app: AppRecord, identity: ImportedSigningCertificate, displayName: String, requestedBundleID: String?,
         appGroupChoices: CertificateAppGroups.Choices = [:]
@@ -5729,7 +5807,7 @@ final class AppsViewModel: ObservableObject {
         signingSession = session
         signingTask = Task { [weak self] in
             guard let self else { return }
-            defer { signingTask = nil }
+            defer { if !Task.isCancelled || signingSession?.id == session.id { signingTask = nil } }
             guard let lease = await acquireOperation(.installing, appID: app.id) else {
                 if !Task.isCancelled, signingSession?.id == session.id {
                     let failure = operationConflictFailure(requested: .installing)
@@ -5748,6 +5826,10 @@ final class AppsViewModel: ObservableObject {
                 let completed = try await signingCoordinator.signWithImportedCertificate(
                     source: app, identity: identity, requestedBundleID: requestedBundleID,
                     appGroupChoices: appGroupChoices,
+                    reviewAppGroups: { [weak self] review in
+                        guard let self else { throw CancellationError() }
+                        return try await self.confirmGroups(review, sessionID: session.id)
+                    },
                     onInstallProgress: { [weak self] progress in
                         await self?.updateImportedInstallProgress(progress, sessionID: session.id)
                     }

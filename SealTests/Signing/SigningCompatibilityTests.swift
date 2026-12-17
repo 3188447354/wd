@@ -1,6 +1,5 @@
 import Foundation
 import Testing
-import ZIPFoundation
 @testable import Seal
 
 struct SigningCompatibilityTests {
@@ -159,30 +158,134 @@ extension SigningCompatibilityTests {
 }
 
 extension SigningCompatibilityTests {
-    @Test func previewMapsMainAndExtensionsFromAnUnsignedArchive() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ipa")
-        defer { try? FileManager.default.removeItem(at: file) }
-        do {
-            let archive = try Archive(url: file, accessMode: .create)
-            func add(_ path: String, _ data: Data) throws {
-                try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(data.count),
-                                     compressionMethod: .deflate) { offset, count in
-                    data.subdata(in: Int(offset)..<(Int(offset) + count))
-                }
-            }
-            // Minimal unsigned Mach-O header, no load commands or executable instructions.
-            let header = Data([0xcf, 0xfa, 0xed, 0xfe]) + Data(repeating: 0, count: 28)
-            let base = "Folder/Payload/Demo.app/"
-            for (path, suffix) in [("", ""), ("PlugIns/Share.appex/", ".share"),
-                                   ("Watch/Watch.app/PlugIns/Watch.appex/", ".watch")] {
-                let info = ["CFBundleIdentifier": "org.example.demo" + suffix, "CFBundleExecutable": "Test"]
-                try add(base + path + "Info.plist",
-                        PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0))
-                try add(base + path + "Test", header)
-            }
+    private func target(_ id: String, _ original: String, _ options: [String]) -> CertificateAppGroups {
+        .init(bundleID: id, original: original.isEmpty ? [] : [original],
+              profile: Policy.snapshot([Policy.groups: options]))
+    }
+
+    @Test func recommendationUsesOnlyAvailableGroupsAndConfirmsBeforeWriting() throws {
+        let ids = (1...5).map { "group.example.\($0)" }
+        let main = target("app", "group.original", ids.reversed())
+        let review = try #require(CertificateAppGroups.review([main], mainID: "app", explicit: [:],
+                                                              previous: [:], occupied: [ids[0]]))
+        #expect(review.suggestions == ["app": ids[1]])
+        #expect(review.accepts(review.suggestions))
+        #expect(review.accepts([:]))
+        #expect(!review.accepts(["app": "group.unauthorized"]))
+        #expect(!review.accepts(["app.other": ids[1]]))
+        #expect(main.planned(selecting: nil) == [])
+        for selection in [review.suggestions, ["app": ids[4]]] {
+            let approved = try #require(selection["app"])
+            var info: [String: Any] = [:]
+            main.updateMetadata(&info, selected: approved)
+            #expect(info["ALTAppGroups"] as? [String] == [approved])
+            let plan = Policy.plan(original: [Policy.groups: main.original], authorized: [Policy.groups: ids],
+                                   prepared: [:], requestedGroups: main.planned(selecting: approved),
+                                   keepPacketTunnel: false, removedClip: false, preferredGroup: approved)
+            #expect(plan.values[Policy.groups] as? [String] == [approved])
+            #expect(!CertificateAppGroups.matchesSignature([ids[2]], expected: [approved], preferred: approved))
         }
-        let items = try IPAAppGroupPreview.read(file, bundleID: "org.example.copy")
-        #expect(items.map(\.id) == ["org.example.copy", "org.example.copy.share"])
-        #expect(items.allSatisfy { $0.permissions.isEmpty })
+    }
+
+    @Test func sharedOriginalUsesCommonGrantAndRespectsExplicitTarget() throws {
+        let main = target("app", "group.old", ["group.a", "group.b", "group.c"])
+        let ext = target("app.ext", "group.old", ["group.b", "group.c"])
+        let unrelated = target("app.other", "", ["group.c"])
+        let targets = [ext, unrelated, main]
+        let auto = try #require(CertificateAppGroups.review(targets, mainID: "app", explicit: [:],
+                                                            previous: ["app": "group.c"], occupied: []))
+        #expect(auto.suggestions == ["app": "group.c", "app.ext": "group.c"])
+        let manual = try #require(CertificateAppGroups.review(targets, mainID: "app", explicit: ["app": "group.b"],
+                                                              previous: ["app": "group.c"], occupied: []))
+        #expect(manual.suggestions == ["app.ext": "group.b"])
+        #expect(!manual.accepts(["app": "group.c"]))
+        #expect(!manual.accepts(["app.ext": "group.a"]))
+        #expect(!manual.accepts(["app.other": "group.c"]))
+    }
+
+    @Test func suggestionsKeepIndependentContainersDistinctRegardlessOfEnumerationOrder() throws {
+        let a = target("a", "group.a", ["group.1", "group.2"])
+        let b = target("b", "group.b", ["group.1", "group.3"])
+        let c = target("c", "group.c", ["group.1", "group.3"])
+        for list in [[a, b, c], [c, a, b]] {
+            let review = try #require(CertificateAppGroups.review(list, mainID: "a", explicit: [:],
+                                                                  previous: [:], occupied: []))
+            #expect(Set(review.suggestions.values) == ["group.1", "group.2", "group.3"])
+            #expect(review.suggestions["a"] == "group.2")
+        }
+    }
+
+    @Test func mainGroupChangesFollowUntouchedSharedExtensionsOnly() throws {
+        let main = target("app", "group.old", ["group.a", "group.b", "group.c"])
+        let ext = target("app.ext", "group.old", ["group.a", "group.b"])
+        let other = target("app.other", "group.other", ["group.d"])
+        let review = try #require(CertificateAppGroups.review([main, ext, other], mainID: "app",
+                                                              explicit: [:], previous: [:], occupied: []))
+        var choices = review.suggestions
+        var edited: Set<String> = []
+        review.select("group.b", for: "app", choices: &choices, edited: &edited)
+        #expect(choices == ["app": "group.b", "app.ext": "group.b", "app.other": "group.d"])
+        review.select("group.c", for: "app", choices: &choices, edited: &edited)
+        #expect(choices["app.ext"] == nil)
+        review.select("group.a", for: "app.ext", choices: &choices, edited: &edited)
+        review.select("group.b", for: "app", choices: &choices, edited: &edited)
+        #expect(choices["app.ext"] == "group.a")
+        review.select(nil, for: "app.ext", choices: &choices, edited: &edited)
+        review.select("group.a", for: "app", choices: &choices, edited: &edited)
+        #expect(choices["app.ext"] == nil)
+        #expect(review.accepts(choices))
+    }
+
+    @Test func noActionableOptionsDoNotPauseOrSuppressOtherTargets() throws {
+        let main = target("app", "group.old", ["group.available"])
+        let ext = target("app.ext", "group.old", [])
+        let expired = CertificateAppGroups(bundleID: "app.old", original: ["group.old"],
+            profile: Policy.snapshot([Policy.groups: ["group.old", "group.extra"]]), allowsSelection: false)
+        #expect(expired.planned(selecting: nil) == ["group.old"])
+        #expect(expired.planned(selecting: "group.extra") == nil)
+        #expect(CertificateAppGroups.review([ext, expired], mainID: "app", explicit: [:],
+                                            previous: [:], occupied: []) == nil)
+        let review = try #require(CertificateAppGroups.review([main, ext], mainID: "app",
+                                                              explicit: [:], previous: [:], occupied: []))
+        #expect(review.suggestions == ["app": "group.available"])
+        #expect(review.accepts(review.suggestions))
+    }
+
+    @Test func missingGrantNeverFabricatesGroupsOrBlocksContinuing() throws {
+        let empty = target("app", "group.old", ["*", "group.*"])
+        let denied = target("app.other", "group.new", [])
+        let taken = target("app.busy", "group.busy", ["group.taken"])
+        let review = try #require(CertificateAppGroups.review([empty, denied, taken], mainID: "app",
+                                                              explicit: [:], previous: [:], occupied: ["group.taken"]))
+        #expect(review.suggestions.isEmpty)
+        #expect(review.accepts([:]))
+        #expect(!review.accepts(["app.other": "group.taken"]))
+        #expect(review.accepts(["app.busy": "group.taken"]))
+        let incompatible = [target("main", "group.shared", ["group.a"]), target("ext", "group.shared", ["group.b"])]
+        #expect(CertificateAppGroups.review(incompatible, mainID: "main", explicit: [:],
+                                            previous: [:], occupied: [])?.suggestions.isEmpty == true)
+    }
+
+    @Test func exactUndeclaredAndManualDoNotTriggerReview() {
+        let exact = target("app", "group.a", ["group.a", "group.b"])
+        let ext = target("app.ext", "", ["group.a"])
+        let manual = target("app.helper", "group.missing", ["group.a"])
+        #expect(CertificateAppGroups.review([exact, ext, manual], mainID: "app",
+                                            explicit: ["app.helper": "group.a"], previous: [:], occupied: []) == nil)
+        #expect(exact.planned(selecting: nil) == ["group.a"])
+        #expect(ext.planned(selecting: nil) == [])
+        #expect(manual.restorable(["app": "group.a"]) == nil)
+        #expect(manual.restorable(["app.helper": "group.b"]) == nil)
+        #expect(manual.restorable(["app.helper": "group.a"]) == "group.a")
+        #expect(exact.restorable(["app": "group.b"]) == nil)
+    }
+
+    @Test func resettingAutomaticOrChangingSelectionResignsCachedPackage() {
+        let saved = ["app": "group.a"]
+        #expect(CertificateAppGroups.permitsCachedSelection(nil, saved: [:]))
+        #expect(CertificateAppGroups.permitsCachedSelection(saved, saved: saved))
+        #expect(!CertificateAppGroups.permitsCachedSelection([:], saved: [:]))
+        #expect(!CertificateAppGroups.permitsCachedSelection([:], saved: saved))
+        #expect(!CertificateAppGroups.permitsCachedSelection(["app": "group.b"], saved: saved))
     }
 }

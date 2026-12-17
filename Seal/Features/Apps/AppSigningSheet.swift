@@ -123,7 +123,12 @@ struct AppSigningSheet: View {
 
     var body: some View {
         Group {
-            if viewModel.signingSession?.app.id == app.id {
+            if let session = viewModel.signingSession, session.app.id == app.id, let review = session.groupReview {
+                CertificateGroupReview(review: review, cancel: { viewModel.cancelSigning() }) { choices in
+                    viewModel.acceptGroups(choices, sessionID: session.id)
+                }
+                .id(session.id)
+            } else if viewModel.signingSession?.app.id == app.id {
                 SigningProgressView(
                     viewModel: viewModel, settingsViewModel: settingsViewModel,
                     onFinish: onFinish, appliesFixedHeight: false,
@@ -146,7 +151,7 @@ struct AppSigningSheet: View {
         .sealFixedDrawerHeight(
             currentDrawerTier,
             animatesChanges: !reduceMotion,
-            scrollsContent: !isShowingSigningProgress
+            scrollsContent: !isShowingSigningProgress || isReviewingGroups
         )
         .onChange(of: viewModel.signingSession?.app.id, initial: true) { _, sessionAppID in
             if sessionAppID == app.id {
@@ -402,7 +407,12 @@ struct AppSigningSheet: View {
 
     /// 同一个 sheet 内部的三个分支（配置 / 分发更新 / 正在签名）高度不同，
     /// 由外层统一声明，避免分支切换时系统沿用上一个分支的高度。
+    private var isReviewingGroups: Bool {
+        viewModel.signingSession?.app.id == app.id && viewModel.signingSession?.groupReview != nil
+    }
+
     private var currentDrawerTier: SealDrawerHeightTier {
+        if isReviewingGroups { return .standard }
         if isShowingSigningProgress { return .operation }
         if distributionAction != nil {
             return isInstallingSignedArtifact || distributionInstallSubmitted ? .operation : .expanded
@@ -1063,7 +1073,7 @@ struct AppSigningSheet: View {
 
     private var installsExistingSignedArtifact: Bool {
         guard isPendingInstall, !requiresMemoryResign,
-              groupDraft == nil || selectedGroups == previousGroups,
+              groupDraft == nil || CertificateAppGroups.permitsCachedSelection(groupDraft?.choices, saved: previousGroups),
               SignedArtifactSnapshot.canReuseCustomization(workingApp) else { return false }
         let signed = SignedArtifactSnapshot.installationValidationRecord(from: workingApp)
         if useImportedCertificate, let requested = paidBundleIDDraft, requested != signed.mappedBundleIdentifier { return false }
@@ -1553,6 +1563,90 @@ struct BundleIDEditorDraft {
     }
 }
 
+/// Shown inline in place of progress so no second sheet races the signing drawer.
+private struct CertificateGroupReview: View {
+    let review: CertificateAppGroups.Review
+    let cancel: () -> Void
+    let confirm: (CertificateAppGroups.Choices) -> Void
+    @State private var choices: CertificateAppGroups.Choices
+    @State private var edited: Set<String> = []
+
+    init(review: CertificateAppGroups.Review, cancel: @escaping () -> Void,
+         confirm: @escaping (CertificateAppGroups.Choices) -> Void) {
+        self.review = review
+        self.cancel = cancel
+        self.confirm = confirm
+        _choices = State(initialValue: review.suggestions)
+    }
+
+    var body: some View {
+        SealDrawer(title: "确认 App Group", heightTier: .standard, appliesFixedHeight: false) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("原组未匹配。只为信任的应用选组，同组应用可以共享数据。")
+                    .font(.subheadline)
+                ForEach(review.items, id: \.target.bundleID) { item in
+                    let id = item.target.bundleID
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(id == review.mainID ? "主应用" : "扩展").font(.headline)
+                        if id != review.mainID {
+                            Text(verbatim: id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
+                        if item.target.options.isEmpty {
+                            Text("描述文件没有可选的授权组。").foregroundStyle(Color.sealWarning)
+                        } else {
+                            Menu {
+                                ForEach(item.target.options, id: \.self) { group in
+                                    Button { review.select(group, for: id, choices: &choices, edited: &edited) } label: {
+                                        let tag = review.occupied.contains(group) ? "（其他应用在用）"
+                                            : group == item.suggested ? "（推荐）" : ""
+                                        if choices[id] == group {
+                                            Label(group + tag, systemImage: "checkmark")
+                                        } else { Text(verbatim: group + tag) }
+                                    }
+                                }
+                                Button("不使用替代组") {
+                                    review.select(nil, for: id, choices: &choices, edited: &edited)
+                                }
+                            } label: {
+                                HStack {
+                                    Text(verbatim: choices[id] ?? "不使用替代组")
+                                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                    Spacer()
+                                    Image(systemName: "chevron.up.chevron.down")
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .tint(Color.sealAccent)
+                            if let group = choices[id] {
+                                if review.occupied.contains(group) {
+                                    Text("其他应用正在使用此组，请确认是否要共享数据。")
+                                        .font(.footnote).foregroundStyle(Color.sealWarning)
+                                } else if group == item.suggested {
+                                    Text("已推荐，可直接确认签名。").font(.footnote).foregroundStyle(.secondary)
+                                }
+                            } else if item.suggested == nil {
+                                Text("没有合适的推荐组，可点上方手动选择。").font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .sealContentCard(.compact)
+                }
+                Text(choices.count < review.items.count
+                     ? "未选组的应用或扩展仍可签名，依赖共享数据的功能可能无法使用。"
+                     : "如果应用只识别原组名，替代组可能无法使用。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        } footer: {
+            HStack(spacing: 12) {
+                Button("取消", action: cancel).sealOutlineAction(cornerRadius: 12)
+                Button(choices.isEmpty ? "继续签名" : "确认并签名") { confirm(choices) }
+                    .sealPrimaryAction(cornerRadius: 12)
+            }
+        }
+    }
+}
+
 private struct CertificateGroupEditor: View {
     let app: AppRecord
     let identity: ImportedSigningCertificate
@@ -1623,12 +1717,16 @@ private struct CertificateGroupEditor: View {
                 Text("原包未声明 App Group").font(.footnote).foregroundStyle(.secondary).padding(.top, 8)
             }
             ForEach(target.original, id: \.self) { group in
-                Text((missing.contains(group) ? "未匹配  " : "已匹配  ") + group)
+                Text((missing.contains(group) ? "原组未匹配  " : "已匹配  ") + group)
                     .font(.footnote).foregroundStyle(missing.contains(group) ? Color.sealWarning : .sealSuccess)
                     .textSelection(.enabled).padding(.top, 8)
             }
             Divider().padding(.top, 12)
             option("自动匹配", selected: current == nil) { choices[id] = nil }
+            if current == nil && target.needsReplacement && !target.options.isEmpty {
+                Text("没有同名组，签名时可确认替代组。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             ForEach(target.options, id: \.self) { group in
                 Divider()
                 option(group, selected: current == group) { choices[id] = group }

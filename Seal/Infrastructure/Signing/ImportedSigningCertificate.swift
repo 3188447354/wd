@@ -161,7 +161,7 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         let targets = app.pendingSignedSnapshot?.signingTargets ?? app.signingTargets
         return choices.filter { id, group in
             targets.contains { $0.bundleIdentifier == id &&
-                CertificateAppGroups.identifiers($0.signedPermissions ?? [:]).contains(group) }
+                CertificateAppGroups.firstGroup(in: $0.signedPermissions ?? [:]) == group }
         }
     }
 
@@ -379,6 +379,62 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         }
     }
 
+    // An alternative can supply a selected group only if it keeps the chosen
+    // signing identity, device eligibility and existing permissions intact.
+    struct GroupProfiles {
+        let plan: CertificateAppGroups
+        private let profiles: [ProfileCandidate]
+
+        init(bundleID: String, requested: SigningCompatibility.Snapshot, ranked: [ProfileCandidate],
+             device: String?, now: Date) {
+            let original = CertificateAppGroups.identifiers(requested)
+            let first = ranked.first
+            var eligible: [ProfileCandidate] = []
+            if let first, first.binding.expirationDate > now {
+                eligible.append(first)
+                let base = first.binding
+                let groups = SigningCompatibility.approvedGroups(original, profile: base.entitlements)
+                let permissions = requested.filter { key, value in
+                    key != SigningCompatibility.groups && value != .bool(false) && value != .array([])
+                        && base.entitlements[key]?.permits(value) == true
+                }
+                for item in ranked.dropFirst() {
+                    let other = item.binding
+                    guard other.expirationDate > now,
+                          other.teamIdentifier == base.teamIdentifier,
+                          other.bundleIdentifier == base.bundleIdentifier,
+                          item.distribution == first.distribution,
+                          other.entitlements["application-identifier"] == base.entitlements["application-identifier"],
+                          other.entitlements[SigningCompatibility.keychain] == base.entitlements[SigningCompatibility.keychain],
+                          SigningCompatibility.approvedGroups(groups, profile: other.entitlements) == groups,
+                          permissions.allSatisfy({ other.entitlements[$0.key]?.permits($0.value) == true }) else { continue }
+                    if item.distribution != .enterprise {
+                        if let device, !device.isEmpty {
+                            guard other.deviceIdentifiers.contains(where: { PairingDeviceIdentity.matches($0, device) })
+                                || (other.deviceIdentifiers.isEmpty && base.deviceIdentifiers.isEmpty) else { continue }
+                        } else {
+                            let devices = Set(other.deviceIdentifiers.map(PairingDeviceIdentity.canonical))
+                            guard !devices.isEmpty || base.deviceIdentifiers.isEmpty,
+                                  base.deviceIdentifiers.map(PairingDeviceIdentity.canonical).allSatisfy(devices.contains) else { continue }
+                        }
+                    }
+                    eligible.append(item)
+                }
+            }
+            profiles = eligible
+            plan = CertificateAppGroups(bundleID: bundleID, original: original,
+                                        profile: first?.binding.entitlements ?? [:], allowsSelection: !eligible.isEmpty,
+                                        alternativeProfiles: eligible.dropFirst().map { $0.binding.entitlements })
+        }
+
+        func profile(for group: String, now: Date) -> ProfileCandidate? {
+            guard plan.options.contains(group) else { return nil }
+            return profiles.first {
+                $0.binding.expirationDate > now && CertificateAppGroups.identifiers($0.binding.entitlements).contains(group)
+            }
+        }
+    }
+
     // The group editor and actual signing use exactly the same per-target profile ranking.
     static func rankedProfiles(_ available: [ProfileCandidate], bundleID: String,
                                requested: SigningCompatibility.Snapshot, device: String?, now: Date,
@@ -428,6 +484,11 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
             let aCoverage = SigningCompatibility.coverage(requested, profile: a.binding.entitlements)
             let bCoverage = SigningCompatibility.coverage(requested, profile: b.binding.entitlements)
             if aCoverage != bCoverage { return aCoverage > bCoverage }
+            if !requestedGroups.isEmpty && aGroupCoverage == 0 {
+                let availableA = CertificateAppGroups.hasSelectableGroup(a.binding.entitlements)
+                let availableB = CertificateAppGroups.hasSelectableGroup(b.binding.entitlements)
+                if availableA != availableB { return availableA }
+            }
             return a.binding.expirationDate > b.binding.expirationDate
         }
     }

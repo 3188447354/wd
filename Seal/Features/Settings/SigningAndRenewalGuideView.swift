@@ -152,17 +152,19 @@ struct SigningGuideArticle: Identifiable, Sendable {
     let keywords: String
     let addsShortcut: Bool
     let loopbackConfigurations: [LoopbackConfiguration]
+    let topics: [SigningGuideArticle]
     var id: String { title }
 
     init(_ title: String, _ steps: [String] = [], answers: [Answer] = [],
          keywords: String = "", addsShortcut: Bool = false,
-         loopbackConfigurations: [LoopbackConfiguration] = []) {
+         loopbackConfigurations: [LoopbackConfiguration] = [], topics: [SigningGuideArticle] = []) {
         self.title = title
         self.steps = steps
         self.answers = answers
         self.keywords = keywords
         self.addsShortcut = addsShortcut
         self.loopbackConfigurations = loopbackConfigurations
+        self.topics = topics
     }
 }
 
@@ -204,6 +206,62 @@ enum SigningGuideCatalog {
             note: "导入后开启 TUN。此配置只负责回环，不需要订阅或节点。"
         )
     ]
+
+    private static func jitGuide(phonePairing: Bool, tunnel: String) -> SigningGuideArticle {
+        let pairing = phonePairing
+            ? "在「我的」→「设备」点「开始设备配对」，按提示完成配对。"
+            : "在「我的」→「设备」点「导入配对文件」。没有文件时，先看「快速开始」里的「设备配对」。"
+        return .init("启用 JIT", [
+            "在「我的」→「设备」确认已配对。还没配对？先看「快速开始」里的「设备配对」。",
+            tunnel,
+            "打开「应用」→「已安装」，点开需要 JIT 的应用。",
+            "轻点应用名右侧的闪电按钮，等待应用启动。首次可能要下载开发者镜像，请保持联网。"
+        ], answers: [
+            .init("哪些应用需要 JIT？", "有些模拟器需要 JIT（即时编译）才能运行或加速。应用没要求就不用开。"),
+            .init("怎么确认已经开启？", "如果应用能显示 JIT 状态，以应用内的提示为准。闪电变金色时可能还在连接。失败时回到 Seal 查看提示。"),
+            .init("每次都要开吗？", "切到后台再回来通常不用。彻底退出应用、系统结束应用或设备重启后，需要重新启用。")
+        ], keywords: "开启JIT JIT教程 JIT怎么用 使用JIT 即时编译 模拟器 调试 闪电 StikDebug", topics: [
+            .init("看不到闪电或 JIT 启用失败", answers: [
+                .init("应用名旁没有闪电", "在「已安装」下拉刷新，再点开应用。已过期的应用先续签或重新签名。只有确认应用允许调试时才会显示闪电。Seal 自身不显示。"),
+                .init("怎么检查调试权限？", "打开「我的」→「签名证书」，选好账号或付费证书。点证书旁的「…」→「查看全部权限」，在对应的描述文件里找「允许调试应用」。若未授权，换用允许调试的描述文件重新签名并安装。"),
+                .init("只有设备绑定，没有配对", "仅绑定 UDID 无法启用 JIT。" + pairing),
+                .init("提示「无法准备 JIT」", "到「我的」→「设备」检查配对。需要脚本的设备还需要远程配对（Remote Pairing）。"),
+                .init("提示需要开发者模式", "打开系统「设置」→「隐私与安全」→「开发者模式」，按提示重启设备并确认开启。"),
+                .init("连接超时或镜像下载失败", "不要连续点闪电。检查网络，在「我的」→「设备」确认「回环隧道」显示「已连接」，稍后再试。"),
+                .init("提示「系统拒绝附加调试器」", "先停止其他工具对这个应用的调试，确认应用允许调试后再试。"),
+                .init("应用已打开，仍提示需要 JIT", "先确认应用版本支持当前系统。iOS 26 及以上还需要应用本身适配。若开发者指定了脚本，按「导入和切换 JIT 脚本」操作。")
+            ], keywords: "没有闪电 不显示闪电 JIT失败 无法启用JIT 调试失败 设备响应超时 开发者镜像下载失败 E96"),
+            .init("导入和切换 JIT 脚本", [
+                "在「应用」→「已安装」点开应用，长按闪电按钮，点「管理脚本」。通常选「自动选择」即可。",
+                "需要自定义脚本时，点「导入」，选择应用开发者提供的可信 .js 文件。",
+                "导入后，点脚本名称，确认来源后点「使用」。",
+                "回到应用操作页，轻点闪电按钮。Seal 会记住这个应用的选择。"
+            ], answers: [
+                .init("长按没有菜单？", "无需脚本的设备直接轻点闪电即可。"),
+                .init("怎样切换内置脚本？", "长按闪电，直接选择脚本就会启动应用。只想保存选择，先点「管理脚本」，再点脚本名称。"),
+                .init("脚本导入不了？", "请用 UTF-8 编码、大小不超过 1 MB 的 .js 文件。文件名不能与内置脚本重名。"),
+                .init("怎么管理自己的脚本？", "点「新建」可编写脚本。点脚本旁的「…」可编辑、分享或删除。编辑或删除后，使用它的应用会恢复「自动选择」。")
+            ], keywords: "管理脚本 自定义脚本 导入脚本 换脚本 自动选择 通用脚本 旧版脚本 Geode maciOS"),
+            .init("用快捷指令启用 JIT", [
+                "先在 Seal 的「应用」→「已安装」里点开应用，确认有闪电按钮。",
+                "打开系统「快捷指令」，点「＋」，搜索「启用 JIT」，选 Seal 提供的操作。",
+                "点操作里的「应用」，选择目标应用，保存指令。",
+                "连接回环 VPN，运行刚保存的指令。"
+            ], answers: [
+                .init("找不到应用？", "回到 Seal，下拉刷新「已安装」，再点开应用核对闪电按钮。若重新安装后改过 Bundle ID，请在指令里重新选择应用。")
+            ], keywords: "JIT快捷指令 JIT捷径 快捷指令JIT"),
+            .init("在 LiveContainer 中使用 JIT", [
+                "确认设备已配对并连接回环 VPN。在 LiveContainer 的「设置」→「JIT」选择「StikDebug」。",
+                "长按容器里的应用，进入「设置」，开启「Launch with JIT」（使用 JIT 启动）。",
+                "从 LiveContainer 启动这个应用。跳到 Seal 后等调试完成。若没有自动返回，手动切回原来的 LiveContainer。"
+            ], answers: [
+                .init("为什么选 StikDebug？", "Seal 可以接收这种启动请求。若同时装了多个支持它的工具，请确认系统这次打开的是 Seal。"),
+                .init("需要指定启动脚本？", "长按容器里的应用，进入「设置」→「JIT Launch Script」，选择与 Seal 内置脚本匹配的文件。"),
+                .init("提示「目标进程已变化」？", "回到原来的 LiveContainer，从里面重新启动目标应用。"),
+                .init("提示没有可用的脚本？", "从 LiveContainer 启动时，只能使用 Seal 内置脚本。可选通用脚本、旧版脚本、Geode 或 maciOS。")
+            ], keywords: "LiveContainer JIT 容器应用 LC 多任务 Launch with JIT StikDebug")
+        ])
+    }
 
     static func groups(phonePairing: Bool, builtInTunnel: Bool) -> [SigningGuideGroup] {
         let pairing = phonePairing ? [
@@ -296,7 +354,17 @@ enum SigningGuideCatalog {
                     "设置备份密码，点「导出」，把 ZIP 存到「文件」App。"
                 ], answers: [
                     .init("怎么重新导入？", "按「导入付费证书」操作。请妥善保管 ZIP 和备份密码。")
-                ], keywords: "导出签名证书 导出证书 备份证书与描述文件 ZIP")
+                ], keywords: "导出签名证书 导出证书 备份证书与描述文件 ZIP"),
+                .init("查看 Apple ID 和证书权限", [
+                    "打开「我的」→「签名证书」。",
+                    "点「Apple ID」选账号，展开要查看的证书。\n如果用的是付费证书，点「付费证书」选好证书。",
+                    "点证书名右侧的「…」→「查看全部权限」。",
+                    "有多份描述文件时，点顶部的名称切换，核对应用的 Bundle ID。"
+                ], answers: [
+                    .init("怎么看 App Groups？", "找到「通过 App Groups 共享数据」，看下方有没有应用需要的完整组名。长按这一项可以复制。"),
+                    .init("显示「已授权」就能开 JIT 吗？", "「允许调试应用」显示已授权，表示描述文件允许调试。到「应用」→「已安装」点开应用，看到闪电按钮就能尝试启用 JIT。"),
+                    .init("提示「暂无匹配的描述文件」？", "Apple ID 自签需要本机有对应的描述文件。还没签过，先用这个账号签名一次。\n付费证书请检查导入的描述文件是否与证书匹配。")
+                ], keywords: "查看全部权限 查看权限 Apple ID 权限 ID权限 自签权限 付费证书权限 签名权限 描述文件权限 App Groups AppGroup 应用组 共享容器 调试权限 get-task-allow")
             ]),
             .init("签名与安装", [
                 .init("导入 IPA", [
@@ -313,6 +381,18 @@ enum SigningGuideCatalog {
                     "点「签名并安装」。如果系统弹出确认框，点「安装」。",
                     "安装完成后，到主屏幕打开应用。"
                 ]),
+                .init("使用证书的 Bundle ID 签名", [
+                    "通常保留应用原来的 Bundle ID（包名）。如果应用要求包名与证书的描述文件一致，再按以下步骤切换。",
+                    "打开「应用」→「待安装」，点开应用，选好付费证书。",
+                    "点「Bundle ID」→「使用证书的 Bundle ID 签名」，Seal 会自动填入，无需手输。\n有多个 ID 时，点「选择证书的 Bundle ID」，选应用要求的那一个。",
+                    "核对 ID，点「保存」，再点「签名并安装」。"
+                ], answers: [
+                    .init("提示「请修改 Bundle ID 或更换证书」？", "比如「阅读」要求用 com.example.reader，就选这个 ID。找不到对应的 ID，请换用匹配的证书和描述文件。"),
+                    .init("没看到填入按钮？", "先选付费证书。Apple ID 自签、包名已匹配，或描述文件只提供通配符（如 com.example.*）时，不会显示这个按钮。"),
+                    .init("怎么换回原来的 ID？", "填入证书的 ID 后，按钮会显示应用名。以「阅读」为例，点「使用阅读的 Bundle ID 签名」→「保存」。"),
+                    .init("改完还提示缺少 App Group？", "Bundle ID 和共享组是两项设置。选择付费证书后，保留「App Group」的「自动匹配」。如果出现推荐组，确认应用可信后点「确认并签名」。有指定组名时，点「App Group」选中对应的组，点「保存」再签名。"),
+                    .init("覆盖更新要改吗？", "不用。沿用原签名团队和 Bundle ID。换了 ID 就无法覆盖原应用。")
+                ], keywords: "使用证书BundleID 证书包名 固定包名 指定包名 应用标识 修改BundleID BundleID不匹配 一键填入 恢复原包名 缺少AppGroup 自动匹配 手动选组"),
                 .init("更新或降级应用", [
                     "先备份重要数据，再导入想安装的版本。",
                     "如果提示选择导入方式，选「导入并覆盖安装」。",
@@ -411,11 +491,7 @@ enum SigningGuideCatalog {
                     "测试结束后，点「恢复真实定位」。"
                 ], answers: [.init("怎么模拟路线？", "设置起点和终点，或点「导入 GPX」。预览后点「开始路线模拟」，结束时点「结束并恢复定位」。")],
                 keywords: "模拟定位 修改位置 路线"),
-                .init("启用 JIT", [
-                    "连接回环 VPN，打开「应用」→「已安装」。",
-                    "点开目标应用，点应用名旁的闪电按钮。",
-                    "等待启用成功，再切回目标应用。"
-                ], answers: [.init("提示未授权调试？", "用允许调试的描述文件重新签名并安装。")], keywords: "模拟器 调试"),
+                jitGuide(phonePairing: phonePairing, tunnel: tunnel),
                 .init("清理存储空间", [
                     "打开「我的」→「存储与清理」。",
                     "查看各项占用，点「一键清理」。"
@@ -473,12 +549,16 @@ struct SigningGuideSearchIndex: Sendable {
         let original: SigningGuideArticle
         let title: Field
         let keywords: Field
+        let abbreviations: Set<String>
         let body: [Field]
 
         init(_ article: SigningGuideArticle) {
             original = article
             title = Field(article.title)
             keywords = Field(article.keywords)
+            abbreviations = Set(Field.words(keywords.text).compactMap { word in
+                word.count >= 2 && word.allSatisfy { $0.isASCII && $0.isLetter } ? String(word) : nil
+            })
             body = (article.steps + article.answers.flatMap { [$0.question, $0.text] }).map(Field.init)
         }
 
@@ -487,10 +567,13 @@ struct SigningGuideSearchIndex: Sendable {
                 || title.initials == term.compact) { return 0 }
             // Equally relevant titles retain the guide's original order, so a
             // how-to appears before troubleshooting for the same feature.
-            if term.matches(title) { return 1 }
-            if term.matches(keywords) { return 2 }
-            if sectionMatches { return 3 }
-            return body.contains(where: term.matches) ? 4 : nil
+            if !term.compact.isEmpty, title.compact.contains(term.compact) { return 1 }
+            // An explicit abbreviation such as LC outranks an incidental pinyin substring.
+            if abbreviations.contains(term.compact) { return 2 }
+            if term.matches(title) { return 3 }
+            if term.matches(keywords) { return 4 }
+            if sectionMatches { return 5 }
+            return body.contains(where: term.matches) ? 6 : nil
         }
     }
 
@@ -504,7 +587,11 @@ struct SigningGuideSearchIndex: Sendable {
 
     init(_ groups: [SigningGuideGroup]) {
         original = groups
-        sections = groups.map { Section(title: Field($0.title), articles: $0.articles.map(Article.init)) }
+        // Keep one directory entry. A search can go straight to a specific tutorial.
+        sections = groups.map { group in
+            let searchable = group.articles.flatMap { [$0] + $0.topics }
+            return Section(title: Field(group.title), articles: searchable.map(Article.init))
+        }
     }
 
     func results(for query: String) -> [SigningGuideGroup] {
@@ -712,6 +799,18 @@ private struct SigningGuideDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.vertical, 6)
                         .accessibilityElement(children: .combine)
+                    }
+                    .listRowBackground(Color.sealSurface)
+                }
+            }
+            if !article.topics.isEmpty {
+                Section("相关教程") {
+                    ForEach(article.topics) { topic in
+                        NavigationLink {
+                            SigningGuideDetail(article: topic)
+                        } label: {
+                            Text(topic.title).frame(minHeight: 28, alignment: .leading)
+                        }
                     }
                     .listRowBackground(Color.sealSurface)
                 }

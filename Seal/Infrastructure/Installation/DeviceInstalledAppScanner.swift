@@ -2,25 +2,6 @@ import Foundation
 import ImageIO
 @preconcurrency import Minimuxer
 
-struct DeviceJITApplicationSummary: Equatable, Sendable {
-    let bundleIdentifier: String
-    let displayName: String
-    let shortVersion: String
-    let iconData: Data?
-}
-
-struct DeviceJITApplicationScanResult: Equatable, Sendable {
-    let listedApplicationCount: Int
-    let candidateApplicationCount: Int
-    let iconCount: Int
-    let applications: [DeviceJITApplicationSummary]
-    let issue: DeviceJITApplicationScanIssue?
-}
-
-enum DeviceJITApplicationScanIssue: Equatable, Sendable {
-    case installationProxyFallback
-}
-
 struct InstalledCertificateEvidence: Sendable {
     let serial: String
     let binding: ProvisioningProfileBinding
@@ -35,6 +16,7 @@ struct DeviceInstalledApplicationSummary: Equatable, Sendable {
     let teamIdentifier: String?
     let sealManagedMarkerVersion: Int?
     let signingEvidence: SealInstalledAppMarker.Evidence?
+    let allowsJITDebugging: Bool?
 
     init(
         bundleIdentifier: String,
@@ -44,7 +26,8 @@ struct DeviceInstalledApplicationSummary: Equatable, Sendable {
         profileValidated: Bool?,
         teamIdentifier: String? = nil,
         sealManagedMarkerVersion: Int? = nil,
-        signingEvidence: SealInstalledAppMarker.Evidence? = nil
+        signingEvidence: SealInstalledAppMarker.Evidence? = nil,
+        allowsJITDebugging: Bool? = nil
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.displayName = displayName
@@ -54,6 +37,7 @@ struct DeviceInstalledApplicationSummary: Equatable, Sendable {
         self.teamIdentifier = teamIdentifier
         self.sealManagedMarkerVersion = sealManagedMarkerVersion
         self.signingEvidence = signingEvidence
+        self.allowsJITDebugging = allowsJITDebugging
     }
 }
 
@@ -86,11 +70,6 @@ protocol InstalledAppScanning: Sendable {
         managedBundleIDs: Set<String>
     ) async -> [String: InstalledCertificateEvidence]
 
-
-    /// JIT 列表展示设备上全部用户应用；不按签名来源或 get-task-allow 预先过滤，
-    /// 点击启用时再由设备实际判断目标进程是否可调试。
-    func scanJITApplications() async -> DeviceJITApplicationScanResult?
-
     /// 按归一化 Bundle ID 读取本机 LaunchServices 图标；失败或不可用时返回空字典。
     /// Reads icon bytes from local LaunchServices metadata; this call does not use the paired device channel.
     func scanIconData(for normalizedBundleIdentifiers: Set<String>) async -> [String: Data]
@@ -110,7 +89,6 @@ extension InstalledAppScanning {
         for bundleIDs: Set<String>, knownSerialsByTeam: [String: Set<String>],
         managedBundleIDs: Set<String>
     ) async -> [String: InstalledCertificateEvidence] { [:] }
-    func scanJITApplications() async -> DeviceJITApplicationScanResult? { nil }
     func scanIconData(for normalizedBundleIdentifiers: Set<String>) async -> [String: Data] { [:] }
 }
 
@@ -210,49 +188,6 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
     ) async -> [String: InstalledCertificateEvidence] {
         await InstalledAppScanner().scanCertificateEvidence(
             for: bundleIDs, knownSerialsByTeam: knownSerialsByTeam, managedBundleIDs: managedBundleIDs
-        )
-    }
-
-    func scanJITApplications() async -> DeviceJITApplicationScanResult? {
-        // JIT 页面列出全部用户应用。签名类型和 get-task-allow 只影响设备最终
-        // 是否允许 attach，不应在扫描阶段把应用隐藏或拦截。
-        guard let installedApplications = await userApplications() else {
-            try? await logStore?.append(
-                category: .system,
-                level: .warning,
-                message: "JIT 应用扫描失败：InstallationProxy 未能读取设备应用清单。",
-                code: "SEAL-JIT-011"
-            )
-            return nil
-        }
-        let bundleIdentifiers = Set(installedApplications.map {
-            $0.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }.filter { !$0.isEmpty })
-        let icons = await scanIconData(for: bundleIdentifiers)
-        let applications = installedApplications.map { application in
-            let normalizedBundleID = application.bundleIdentifier
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            return DeviceJITApplicationSummary(
-                bundleIdentifier: application.bundleIdentifier,
-                displayName: application.displayName,
-                shortVersion: application.shortVersion,
-                iconData: icons[normalizedBundleID]
-            )
-        }
-        let iconCount = applications.filter { $0.iconData != nil }.count
-        try? await logStore?.append(
-            category: .system,
-            level: .info,
-            message: "JIT 应用扫描完成：InstallationProxy 返回全部用户应用 \(applications.count) 个，成功读取图标 \(iconCount) 个；不按签名类型或调试权限预先筛选。",
-            code: "SEAL-JIT-012"
-        )
-        return DeviceJITApplicationScanResult(
-            listedApplicationCount: applications.count,
-            candidateApplicationCount: applications.count,
-            iconCount: iconCount,
-            applications: applications,
-            issue: .installationProxyFallback
         )
     }
 
@@ -385,15 +320,6 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
         )
     }
 
-    private func logJITScanFailure(_ message: String) async {
-        try? await logStore?.append(
-            category: .system,
-            level: .warning,
-            message: "JIT 设备应用扫描：\(message)",
-            code: "SEAL-JIT-011"
-        )
-    }
-
     private func userApplications() async -> [DeviceInstalledApplicationSummary]? {
         guard let operationLease = await beginPairedScan() else { return nil }
         let probeID: UUID
@@ -439,7 +365,8 @@ struct DeviceInstalledAppScanner: InstalledAppScanning, Sendable {
                     SealInstalledAppMarker.markerVersion(in: $0, for: application.bundleIdentifier)
                 } ?? ((evidence != nil || SealInstalledAppMarker.isDeclared(for: application.bundleIdentifier))
                     ? SealInstalledAppMarker.version : nil),
-                signingEvidence: evidence
+                signingEvidence: evidence,
+                allowsJITDebugging: JITEligibility.permission(in: info?["Entitlements"] as? [String: Any])
             )
         }
     }

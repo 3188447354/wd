@@ -259,7 +259,8 @@ enum InstalledRecordRecoveryPolicy {
                 profileValidated: application.profileValidated ?? existing.profileValidated,
                 teamIdentifier: existing.teamIdentifier ?? application.teamIdentifier,
                 sealManagedMarkerVersion: existing.sealManagedMarkerVersion ?? application.sealManagedMarkerVersion,
-                signingEvidence: existing.signingEvidence ?? application.signingEvidence
+                signingEvidence: existing.signingEvidence ?? application.signingEvidence,
+                allowsJITDebugging: application.allowsJITDebugging ?? existing.allowsJITDebugging
             )
         }
         return merged.values.sorted {

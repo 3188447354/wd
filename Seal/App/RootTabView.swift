@@ -408,6 +408,7 @@ struct RootTabView: View {
             if PairingDeepLink.matches(request.url) {
                 return !requiresUpdate && scenePhase == .active
             }
+            if Self.isExternalJITURL(request.url) { return !requiresUpdate && scenePhase == .active }
             if requiresUpdate {
                 if request.url.isFileURL {
                     return canImport && pendingUpdateAction == nil && !isRunningUpdateAction
@@ -415,8 +416,6 @@ struct RootTabView: View {
                 }
                 return Self.isRenewalCallback(request.url) || LocalDevVPNLink.isCallback(request.url)
             }
-            let jitRequest = Self.isExternalJITURL(request.url)
-            if jitRequest { return scenePhase == .active }
             return !request.url.isFileURL || canImport
         }) else {
             if scenePhase == .active && incomingURLQueue.requests.contains(where: { $0.url.isFileURL }) {
@@ -490,6 +489,8 @@ struct RootTabView: View {
             return
         } else if PairingDeepLink.matches(url) {
             openPairingSettings()
+        } else if Self.isExternalJITURL(url) {
+            handleExternalJITURL(url)
         } else if LocalDevVPNLink.isCallback(url) {
             if appsViewModel.hasPendingVPNRecovery {
                 selection = .apps
@@ -500,8 +501,6 @@ struct RootTabView: View {
                 appsViewModel.resumeCellularInstallationAfterLaunch()
                 await performLaunchCheck(force: true)
             }
-        } else if Self.isExternalJITURL(url) {
-            handleExternalJITURL(url)
         } else if certificateExportHandler.canHandle(url) {
             certificateExportHandler.handle(url)
         }
@@ -509,7 +508,7 @@ struct RootTabView: View {
 
     private static func isExternalJITURL(_ url: URL) -> Bool {
         guard url.host?.lowercased() == "enable-jit" else { return false }
-        return ["sidestore", "stikjit", "stikdebug"].contains(url.scheme?.lowercased() ?? "")
+        return ["seal", "sidestore", "stikjit", "stikdebug"].contains(url.scheme?.lowercased() ?? "")
     }
 
     private static func isSourceSubscriptionURL(_ url: URL) -> Bool {
@@ -641,20 +640,6 @@ struct RootTabView: View {
             liveJITMessage = "正在为 \(request.appName) 启用 JIT"
         }
         Task { @MainActor in
-            // Starting the classic guest may foreground LiveContainer before the script returns.
-            var backgroundTask = UIBackgroundTaskIdentifier.invalid
-            @MainActor func endBackgroundTask() {
-                guard backgroundTask != .invalid else { return }
-                UIApplication.shared.endBackgroundTask(backgroundTask)
-                backgroundTask = .invalid
-            }
-            if isLiveContainer, request.processID == nil {
-                backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Seal LiveContainer JIT") {
-                    MainActor.assumeIsolated { endBackgroundTask() }
-                }
-            }
-            defer { endBackgroundTask() }
-
             let failure = await appsViewModel.enableJIT(
                 bundleIdentifier: request.bundleIdentifier ?? "",
                 appName: request.appName,

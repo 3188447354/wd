@@ -143,6 +143,38 @@ final class InstalledAppScanner: Sendable {
         #endif
     }
 
+    private static func debugPermission(on proxy: NSObject) -> Bool? {
+        let selector = NSSelectorFromString("entitlements")
+        guard proxy.responds(to: selector),
+              let values = proxy.perform(selector)?.takeUnretainedValue() as? [String: Any],
+              !values.isEmpty else { return nil }
+        return JITEligibility.permission(in: values)
+    }
+
+    /// Local evidence only. Never open a device session or inspect an IPA draft for the drawer.
+    func jitPermission(for bundleIdentifier: String) async -> Bool? {
+        #if targetEnvironment(simulator)
+        return nil
+        #else
+        return await Task.detached(priority: .utility) { () -> Bool? in
+            guard let proxy = Self.applicationProxy(for: bundleIdentifier),
+                  let id = Self.stringValue("bundleIdentifier", on: proxy),
+                  id.caseInsensitiveCompare(bundleIdentifier) == .orderedSame else { return nil }
+            if Self.isUninstalled(proxy) || Self.booleanValue("isPlaceholder", on: proxy) == true { return false }
+            if let permission = Self.debugPermission(on: proxy) { return permission }
+            guard let root = Self.readableBundleURL(from: proxy),
+                  let data = try? Data(contentsOf: root.appendingPathComponent("Info.plist"), options: .mappedIfSafe),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  plist["CFBundleIdentifier"] as? String == id,
+                  let name = plist["CFBundleExecutable"] as? String, !name.isEmpty,
+                  name == (name as NSString).lastPathComponent, name != ".", name != ".." else { return nil }
+            let executable = root.appendingPathComponent(name).resolvingSymlinksInPath()
+            guard executable.deletingLastPathComponent().path == root.resolvingSymlinksInPath().path else { return nil }
+            return AppBundleSigningIdentityReader().allowsJITDebugging(executableURL: executable)
+        }.value
+        #endif
+    }
+
     func signingIdentity(for bundleIdentifier: String) async -> InstalledIdentity? {
         #if targetEnvironment(simulator)
         return nil

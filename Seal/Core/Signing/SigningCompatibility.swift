@@ -151,12 +151,28 @@ struct CertificateAppGroups: Equatable, Sendable {
         })).sorted()
     }
 
-    init(bundleID: String, original: [String], profile: Snapshot) {
+    static func firstGroup(in permissions: Snapshot) -> String? {
+        guard case let .array(values) = permissions[SigningCompatibility.groups],
+              case let .string(first)? = values.first else { return nil }
+        return first
+    }
+
+    static func hasSelectableGroup(_ profile: Snapshot) -> Bool {
+        identifiers(profile).contains(where: isSelectable)
+    }
+
+    private static func isSelectable(_ id: String) -> Bool {
+        id.hasPrefix("group.") && id.count > 6
+    }
+
+    init(bundleID: String, original: [String], profile: Snapshot, allowsSelection: Bool = true,
+         alternativeProfiles: [Snapshot] = []) {
         self.bundleID = bundleID
         self.original = Array(Set(original)).sorted()
         retained = SigningCompatibility.approvedGroups(original, profile: profile)
         // A wildcard may preserve an original claim, but is never a selectable container.
-        options = Self.identifiers(profile).filter { $0.hasPrefix("group.") && $0.count > 6 }
+        let grants = [profile] + alternativeProfiles
+        options = allowsSelection ? Set(grants.flatMap(Self.identifiers)).filter(Self.isSelectable).sorted() : []
     }
 
     // Some apps read only the first group. Keep the explicit selection first at both boundaries.
@@ -186,5 +202,121 @@ struct CertificateAppGroups: Equatable, Sendable {
             ext["NSExtensionFileProviderDocumentGroup"] = selected
             info["NSExtension"] = ext
         }
+    }
+}
+
+// A recommendation never grants access. Only a choice confirmed for this
+// executable can enter the existing signing and readback path.
+extension CertificateAppGroups {
+    var needsReplacement: Bool {
+        !original.isEmpty && retained.isEmpty
+    }
+
+    // A signed group may be reused only on the very same target. A main app's
+    // choice never gives an extension access without confirmation.
+    func restorable(_ confirmed: Choices) -> String? {
+        guard needsReplacement, let id = confirmed[bundleID], options.contains(id) else { return nil }
+        return id
+    }
+
+    static func permitsCachedSelection(_ selection: Choices?, saved: Choices) -> Bool {
+        guard let selection else { return true }
+        // An explicit reset to automatic must re-evaluate old zero-group artifacts.
+        return !selection.isEmpty && selection == saved
+    }
+
+    struct Review: Equatable, Sendable {
+        struct Item: Equatable, Sendable {
+            let target: CertificateAppGroups
+            let suggested: String?
+        }
+
+        let mainID: String
+        let items: [Item]
+        let occupied: Set<String>
+
+        var suggestions: Choices {
+            var result: Choices = [:]
+            for item in items { result[item.target.bundleID] = item.suggested }
+            return result
+        }
+
+        // Keep untouched extension suggestions in sync with the main app.
+        // Explicit choices made in the editor never enter this review.
+        func select(_ group: String?, for id: String, choices: inout Choices, edited: inout Set<String>) {
+            guard let target = items.first(where: { $0.target.bundleID == id })?.target,
+                  group.map(target.options.contains) ?? true else { return }
+            edited.insert(id)
+            choices[id] = group
+            guard id == mainID, target.original.count == 1 else { return }
+            for item in items where item.target.original == target.original && !edited.contains(item.target.bundleID) {
+                choices[item.target.bundleID] = group.flatMap { item.target.options.contains($0) ? $0 : nil }
+            }
+        }
+
+        func accepts(_ choices: Choices) -> Bool {
+            choices.allSatisfy { id, group in
+                items.contains { $0.target.bundleID == id && $0.target.options.contains(group) }
+            }
+        }
+    }
+
+    // Remap only one declared group at a time. A multi-group declaration
+    // doesn't tell us which container to replace. Never merge unrelated groups.
+    static func review(_ targets: [Self], mainID: String, explicit: Choices,
+                       previous: Choices, occupied: Set<String>) -> Review? {
+        let missing = targets.filter { $0.needsReplacement && explicit[$0.bundleID] == nil }
+        guard missing.contains(where: { !$0.options.isEmpty }) else { return nil }
+        var used = occupied
+        var reserved = Set(targets.flatMap(\.retained))
+        reserved.formUnion(explicit.values)
+        reserved.formUnion(targets.flatMap(\.original))
+        var replacements: [String: String] = [:]
+        let grouped = Dictionary(grouping: targets.filter { $0.original.count == 1 && !$0.options.isEmpty }) {
+            $0.original[0]
+        }
+        // Keep tie breaks stable regardless of extension or profile enumeration order.
+        let requests = Set(missing.compactMap { $0.original.count == 1 ? $0.original.first : nil })
+        var candidates: [(original: String, options: [String])] = []
+        for original in requests.sorted() {
+            let peers = grouped[original] ?? []
+            var common = Set(peers.first?.options ?? [])
+            for peer in peers { common.formIntersection(peer.options) }
+            common.subtract(occupied)
+            let manual = Set(peers.compactMap { explicit[$0.bundleID] })
+            if !manual.isEmpty {
+                if manual.count == 1, let group = manual.first, common.contains(group), used.insert(group).inserted {
+                    replacements[original] = group
+                }
+                continue
+            }
+            let prior = Set(peers.compactMap { previous[$0.bundleID] }).intersection(common)
+            if prior.count == 1, let group = prior.first, !reserved.contains(group), used.insert(group).inserted {
+                replacements[original] = group
+                continue
+            }
+            candidates.append((original, common.subtracting(reserved).sorted()))
+        }
+        // Maximum matching instead of first-fit. If a later target only has one
+        // usable container, move an earlier suggestion to a free alternative.
+        var assigned: [String: Int] = [:]
+        func assign(_ index: Int, visited: inout Set<String>) -> Bool {
+            for option in candidates[index].options where !used.contains(option) && visited.insert(option).inserted {
+                if let other = assigned[option], !assign(other, visited: &visited) { continue }
+                assigned[option] = index
+                return true
+            }
+            return false
+        }
+        for index in candidates.indices {
+            var visited = Set<String>()
+            _ = assign(index, visited: &visited)
+        }
+        for (group, index) in assigned { replacements[candidates[index].original] = group }
+        let items = missing.map { target -> Review.Item in
+            let suggestion = target.original.count == 1 ? replacements[target.original[0]] : nil
+            return .init(target: target, suggested: suggestion.flatMap { target.options.contains($0) ? $0 : nil })
+        }
+        return Review(mainID: mainID, items: items, occupied: occupied)
     }
 }

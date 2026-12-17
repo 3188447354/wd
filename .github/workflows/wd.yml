@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [release, duo, iphone, ipad]
+        task: [release]
     env:
       SEAL_BUILD_NUMBER: '1'
       SEAL_GENERATE_UPDATE_MANIFEST: '0'

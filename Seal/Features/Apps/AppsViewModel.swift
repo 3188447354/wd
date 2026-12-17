@@ -2215,7 +2215,7 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
-    /// Reopening a drawer only observes the original system request.
+    /// Reopening a drawer may reconcile a previous submission but never starts another one.
     func resumeSubmittedOTA(for app: AppRecord) {
         guard signingSession == nil, selectedOperationApp?.id == app.id,
               SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) else { return }
@@ -2226,45 +2226,77 @@ final class AppsViewModel: ObservableObject {
         session.otaSubmittedArtifact = app
         session.otaSubmittedAt = app.pendingSignedSnapshot?.otaSubmittedAt ?? Date()
         session.usesPublicOTA = app.pendingSignedSnapshot?.usesPublicOTA == true
+        _ = consumeSourceInstallRequest(for: app.id)
         signingSession = session
+        if SignedArtifactSnapshot.canRecheckUnconfirmedOTA(app, now: Date()) {
+            let id = session.id
+            Task { [weak self] in
+                await self?.checkSubmittedOTA(sessionID: id)
+                guard self?.signingSession?.id == id else { return }
+                self?.recheckLocalOTAInstallations()
+            }
+            return
+        }
         recheckLocalOTAInstallations()
     }
 
     func checkSubmittedOTA(sessionID: UUID) async {
-        guard signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil else { return }
-        _ = await maintenanceJob?.restoreConfirmedOTAInstallations()
+        guard let maintenanceJob, signingSession?.id == sessionID,
+              let expected = signingSession?.otaSubmittedArtifact else { return }
+        let confirmation = await maintenanceJob.restoreConfirmedOTAInstallations()
         await load(force: true, settleOTAOnLoad: true)
-        guard signingSession?.id == sessionID else { return }
-        _ = await finishConfirmedCertificateInstallIfNeeded()
+        guard signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil,
+              case .completed = confirmation,
+              SignedArtifactSnapshot.canRecheckUnconfirmedOTA(expected, now: Date()) else { return }
+        await restoreUninstalledPackage(expected, sessionID: sessionID)
     }
 
-    /// Only the user can confirm cancellation in the iOS installation prompt.
-    /// Never drop a newer attempt or turn an elapsed timer into a failure.
-    func acknowledgeCancelledOTA(sessionID: UUID) async {
-        guard let appStore, let current = signingSession, current.id == sessionID,
-              let expected = current.otaSubmittedArtifact,
-              let lease = await acquireOperation(.installing, appID: expected.id) else { return }
-        defer { releaseOperation(lease) }
-        await checkSubmittedOTA(sessionID: sessionID)
-        do {
-            guard let latest = try await appStore.fetchAll().first(where: { $0.id == expected.id }),
-                  let ready = SignedArtifactSnapshot.afterUserConfirmedOTACancellation(latest, expected: expected),
-                  signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil,
-                  !SealLocalOTAInstaller.shared.isTransferring(latest),
-                  try await appStore.saveReconciled(ready, ifCurrent: latest) else { return }
-            if let attempt = latest.pendingSignedSnapshot?.installAttemptID {
-                try await installRecoveryJournal?.remove(attemptID: attempt)
-            }
-            if let bundle = latest.signedArtifactBundleIdentifier, let hash = latest.signedIPASHA256 {
-                SealLocalOTAInstaller.shared.endCancelledSubmission(bundleID: bundle, artifactSHA256: hash)
-            }
-        } catch {
-            alertFailure = ImportFailure(title: "无法更新安装状态", reason: "请先检查主屏幕上的安装进度。",
-                                         recovery: "重新打开应用查看", code: "SEAL-INSTALL-500")
+    /// Only reopen/check can get here. Closing the drawer and background polling
+    /// must leave the system handoff alone. Never resubmit an install here.
+    private func restoreUninstalledPackage(_ expected: AppRecord, sessionID: UUID) async {
+        guard let appStore, let installRecoveryJournal, let operationCoordinator,
+              let bundle = expected.signedArtifactBundleIdentifier, !bundle.isEmpty,
+              let hash = expected.signedIPASHA256, let attempt = expected.pendingSignedSnapshot?.installAttemptID,
+              let lease = operationCoordinator.begin(.updatingApp, appID: expected.id) else { return }
+        defer { operationCoordinator.end(lease) }
+        func canInspect() -> Bool {
+            !Task.isCancelled && signingSession?.id == sessionID && signingSession?.otaSubmittedArtifact != nil
+                && selectedOperationApp?.id == expected.id && UIApplication.shared.applicationState == .active
+                && !SealLocalOTAInstaller.shared.isSupplyingInstallation(for: bundle)
+                && !SealLocalOTAInstaller.shared.hasSubmitted(bundleID: bundle, artifactSHA256: hash)
+                && !MinimuxerInstallChannel.nativeInstallCommandIsActive()
         }
-        await load(force: true)
+        do {
+            guard canInspect(), let entry = try await installRecoveryJournal.entries().first(where: {
+                $0.appRecordID == expected.id && $0.attemptID == attempt && $0.bundleIdentifier == bundle
+            }), entry.phase == .awaitingDeviceConfirmation,
+               entry.selfOTASubmitter != InstallRecoveryJournalEntry.processToken else { return }
+            let scanner = InstalledAppScanner()
+            guard let snapshot = await scanner.installedIdentifiers(),
+                  let control = Bundle.main.bundleIdentifier, snapshot.contains(control.lowercased()) else { return }
+            var missing = false
+            var installedMarker: String?
+            if snapshot.contains(bundle.lowercased()) {
+                installedMarker = await scanner.installedArtifactMarker(for: bundle, requireInstalledCopy: true)
+            } else {
+                missing = await scanner.confirmedMissingApplications([bundle], firstSnapshot: snapshot).contains(bundle)
+            }
+            guard let latest = try await appStore.fetchAll().first(where: { $0.id == expected.id }),
+                  let ready = SignedArtifactSnapshot.afterUnconfirmedOTACheck(
+                    latest, expected: expected, entry: entry, confirmedMissing: missing,
+                    installedMarker: installedMarker, now: Date()
+                  ), canInspect(),
+                  entry.artifactMarker.map({ !SealInstalledAppMarker.isArtifactDeclared($0) }) ?? true,
+                  try await appStore.saveReconciled(ready, ifCurrent: latest) else { return }
+            _ = try await installRecoveryJournal.removeUnconfirmedOrphan(entry)
+        } catch {
+            try? await logStore?.append(category: .installation, level: .warning,
+                                        message: "核对待安装记录失败，稍后重新检查。")
+        }
+        await load(force: true, settleOTAOnLoad: true)
         guard signingSession?.id == sessionID, signingSession?.otaSubmittedArtifact != nil,
-              apps.contains(where: { $0.id == expected.id && $0.signedArtifactStatus == .available }) else { return }
+              apps.contains(where: { $0.id == expected.id && $0.signedArtifactStatus == .available
+                  && $0.signedIPASHA256 == hash && $0.pendingSignedSnapshot?.installAttemptID == nil }) else { return }
         signingSession = nil
     }
 

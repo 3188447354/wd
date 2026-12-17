@@ -183,6 +183,16 @@ enum AppSourceExternalAction: Equatable, Sendable {
         }
     }
 
+    /// Only rewrite the scheme. Signed queries, fragments and percent escapes must survive the handoff.
+    var browserDestinations: [URL] {
+        guard case .website(let url) = self,
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return [] }
+        guard scheme == "https",
+              let safari = URL(string: "x-safari-https" + url.absoluteString.dropFirst(scheme.count)) else { return [url] }
+        return [safari, url]
+    }
+
     static func resolve(_ value: String?, relativeTo baseURL: URL? = nil, website: Bool = false) -> Self? {
         guard let value, let components = URLComponents(string: value),
               components.user == nil, components.password == nil else { return nil }
@@ -1027,13 +1037,16 @@ struct AppSourceVersion: Codable, Equatable, Hashable, Sendable {
         return "\(version) (\(buildVersion))"
     }
 
-    var supportsCurrentOS: Bool {
+    private static let currentOSParts: [Int] = {
         let current = ProcessInfo.processInfo.operatingSystemVersion
-        let currentParts = [current.majorVersion, current.minorVersion, current.patchVersion]
-        if let minOSVersion, compareVersion(currentParts, with: minOSVersion) == .orderedAscending {
+        return [current.majorVersion, current.minorVersion, current.patchVersion]
+    }()
+
+    var supportsCurrentOS: Bool {
+        if let minOSVersion, compareVersion(Self.currentOSParts, with: minOSVersion) == .orderedAscending {
             return false
         }
-        if let maxOSVersion, compareVersion(currentParts, with: maxOSVersion) == .orderedDescending {
+        if let maxOSVersion, compareVersion(Self.currentOSParts, with: maxOSVersion) == .orderedDescending {
             return false
         }
         return true

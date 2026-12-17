@@ -196,6 +196,7 @@ struct AppSigningSheet: View {
         .sheet(item: $bundleIDEdit) { edit in
             if BundleIDPolicy.isEditable(workingApp) {
                 BundleIDEditorSheet(
+                    app: edit.record,
                     initialValue: edit.initialValue,
                     certificateID: edit.certificateID,
                     checks: $certificateChecks,
@@ -1455,6 +1456,15 @@ struct BundleIDEditorDraft {
 
     init(_ initialValue: String) { value = initialValue }
 
+    var trimmed: String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func originalIDOption(for app: AppRecord, certificateIDs: [String]) -> String? {
+        let original = app.originalBundleIdentifier
+        guard certificateIDs.contains(trimmed), original != trimmed,
+              BundleIDPolicy.validationError(for: original, allowsEmoji: true) == nil else { return nil }
+        return original
+    }
+
     var text: String {
         get { value }
         set {
@@ -1475,6 +1485,7 @@ struct BundleIDEditorDraft {
 }
 
 private struct BundleIDEditorSheet: View {
+    let app: AppRecord
     let certificateID: String?
     @Binding private var checks: [String: PaidCertificateCheck]
     @Binding private var checking: Bool
@@ -1484,9 +1495,10 @@ private struct BundleIDEditorSheet: View {
     @State private var draft: BundleIDEditorDraft
     @State private var isSaving = false
 
-    init(initialValue: String, certificateID: String?,
+    init(app: AppRecord, initialValue: String, certificateID: String?,
          checks: Binding<[String: PaidCertificateCheck]>, checking: Binding<Bool>,
          onSave: @escaping (String) async -> Bool) {
+        self.app = app
         self.certificateID = certificateID
         _checks = checks
         _checking = checking
@@ -1526,7 +1538,7 @@ private struct BundleIDEditorSheet: View {
                 Button {
                     isSaving = true
                     Task { @MainActor in
-                        let value = trimmed
+                        let value = draft.trimmed
                         let saved = await onSave(value)
                         isSaving = false
                         if saved { dismiss() }
@@ -1542,21 +1554,25 @@ private struct BundleIDEditorSheet: View {
         .interactiveDismissDisabled(isSaving)
     }
 
-    private var trimmed: String { draft.value.trimmingCharacters(in: .whitespacesAndNewlines) }
-
     private func certificateActions(_ ids: [String]) -> some View {
-        let matches = ids.contains(trimmed)
+        let matches = ids.contains(draft.trimmed)
+        let original = draft.originalIDOption(for: app, certificateIDs: ids)
         return VStack(alignment: .leading, spacing: 0) {
-            if matches {
+            if let original {
+                fillAction("使用 \(app.displayName) 的 Bundle ID 签名", id: original,
+                           identifier: "bundleIDEditor.useOriginal") {
+                    draft.text = original
+                }
+            }
+            // The original-ID button already undoes a switch from the original.
+            if matches, let previous = draft.previous, previous != original {
                 HStack {
-                    Text(draft.previous == nil ? "与证书一致" : "已填入")
+                    Text("已填入")
                         .foregroundStyle(Color.sealSuccess)
                     Spacer()
-                    if draft.previous != nil {
-                        Button("撤销") { draft.undo() }
-                            .frame(minHeight: 44)
-                            .accessibilityIdentifier("bundleIDEditor.undo")
-                    }
+                    Button("撤销") { draft.undo() }
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("bundleIDEditor.undo")
                 }
                 .frame(minHeight: 44)
             }
@@ -1572,22 +1588,32 @@ private struct BundleIDEditorSheet: View {
                 .menuIndicator(.hidden)
                 .accessibilityIdentifier("bundleIDEditor.choose")
             } else if !matches, let id = ids.first {
-                Button {
+                fillAction("使用证书的 Bundle ID 签名", id: id,
+                           identifier: "bundleIDEditor.useCertificate") {
                     draft.fill(id, from: certificate)
-                } label: {
-                    Text("使用证书的 Bundle ID 签名")
-                        .frame(minHeight: 44)
                 }
-                .accessibilityIdentifier("bundleIDEditor.useCertificate")
-                Text(id)
-                    .font(.system(.footnote, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.subheadline.weight(.medium))
         .tint(Color.sealAccent)
         .padding(.horizontal, 3)
+    }
+
+    @ViewBuilder
+    private func fillAction(_ title: String, id: String, identifier: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(verbatim: title)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .frame(minHeight: 44)
+        }
+        .accessibilityIdentifier(identifier)
+        Text(verbatim: id)
+            .font(.system(.footnote, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var validationError: String? {

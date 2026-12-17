@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// 应用内更新 IPA 下载服务：后台 URLSession 流式下载到 Application Support/Seal/Downloads，
 /// 带节流合并的进度回调、断点续传与更新清单 SHA256 完整性校验。
@@ -158,13 +159,19 @@ struct UpdateIPADownloader {
         let controller = sessionController
         try Task.checkCancellation()
         let fileManager = FileManager.default
-        try fileManager.createDirectory(
-            at: downloadsDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-        )
-        try fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                                      ofItemAtPath: downloadsDirectory.path)
+        do {
+            try fileManager.createDirectory(
+                at: downloadsDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            )
+            try fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                                          ofItemAtPath: downloadsDirectory.path)
+        } catch {
+            let failure = UpdateDownloadFileFailure(error as NSError)
+            sourceTrace?(failure.diagnostic(stage: "下载目录", directory: downloadsDirectory))
+            throw failure.userError
+        }
         var unbackedDirectory = downloadsDirectory
         var resources = URLResourceValues()
         resources.isExcludedFromBackup = true
@@ -199,6 +206,7 @@ struct UpdateIPADownloader {
                 : .fresh
         var alreadyRetriedFresh = false
         var automaticRetryAttempts = 0
+        var usingSourceRecovery = false
 
         while true {
             try Task.checkCancellation()
@@ -212,6 +220,7 @@ struct UpdateIPADownloader {
                 let fileURL = try await withTaskCancellationHandler {
                     try await controller.download(
                         request: request,
+                        usingSourceRecovery: usingSourceRecovery,
                         resumeData: attemptResumeData,
                         attemptKind: attemptKindSnapshot,
                         alreadyRetriedFresh: attemptAlreadyRetriedFresh,
@@ -239,6 +248,16 @@ struct UpdateIPADownloader {
                 UpdateDownloadPendingStore.clear(for: url, in: downloadsDirectory)
                 return fileURL
             } catch let attemptFailure as UpdateDownloadAttemptFailure {
+                if attemptFailure.retrySourceCreation, !usingSourceRecovery, channel == .source {
+                    try Task.checkCancellation()
+                    guard await MainActor.run(body: { UIApplication.shared.applicationState == .active }) else {
+                        throw attemptFailure.underlying
+                    }
+                    // 系统后台任务未能创建临时文件。仅在前台换一次会话，复用原请求与完整校验。
+                    usingSourceRecovery = true
+                    sourceTrace?("源文件创建失败，改用前台会话重试一次")
+                    continue
+                }
                 switch attemptFailure.plan {
                 case .discardResumeDataAndRetryFresh:
                     // 续传数据已被服务端拒绝且无新 resumeData：下载器已清掉持久化残留，
@@ -376,11 +395,6 @@ struct UpdateIPADownloader {
         }
         UpdateDownloadSessionController.setBackgroundCompletionHandler(for: identifier, handler)
         _ = channel.controller
-    }
-
-    static func isStorageFull(_ error: NSError) -> Bool {
-        (error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError)
-            || (error.domain == NSPOSIXErrorDomain && error.code == 28)
     }
 }
 
@@ -557,7 +571,7 @@ struct SourceDownloadWebResponse: LocalizedError {
     let externalURL: URL?
 
     var errorDescription: String? {
-        externalURL == nil ? "源站暂未返回安装包，请重试。" : "打开下载页，在 Seal 内继续。"
+        externalURL == nil ? "源站暂未返回安装包，请重试。" : "请在浏览器中下载，再将安装包导入 Seal。"
     }
 }
 
@@ -582,9 +596,9 @@ enum UpdateDownloadError: LocalizedError {
         case .badHTTPStatus:
             return "下载失败（服务器响应异常）"
         case .saveFailed:
-            return "下载文件保存失败"
+            return "无法保存文件，请检查储存空间后重试"
         case .insufficientStorage:
-            return "设备存储空间不足"
+            return "储存空间不足，请清理后重试"
         case .timeout:
             return "网络下载超时，请检查网络后重试"
         case .transport:
@@ -603,11 +617,69 @@ enum UpdateDownloadError: LocalizedError {
     }
 }
 
+/// 只保存诊断所需的错误码，不记录系统错误描述中的临时路径或下载地址。
+struct UpdateDownloadFileFailure {
+    private let codes: [(domain: String, code: Int)]
+    private let outOfSpace: Bool
+    private let denied: Bool
+
+    init(_ error: NSError) {
+        var chain: [(String, Int)] = []
+        var current: NSError? = error
+        while let next = current, chain.count < 6 {
+            chain.append((next.domain, next.code))
+            current = next.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        codes = chain
+        outOfSpace = chain.contains { domain, code in
+            (domain == NSCocoaErrorDomain && code == NSFileWriteOutOfSpaceError)
+                || (domain == NSPOSIXErrorDomain && code == Int(ENOSPC))
+        }
+        denied = chain.contains { domain, code in
+            (domain == NSCocoaErrorDomain && [NSFileWriteNoPermissionError, NSFileWriteVolumeReadOnlyError].contains(code))
+                || (domain == NSPOSIXErrorDomain && [EACCES, EPERM, EROFS].contains(Int32(clamping: code)))
+        }
+    }
+
+    var isFileFailure: Bool {
+        outOfSpace || codes.contains { domain, code in
+            if domain == NSCocoaErrorDomain {
+                return (NSFileWriteUnknownError...NSFileWriteVolumeReadOnlyError).contains(code)
+            }
+            guard domain == NSURLErrorDomain else { return false }
+            switch URLError.Code(rawValue: code) {
+            case .cannotCreateFile, .cannotOpenFile, .cannotCloseFile,
+                 .cannotWriteToFile, .cannotRemoveFile, .cannotMoveFile: return true
+            default: return false
+            }
+        }
+    }
+
+    var userError: UpdateDownloadError { outOfSpace ? .insufficientStorage : .saveFailed }
+
+    var cannotCreateTemporaryFile: Bool {
+        guard !outOfSpace, !denied, let first = codes.first else { return false }
+        return first.domain == NSURLErrorDomain && first.code == URLError.cannotCreateFile.rawValue
+    }
+
+    func canRetryCreation(attempt: UpdateDownloadAttemptKind, received: Int64, status: Int?) -> Bool {
+        // 已接收数据、断点续传、权限错误或空间不足均不从头再下。
+        cannotCreateTemporaryFile && attempt == .fresh && received == 0 && (status == nil || status == 200)
+    }
+
+    func diagnostic(stage: String, directory: URL) -> String {
+        let reason = codes.map { "\($0.domain)/\($0.code)" }.joined(separator: " → ")
+        let free = SealStorageBudget.available(at: directory).map { "\($0 / 1_048_576) MiB" } ?? "未知"
+        return "源文件保存失败：\(stage)，错误=\(reason)，可用=\(free)"
+    }
+}
+
 /// 一次下载尝试的内部失败载荷：把已映射好的用户错误与续传处置计划一起带回
 /// `UpdateIPADownloader.download` 的重试循环，不对外暴露。
 private struct UpdateDownloadAttemptFailure: Error {
     let underlying: Error
     let plan: UpdateDownloadResumePolicy.FailurePlan
+    var retrySourceCreation = false
 }
 
 // MARK: - 后台会话控制器
@@ -654,7 +726,7 @@ private final class UpdateDownloadTaskState: @unchecked Sendable {
 /// 且临时文件必须在 `didFinishDownloadingTo` 返回前同步移走，否则系统会删掉它。
 /// 这里用既有 `ContinuationBox` 把 delegate 事件桥回 async 世界（只恢复一次，迟到事件丢弃）。
 /// `@unchecked Sendable` 的依据：全部可变状态由 NSLock 保护（静态 handler 另有一把静态锁），
-/// `downloadsDirectory` 不可变，`session` 只在 init 里赋值一次且 URLSession 本身线程安全。
+/// 下载目录不可变，两个 URLSession 只在 init 里赋值一次且 URLSession 本身线程安全。
 private final class UpdateDownloadSessionController: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     static let shared = UpdateDownloadSessionController(channel: .update)
     static let source = UpdateDownloadSessionController(channel: .source)
@@ -663,10 +735,21 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
     private let channel: UpdateIPADownloader.Channel
     private let downloadsDirectory: URL
     private let lock = NSLock()
-    private var states: [Int: UpdateDownloadTaskState] = [:]
+    // taskIdentifier 只在同一个 URLSession 内唯一。两个会话的进度、暂停及交付不能串包。
+    private struct TaskKey: Hashable {
+        let session: ObjectIdentifier
+        let identifier: Int
+
+        init(_ session: URLSession, _ task: URLSessionTask) {
+            self.session = ObjectIdentifier(session)
+            identifier = task.taskIdentifier
+        }
+    }
+    private var states: [TaskKey: UpdateDownloadTaskState] = [:]
     private var sourcePauseRequests: [String: Bool] = [:]
     private var discardedSourceURLs = Set<String>()
     private var session: URLSession!
+    private var sourceRecoverySession: URLSession?
 
     private static let backgroundHandlerLock = NSLock()
     nonisolated(unsafe) private static var backgroundCompletionHandlers: [String: () -> Void] = [:]
@@ -706,6 +789,16 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.name = "Seal.UpdateDownloadSession"
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+        if channel == .source {
+            let recovery = URLSessionConfiguration.ephemeral
+            recovery.httpCookieStorage = configuration.httpCookieStorage
+            recovery.httpShouldSetCookies = configuration.httpShouldSetCookies
+            recovery.httpCookieAcceptPolicy = configuration.httpCookieAcceptPolicy
+            recovery.timeoutIntervalForRequest = configuration.timeoutIntervalForRequest
+            recovery.timeoutIntervalForResource = configuration.timeoutIntervalForResource
+            recovery.waitsForConnectivity = true
+            sourceRecoverySession = URLSession(configuration: recovery, delegate: self, delegateQueue: delegateQueue)
+        }
         adoptExistingTasks()
     }
 
@@ -713,6 +806,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
 
     func download(
         request: URLRequest,
+        usingSourceRecovery: Bool,
         resumeData: Data?,
         attemptKind: UpdateDownloadAttemptKind,
         alreadyRetriedFresh: Bool,
@@ -730,6 +824,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         // 直接交还那个文件，不再发新请求。
         if let recovered = recoveredFile(for: url) { return recovered }
 
+        let session: URLSession = usingSourceRecovery ? (sourceRecoverySession ?? self.session) : self.session
         // URLSession.getAllTasks 在当前 SDK 只有 completionHandler 形态（无 async 重载，
         // CI run 39871049020 实证），用 continuation 适配；显式标注元素类型避免推断爆炸。
         let existingTasks: [URLSessionTask] = await withCheckedContinuation { continuation in
@@ -752,7 +847,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
             let coalescer = UpdateDownloadProgressCoalescer(onProgress: onProgress)
 
             if let existingTask {
-                attach(box: box, coalescer: coalescer, sourceTrace: sourceTrace, to: existingTask, fallbackURL: url)
+                attach(box: box, coalescer: coalescer, sourceTrace: sourceTrace, to: existingTask, in: session, fallbackURL: url)
                 if Task.isCancelled { cancelDownload(for: url) }
                 return
             }
@@ -787,15 +882,15 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
                 )
             } catch {
                 task.cancel()
-                let failure: UpdateDownloadError = UpdateIPADownloader.isStorageFull(error as NSError)
-                    ? .insufficientStorage : .saveFailed
-                box.resume(throwing: failure)
+                let failure = UpdateDownloadFileFailure(error as NSError)
+                sourceTrace?(failure.diagnostic(stage: "登记任务", directory: downloadsDirectory))
+                box.resume(throwing: failure.userError)
                 return
             }
 
             let cancelled = Task.isCancelled
             lock.withLock {
-                states[task.taskIdentifier] = state
+                states[TaskKey(session, task)] = state
                 if !cancelled, sourcePauseRequests[url.absoluteString] != true { task.resume() }
             }
             if cancelled { cancelDownload(for: url) }
@@ -868,10 +963,16 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
     func activeDownloadURLs() async -> Set<URL> {
         await withCheckedContinuation { continuation in
             session.getAllTasks { tasks in
-                continuation.resume(returning: Set(tasks.compactMap { task in
+                var active = Set(tasks.compactMap { task -> URL? in
                     guard task.state == .running || task.state == .suspended else { return nil }
                     return task.originalRequest?.url ?? task.currentRequest?.url
-                }))
+                })
+                self.lock.withLock {
+                    for state in self.states.values where !state.delivered {
+                        active.insert(state.sourceURL)
+                    }
+                }
+                continuation.resume(returning: active)
             }
         }
     }
@@ -898,7 +999,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         session.getAllTasks { [weak self] tasks in
             guard let self else { return }
             guard let task = tasks.first(where: { ($0.originalRequest?.url ?? $0.currentRequest?.url) == url }) as? URLSessionDownloadTask else {
-                self.lock.withLock { self.discardedSourceURLs.remove(url.absoluteString) }
+                _ = self.lock.withLock { self.discardedSourceURLs.remove(url.absoluteString) }
                 return
             }
             task.cancel()
@@ -946,8 +1047,8 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
                 )
                 state.task = task
                 self.lock.lock()
-                if self.states[task.taskIdentifier] == nil {
-                    self.states[task.taskIdentifier] = state
+                if self.states[TaskKey(self.session, task)] == nil {
+                    self.states[TaskKey(self.session, task)] = state
                 }
                 let key = sourceURL.absoluteString
                 if let paused = self.sourcePauseRequests[key] {
@@ -965,10 +1066,11 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         coalescer: UpdateDownloadProgressCoalescer,
         sourceTrace: (@Sendable (String) -> Void)?,
         to task: URLSessionDownloadTask,
+        in session: URLSession,
         fallbackURL: URL
     ) {
         lock.lock()
-        var state = states[task.taskIdentifier]
+        var state = states[TaskKey(session, task)]
         if state == nil {
             let record = UpdateDownloadPendingStore.load(for: fallbackURL, in: downloadsDirectory)
             let destination = record.map { URL(fileURLWithPath: $0.destinationPath) }
@@ -981,7 +1083,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
                 alreadyRetriedFresh: record?.alreadyRetriedFresh ?? false
             )
             created.task = task
-            states[task.taskIdentifier] = created
+            states[TaskKey(session, task)] = created
             state = created
         }
         guard let state else {
@@ -1014,12 +1116,12 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         }
     }
 
-    private func state(for task: URLSessionTask) -> UpdateDownloadTaskState? {
+    private func state(for task: URLSessionTask, in session: URLSession) -> UpdateDownloadTaskState? {
         lock.lock()
         defer { lock.unlock() }
-        if let state = states[task.taskIdentifier] { return state }
+        if let state = states[TaskKey(session, task)] { return state }
         // A cold launch may receive delegate completion before getAllTasks.
-        guard let downloadTask = task as? URLSessionDownloadTask,
+        guard session === self.session, let downloadTask = task as? URLSessionDownloadTask,
               let url = downloadTask.originalRequest?.url ?? downloadTask.currentRequest?.url,
               let pending = UpdateDownloadPendingStore.load(for: url, in: downloadsDirectory) else { return nil }
         let state = UpdateDownloadTaskState(
@@ -1028,7 +1130,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
             alreadyRetriedFresh: pending.alreadyRetriedFresh ?? false
         )
         state.task = downloadTask
-        states[task.taskIdentifier] = state
+        states[TaskKey(session, task)] = state
         return state
     }
 
@@ -1040,7 +1142,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         didResumeAtOffset fileOffset: Int64,
         expectedTotalBytes: Int64
     ) {
-        guard let state = state(for: downloadTask) else { return }
+        guard let state = state(for: downloadTask, in: session) else { return }
         let offset = max(0, fileOffset)
         lock.lock()
         state.resumedOffset = offset
@@ -1063,7 +1165,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard let state = state(for: downloadTask) else { return }
+        guard let state = state(for: downloadTask, in: session) else { return }
         // totalBytesExpectedToWrite 在无 Content-Length（跨源重定向后的响应、
         // chunked transfer）时为 -1，不能作为进度分母；总大小仍未知时传 nil，
         // 由 UI 展示已下载字节数，不发假百分比。
@@ -1091,7 +1193,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         didFinishDownloadingTo location: URL
     ) {
         // 后台会话的临时文件在本方法返回后即被系统删除，必须同步移走。
-        guard let state = state(for: downloadTask) else { return }
+        guard let state = state(for: downloadTask, in: session) else { return }
 
         if lock.withLock({ discardedSourceURLs.contains(state.sourceURL.absoluteString) }) {
             try? FileManager.default.removeItem(at: location)
@@ -1184,23 +1286,11 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
             try FileManager.default.moveItem(at: location, to: state.destination)
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                                                   ofItemAtPath: state.destination.path)
-        } catch let error as NSError where UpdateIPADownloader.isStorageFull(error) {
-            deliver(
-                state: state,
-                failure: UpdateDownloadAttemptFailure(
-                    underlying: UpdateDownloadError.insufficientStorage,
-                    plan: .fail
-                )
-            )
-            return
         } catch {
-            deliver(
-                state: state,
-                failure: UpdateDownloadAttemptFailure(
-                    underlying: UpdateDownloadError.saveFailed,
-                    plan: .fail
-                )
-            )
+            let failure = UpdateDownloadFileFailure(error as NSError)
+            let trace = lock.withLock { state.sourceTrace }
+            trace?(failure.diagnostic(stage: "保存安装包", directory: downloadsDirectory))
+            deliver(state: state, failure: UpdateDownloadAttemptFailure(underlying: failure.userError, plan: .fail))
             return
         }
 
@@ -1233,7 +1323,7 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
     // MARK: URLSessionTaskDelegate
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        guard channel == .source, let state = state(for: task),
+        guard channel == .source, let state = state(for: task, in: session),
               let trace = lock.withLock({ state.sourceTrace }) else { return }
         let hops = metrics.transactionMetrics.prefix(8).map { transaction in
             let host = transaction.request.url?.host ?? "unknown"
@@ -1249,16 +1339,16 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        guard let state = state(for: task) else { return }
+        guard let state = state(for: task, in: session) else { return }
 
         lock.lock()
         let alreadyDelivered = state.delivered
         let wasDiscarded = discardedSourceURLs.contains(state.sourceURL.absoluteString)
-        states.removeValue(forKey: task.taskIdentifier)
+        states.removeValue(forKey: TaskKey(session, task))
         lock.unlock()
         if wasDiscarded {
             clearFiles(for: state.sourceURL)
-            lock.withLock { discardedSourceURLs.remove(state.sourceURL.absoluteString) }
+            _ = lock.withLock { discardedSourceURLs.remove(state.sourceURL.absoluteString) }
             if alreadyDelivered == false { state.box?.resume(throwing: CancellationError()) }
             return
         }
@@ -1282,6 +1372,28 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
         let nsError = error as NSError
         let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         let isCancellation = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+        let fileFailure = UpdateDownloadFileFailure(nsError)
+        if !isCancellation, fileFailure.isFileFailure {
+            let received = task.countOfBytesReceived
+            let status = (task.response as? HTTPURLResponse)?.statusCode
+            let retry = channel == .source && session === self.session
+                && fileFailure.canRetryCreation(attempt: state.attemptKind, received: received, status: status)
+            let trace = lock.withLock { state.sourceTrace }
+            let mode = session === self.session ? "后台" : "前台"
+            trace?(fileFailure.diagnostic(stage: "\(mode)传输，已收=\(received)，预计=\(task.countOfBytesExpectedToReceive)",
+                                          directory: downloadsDirectory))
+            // 不把本地失败当成服务端拒绝续传。创建临时文件失败时排除坏断点，
+            // 空间不足等可由用户处理的错误则尽量保留系统给出的进度。
+            if fileFailure.cannotCreateTemporaryFile {
+                UpdateDownloadResumeStore.clear(for: state.sourceURL, in: downloadsDirectory)
+            } else if let resumeData {
+                UpdateDownloadResumeStore.save(resumeData, for: state.sourceURL, in: downloadsDirectory)
+            }
+            deliver(state: state, failure: UpdateDownloadAttemptFailure(
+                underlying: fileFailure.userError, plan: .fail, retrySourceCreation: retry
+            ))
+            return
+        }
         let plan = UpdateDownloadResumePolicy.failurePlan(
             attempt: state.attemptKind,
             errorCarriesResumeData: resumeData != nil,
@@ -1320,7 +1432,9 @@ private final class UpdateDownloadSessionController: NSObject, URLSessionDownloa
 
     func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
         lock.lock()
-        let pending = states.values.filter { $0.delivered == false }
+        let pending = states.compactMap { key, state in
+            key.session == ObjectIdentifier(session) && !state.delivered ? state : nil
+        }
         for state in pending { state.delivered = true }
         lock.unlock()
         for state in pending {

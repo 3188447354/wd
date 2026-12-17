@@ -340,9 +340,21 @@ public final class OfficialSourceViewModel: ObservableObject {
         orders.first { $0.redeemed != true && $0.status != "paid" && $0.status != "cancelled" && !isOrderExpired($0) }
     }
 
+    // A displayed plan or a saved order is not proof of current device access.
+    func confirmPurchaseDevice() async -> Bool {
+        let previous = device
+        guard !isReading else { return false }
+        await refreshDevice()
+        guard !Task.isCancelled, device != nil, previous == nil || previous == device else {
+            if !Task.isCancelled { message = device == nil ? "请先绑定设备或完成配对。" : "设备已变更，请刷新后重试。" }
+            return false
+        }
+        return true
+    }
+
     @discardableResult
     public func purchase() async -> Bool {
-        guard canPurchase, let plan = selectedPlan, let device,
+        guard !isBusy, await confirmPurchaseDevice(), canPurchase, let plan = selectedPlan, let device,
               let service = dependencies.service,
               let store = dependencies.orderStore else { return false }
         if let pending = payableOrder {
@@ -381,6 +393,7 @@ public final class OfficialSourceViewModel: ObservableObject {
     public func retryPayment() async {
         guard !isBusy, let order = currentOrder, let service = dependencies.service else { return }
         isBusy = true; defer { isBusy = false }
+        guard await confirmPurchaseDevice() else { return }
         do {
             // Status can reveal a callback received while the payment app was open.
             let latest = order.merging(try await service.status(order: order.order))
@@ -406,7 +419,7 @@ public final class OfficialSourceViewModel: ObservableObject {
             }
             // 待支付且缺少支付信息时补拉原订单，恢复旧订单后也能显示二维码。
             if recoverPayment, latest.status != "cancelled", !isOrderExpired(latest), latest.qrcode?.isEmpty != false, latest.qrImageURL?.isEmpty != false,
-               latest.urlscheme?.isEmpty != false {
+               latest.urlscheme?.isEmpty != false, await confirmPurchaseDevice() {
                 let payment = try await service.retry(order: latest.order)
                 try await persist(latest.merging(payment))
             }
@@ -603,7 +616,7 @@ public final class OfficialSourceViewModel: ObservableObject {
     }
 
     private func applyPaid(_ order: OfficialSourceOrder) async throws {
-        if device == nil { await refreshDevice() }
+        guard await confirmPurchaseDevice() else { throw OfficialSourceError("请先绑定设备或完成配对，再恢复授权。") }
         guard let device, let service = dependencies.service else {
             throw OfficialSourceError("订单已付款，请确认设备信息后再恢复授权。")
         }
@@ -666,9 +679,8 @@ public final class OfficialSourceViewModel: ObservableObject {
         cardStatus = nil
         message = nil
         isBusy = true; defer { isBusy = false }
-        await refreshDevice()
-        guard let device, let service = dependencies.service else {
-            message = "请先在设备页完成配对，再输入卡密兑换。"; return false
+        guard await confirmPurchaseDevice(), let device, let service = dependencies.service else {
+            message = "请先绑定设备或完成配对，再兑换。"; return false
         }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 256 else { message = "请输入有效卡密。"; return false }

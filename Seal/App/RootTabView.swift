@@ -114,6 +114,11 @@ struct RootTabView: View {
         let urls = urlHandling(operationRouting)
         let appearance = appearancePresentation(urls)
         return usageHandling(permissionHandling(firstRunHandling(integrityPresentation(appearance))))
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                guard phase == .active else { return }
+                // A scene transition must not cancel receipt of a one-time result.
+                Task { await DeviceBindingController.shared.refresh() }
+            }
             .task { await sourcesViewModel.loadLocalCache() }
             .task { await sourcesViewModel.loadOfficialPublicCache() }
             .task { await sourcesViewModel.restoreSourceDownloadStatus() }
@@ -482,6 +487,9 @@ struct RootTabView: View {
                 selection = .sources
             }
             Task { handleIncomingURL() }
+        } else if url.host == "device-binding", url.scheme == "seal" || url.scheme == SealShortcutCallback.current {
+            // A return link carries no identity and must never trigger the VPN callback.
+            Task { await DeviceBindingController.shared.refresh() }
         } else if Self.isRenewalCallback(url) {
             selection = .apps
             appsViewModel.handleRenewalShortcutCallback(url)
@@ -861,7 +869,7 @@ struct RootTabView: View {
             .alert(usageDetailsRequested ? SealUsageConsent.detailTitle : SealUsageConsent.title,
                    isPresented: $usageAlertPresented) {
                 if !usageDetailsRequested {
-                    Button(SealUsageConsent.detailTitle) { usageDetailsRequested = true }
+                    Button(SealUsageConsent.detailLink) { usageDetailsRequested = true }
                 }
                 Button("允许共享") { usageConsent = .allowed }
                 Button("不共享", role: .cancel) { usageConsent = .declined }

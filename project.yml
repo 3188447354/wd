@@ -57,7 +57,11 @@ targets:
           - "Resources/Anisette/*.so"
           - "Resources/SealCellularInstallDNS.mobileconfig"
           - "Resources/RenewalShortcuts"
+          - "Resources/LoopbackConfigs"
       - path: Seal/Resources/RenewalShortcuts
+        type: folder
+        buildPhase: resources
+      - path: Seal/Resources/LoopbackConfigs
         type: folder
         buildPhase: resources
       # 与 Live Activity 扩展共享的属性定义。放在 `Shared/` 而不是 `Seal/` 下，

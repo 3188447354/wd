@@ -311,7 +311,9 @@ final class SealLocalOTAInstaller {
         trace("已提交系统安装链接，等待清单请求：\(current.bundleID)，任务 \(handoff.id)")
         current.expiry?.cancel()
         current.expiry = Task { [weak self] in
-            let delivered = await current.host.waitForTransfer(timeout: 180, extendsWhileReceiving: true)
+            let delivered = await current.host.waitForTransfer(
+                timeout: InstallRecoveryJournalEntry.confirmationGrace, extendsWhileReceiving: true
+            )
             guard !Task.isCancelled else { return }
             if delivered {
                 self?.completedTransfers[current.sourceKey] = ProcessInfo.processInfo.systemUptime
@@ -344,24 +346,10 @@ final class SealLocalOTAInstaller {
         }
     }
 
-    func isTransferring(_ artifact: AppRecord) -> Bool {
-        guard let bundle = artifact.signedArtifactBundleIdentifier, let hash = artifact.signedIPASHA256 else { return false }
-        let key = bundle + "|" + hash.lowercased()
-        return sessions.values.contains { $0.sourceKey == key && $0.host.servedIPA }
-    }
-
-    func endCancelledSubmission(bundleID: String, artifactSHA256: String) {
-        let key = bundleID + "|" + artifactSHA256.lowercased()
-        completedTransfers.removeValue(forKey: key)
-        for id in sessions.values.filter({ $0.sourceKey == key && $0.submitted && !$0.host.servedIPA }).map({ $0.handoff.id }) {
-            cancel(id)
-        }
-    }
-
     func hasSubmitted(bundleID: String, artifactSHA256: String) -> Bool {
         let sourceKey = bundleID + "|" + artifactSHA256.lowercased()
         let now = ProcessInfo.processInfo.systemUptime
-        completedTransfers = completedTransfers.filter { now - $0.value < 180 }
+        completedTransfers = completedTransfers.filter { now - $0.value < InstallRecoveryJournalEntry.confirmationGrace }
         return completedTransfers[sourceKey] != nil
             || sessions.values.contains { $0.sourceKey == sourceKey && $0.submitted }
     }

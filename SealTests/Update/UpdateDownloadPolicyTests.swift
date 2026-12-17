@@ -6,6 +6,66 @@ import Testing
 /// 这些判据原先埋在 URLSession delegate 回调与 actor 状态里测不到，抽成纯函数后在此钉住。
 struct UpdateDownloadPolicyTests {
 
+    @Test
+    func cannotCreateFileIsLocalAndRecoveryNeedsAnEmptyFreshTransfer() {
+        let failure = UpdateDownloadFileFailure(NSError(domain: NSURLErrorDomain, code: -3000))
+        #expect(failure.isFileFailure)
+        #expect(failure.userError.code == UpdateDownloadError.saveFailed.code)
+        #expect(!failure.userError.localizedDescription.contains("网络"))
+        #expect(failure.canRetryCreation(attempt: .fresh, received: 0, status: 200))
+        #expect(failure.canRetryCreation(attempt: .fresh, received: 0, status: nil))
+        #expect(!failure.canRetryCreation(attempt: .fresh, received: 1, status: 200))
+        #expect(!failure.canRetryCreation(attempt: .fresh, received: 0, status: 403))
+        #expect(!failure.canRetryCreation(attempt: .resumed, received: 0, status: 200))
+    }
+
+    @Test
+    func nestedSpaceErrorsTakePrecedenceAndDoNotRetry() {
+        for cause in [NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)),
+                      NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)] {
+            let inner = NSError(domain: "wrapper", code: 1, userInfo: [NSUnderlyingErrorKey: cause])
+            let error = NSError(domain: NSURLErrorDomain, code: -3000, userInfo: [
+                NSUnderlyingErrorKey: inner, NSFilePathErrorKey: "/tmp/private-file",
+                NSLocalizedDescriptionKey: "private-info"
+            ])
+            let failure = UpdateDownloadFileFailure(error)
+            #expect(failure.isFileFailure)
+            #expect(failure.userError.code == UpdateDownloadError.insufficientStorage.code)
+            #expect(!failure.canRetryCreation(attempt: .fresh, received: 0, status: 200))
+            let trace = failure.diagnostic(stage: "测试", directory: FileManager.default.temporaryDirectory)
+            #expect(trace.contains("NSURLErrorDomain/-3000"))
+            #expect(trace.contains(cause.domain))
+            #expect(!trace.contains("private"))
+        }
+    }
+
+    @Test
+    func fileAccessDeniedDoesNotRetryOrClaimStorageIsFull() {
+        for cause in [NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)),
+                      NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS)),
+                      NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)] {
+            let failure = UpdateDownloadFileFailure(NSError(
+                domain: NSURLErrorDomain, code: -3000, userInfo: [NSUnderlyingErrorKey: cause]))
+            #expect(failure.isFileFailure)
+            #expect(failure.userError.code == UpdateDownloadError.saveFailed.code)
+            #expect(!failure.canRetryCreation(attempt: .fresh, received: 0, status: 200))
+        }
+    }
+
+    @Test
+    func otherFileOperationsAreNotNetworkFailuresAndDoNotTriggerCreationRetry() {
+        for code in [URLError.Code.cannotOpenFile, .cannotCloseFile, .cannotWriteToFile, .cannotRemoveFile, .cannotMoveFile] {
+            let failure = UpdateDownloadFileFailure(URLError(code) as NSError)
+            #expect(failure.isFileFailure)
+            #expect(!failure.canRetryCreation(attempt: .fresh, received: 0, status: 200))
+        }
+        for code in [URLError.Code.timedOut, .cancelled, .notConnectedToInternet, .networkConnectionLost, .secureConnectionFailed] {
+            let failure = UpdateDownloadFileFailure(URLError(code) as NSError)
+            #expect(!failure.isFileFailure)
+            #expect(!failure.canRetryCreation(attempt: .fresh, received: 0, status: 200))
+        }
+    }
+
     // MARK: 续传：起点决策
 
     @Test

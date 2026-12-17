@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 struct PairingSettingsView: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @ObservedObject private var binding = DeviceBindingController.shared
     @ObservedObject private var tunnel = SealPacketTunnelController.shared
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -918,15 +919,25 @@ struct PairingSettingsView: View {
             Divider()
             phoneDetailRow("蜂窝数据", accessNetworkStatusText(cellularAvailable), verified: cellularAvailable == true)
             Divider()
-            let identifier = viewModel.pairingRecord?.effectiveDeviceIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if identifier.isEmpty || identifier == "—" {
-                phoneDetailRow("UDID", "—", isIdentifier: true)
-            } else {
+            if let identifier = SealDeviceIdentity.resolve(pairing: viewModel.pairingRecord, bound: binding.identifier) {
                 phoneDetailRow("UDID", identifier, isIdentifier: true)
                     .contentShape(Rectangle())
                     .onLongPressGesture { copyUDID(identifier) }
                     .accessibilityElement(children: .combine)
                     .accessibilityAction(named: "复制 UDID") { copyUDID(identifier) }
+            } else {
+                DeviceBindingButton { title in
+                    HStack {
+                        Text("UDID").foregroundStyle(.primary)
+                        Spacer()
+                        Text(title).foregroundStyle(Color.sealAccent)
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .font(.subheadline)
+                    .frame(minHeight: 50)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 16)

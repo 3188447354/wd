@@ -110,6 +110,32 @@ enum SealPairingGuide {
 }
 
 struct SigningGuideArticle: Identifiable, Sendable {
+    struct LoopbackConfiguration: Identifiable, Sendable {
+        let title: String
+        let subtitle: String
+        let filename: String
+        let resourceName: String
+        let fileExtension: String
+        let note: String
+
+        var id: String { filename }
+
+        init(_ title: String, _ subtitle: String, filename: String,
+             resourceName: String, fileExtension: String, note: String) {
+            self.title = title
+            self.subtitle = subtitle
+            self.filename = filename
+            self.resourceName = resourceName
+            self.fileExtension = fileExtension
+            self.note = note
+        }
+
+        func bundledURL(in bundle: Bundle = .main) -> URL? {
+            bundle.url(forResource: resourceName, withExtension: fileExtension,
+                       subdirectory: "LoopbackConfigs")
+        }
+    }
+
     struct Answer: Sendable {
         let question: String
         let text: String
@@ -125,15 +151,18 @@ struct SigningGuideArticle: Identifiable, Sendable {
     let answers: [Answer]
     let keywords: String
     let addsShortcut: Bool
+    let loopbackConfigurations: [LoopbackConfiguration]
     var id: String { title }
 
     init(_ title: String, _ steps: [String] = [], answers: [Answer] = [],
-         keywords: String = "", addsShortcut: Bool = false) {
+         keywords: String = "", addsShortcut: Bool = false,
+         loopbackConfigurations: [LoopbackConfiguration] = []) {
         self.title = title
         self.steps = steps
         self.answers = answers
         self.keywords = keywords
         self.addsShortcut = addsShortcut
+        self.loopbackConfigurations = loopbackConfigurations
     }
 }
 
@@ -158,6 +187,19 @@ enum SigningGuideCatalog {
         .init("签名或续签后想保留 VPN？", "关掉指令顶部的「签名或续签成功后自动断开 VPN」。默认开启，确认安装成功或全部续签成功后才会断开。"),
         .init("只有蜂窝网络？", "指令会暂时关闭蜂窝数据。中途停止后，记得检查蜂窝数据是否已恢复。")
     ], keywords: "捷径 自动断开VPN 回环工具", addsShortcut: true)
+
+    static let loopbackConfigurations = [
+        SigningGuideArticle.LoopbackConfiguration(
+            "小火箭", "Shadowrocket", filename: "Seal-小火箭.conf",
+            resourceName: "Seal-小火箭", fileExtension: "conf",
+            note: "导入后打开「包含路由 10.7.0.1/32」，再选择配置模式。"
+        ),
+        SigningGuideArticle.LoopbackConfiguration(
+            "Clash Mi", "独立回环配置", filename: "Seal-ClashMi-Loopback.yaml",
+            resourceName: "Seal-ClashMi-Loopback", fileExtension: "yaml",
+            note: "导入后开启 TUN。此配置只负责回环，不需要订阅或节点。"
+        )
+    ]
 
     static func groups(phonePairing: Bool, builtInTunnel: Bool) -> [SigningGuideGroup] {
         let pairing = phonePairing ? [
@@ -198,7 +240,26 @@ enum SigningGuideCatalog {
                     "首次连接时，按提示允许添加 VPN 配置。",
                     "回到「我的」→「设备」，查看「回环隧道」状态。"
                 ], keywords: "回环工具 连接VPN 隧道"),
+                .init("回环工具配置", [
+                    "先在下方选择与你使用的工具对应的配置文件。",
+                    "导入配置后连接回环 VPN，回到「我的」→「设备」确认「回环隧道」显示「已连接」。",
+                    "之后使用蜂窝签名或续签时，保持回环 VPN 连接。"
+                ], answers: [
+                    .init("配置文件会修改我的节点吗？", "不会。Clash Mi 文件只建立 Seal 需要的设备回环。小火箭文件保留当前节点策略，并补充 Seal 服务分流。"),
+                    .init("两个文件都要导入吗？", "不用。按你正在使用的回环工具选择一个文件。")
+                ], keywords: "回环配置 文件 小火箭 Shadowrocket ClashMi Clash Mi 10.7.0.1", loopbackConfigurations: loopbackConfigurations),
                 .init("设备配对", pairing, keywords: "配对码 配对文件 开发者模式"),
+                .init("免配对用证书签名", [
+                    "需要 UDID 时，点「我的」→「设备」→「绑定设备」，允许下载。已有适用证书可跳到第 3 步。",
+                    "打开「设置」→「已下载描述文件」，安装「Seal 设备绑定」。返回 Seal，长按 UDID 可复制。",
+                    "点「我的」→「签名证书」→「＋」，选择证书 ZIP，或分别选择 P12 和描述文件，点「导入证书」。",
+                    "点「应用」→「＋」→「从文件导入」，选中 IPA。",
+                    "在「待安装」点开应用，选付费证书，点「签名并安装」。"
+                ], answers: [
+                    .init("iOS 27 以下，没有电脑或配对文件怎么办？", "用付费证书签名，按上面的步骤操作即可。"),
+                    .init("设备页已经有 UDID？", "长按即可复制。证书限制设备时，请确认描述文件已包含本机 UDID。"),
+                    .init("绑定后还要配对吗？", "用付费证书常规安装无需配对。用 Apple ID 签名或续签，仍需配对。")
+                ], keywords: "绑定设备 免配对 证书签名 UDID 没电脑 没配对文件 低版本"),
                 .init("导入签名证书", [
                     "打开「我的」→「签名证书」，点右上角「＋」。",
                     "点「选择证书 ZIP」。如果是分开的文件，分别选 P12 和描述文件。",
@@ -296,6 +357,7 @@ enum SigningGuideCatalog {
                 ], answers: [
                     .init("提示需要访问密码？", "请向源维护者获取订阅直链，粘贴到「源地址」。"),
                     .init("怎么下载旧版本？", "如果源提供多个版本，点应用名下方的版本号，选好版本再下载。"),
+                    .init("点「打开链接」后去哪找？", "网页下载不显示在 Seal 下载中心。下载好 IPA 后，在「文件」里找到它，点「分享」→「Seal」。"),
                     .init("下载后在哪里安装？", "下载完成后点「导入」，再到「应用」→「待安装」签名并安装。")
                 ], keywords: "源地址 应用源 软件源密码 验证页 选择版本 切换版本"),
                 .init("下载中心", [
@@ -542,6 +604,7 @@ private struct SigningGuideDetail: View {
     var onDismiss: (() -> Void)? = nil
     var onSkip: (() -> Void)? = nil
     @State private var addingShortcut = false
+    @State private var sharingConfiguration: SigningGuideArticle.LoopbackConfiguration?
 
     var body: some View {
         List {
@@ -574,6 +637,41 @@ private struct SigningGuideDetail: View {
                     .listRowBackground(Color.sealSurface)
                 }
             }
+            if !article.loopbackConfigurations.isEmpty {
+                Section {
+                    ForEach(article.loopbackConfigurations) { configuration in
+                        Button {
+                            sharingConfiguration = configuration
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(configuration.title)
+                                        .font(.body.weight(.semibold))
+                                    Text(configuration.subtitle + " · " + configuration.filename)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                    Text(configuration.note)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.sealAccent)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("guide-loopback-config-\(configuration.resourceName)")
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(Color.sealSurface)
+                } header: {
+                    Text("配置文件")
+                } footer: {
+                    Text("点右侧按钮分享给对应的回环工具，或先存到“文件”再导入。")
+                }
+            }
             if !article.answers.isEmpty {
                 Section {
                     ForEach(article.answers, id: \.question) { answer in
@@ -601,6 +699,46 @@ private struct SigningGuideDetail: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $addingShortcut, onDismiss: onDismiss) {
             AutomaticRenewalShortcutImportView()
+        }
+        .sheet(item: $sharingConfiguration) { configuration in
+            LoopbackConfigurationShareView(configuration: configuration)
+        }
+    }
+}
+
+private struct LoopbackConfigurationShareView: View {
+    let configuration: SigningGuideArticle.LoopbackConfiguration
+    @Environment(\.dismiss) private var dismiss
+    @State private var fileURL: URL?
+    @State private var failure: String?
+
+    var body: some View {
+        Group {
+            if let fileURL {
+                ShareSheet(activityItems: [fileURL])
+                    .ignoresSafeArea()
+            } else if let failure {
+                VStack(spacing: 16) {
+                    Text("无法准备配置文件")
+                        .font(.headline)
+                    Text(failure)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("关闭") { dismiss() }
+                        .sealPrimaryAction(cornerRadius: 14)
+                }
+                .padding(24)
+            } else {
+                ProgressView("准备配置文件…")
+            }
+        }
+        .task {
+            guard fileURL == nil, failure == nil else { return }
+            guard let url = configuration.bundledURL() else {
+                failure = "请更新 Seal 后重新打开使用指南。"
+                return
+            }
+            fileURL = url
         }
     }
 }

@@ -122,12 +122,12 @@ struct CertificatesRootView: View {
         }
         .task {
             await viewModel.load(force: true)
-            await refreshLocalCertificatePresentation()
+            guard !Task.isCancelled else { return }
             await viewModel.refreshApplePortalInventories()
         }
         .refreshable {
             await viewModel.load(force: true)
-            await refreshLocalCertificatePresentation()
+            guard !Task.isCancelled else { return }
             await viewModel.refreshApplePortalInventories(force: true)
         }
         .onChange(of: viewModel.requestedRoute) { route in
@@ -265,13 +265,6 @@ struct CertificatesRootView: View {
         return name.isEmpty ? "名称未记录" : name
     }
 
-    private func refreshLocalCertificatePresentation() async {
-        await viewModel.refreshSelfManagementState()
-        for account in viewModel.accounts where !viewModel.needsAccountVerification(account) {
-            await viewModel.refreshCertificateHealthLocally(for: account)
-        }
-    }
-
     private func certificateStatusTitle(_ account: AppleAccountRecord) -> String {
         viewModel.needsAccountVerification(account) ? "去验证" : "可用"
     }
@@ -281,12 +274,17 @@ struct CertificatesRootView: View {
     }
 
     private func appIDQuotaTitle(_ account: AppleAccountRecord) -> String {
-        if let inventory = viewModel.certificateInventory(for: account.id) {
+        let loading = viewModel.appIDInventoryLoadingIDs.contains(account.id)
+        if !loading, !viewModel.needsAccountVerification(account),
+           viewModel.appIDInventoryFailures[account.id] != nil {
+            return "刷新失败，下拉重试"
+        }
+        if let inventory = viewModel.appIDInventory(for: account.id) {
             if let available = inventory.appIDQuota?.availableQuantity, available >= 0 {
                 return "已签名 \(inventory.usedBundleIDCount) · 可签名 \(available)"
             }
             return "已签名 \(inventory.usedBundleIDCount) · 可签名 —"
         }
-        return "暂未统计"
+        return loading ? "正在同步" : "暂未统计"
     }
 }

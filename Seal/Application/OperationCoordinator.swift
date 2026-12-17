@@ -61,6 +61,8 @@ final class OperationCoordinator {
     private var activeNativeDeviceCallIDs = Set<UUID>()
     var onLeaseReleased: (() -> Void)?
     var onLeasesChanged: (() -> Void)?
+    var onSignedAppIDsChanged: ((UUID) -> Void)?
+    private var pendingSignedAccounts = Set<UUID>()
 
     /// Compatibility view for existing status copy. Coordination decisions must use
     /// `hasConflict(for:appID:)` so an unrelated operation cannot appear globally busy.
@@ -220,6 +222,28 @@ final class OperationCoordinator {
         )
     }
 
+    func didSignApp(accountID: UUID) {
+        pendingSignedAccounts.insert(accountID)
+        flushSignedAccounts()
+    }
+
+    // A batch renewal can commit several IPAs for the same account.
+    private func flushSignedAccounts() {
+        guard !pendingSignedAccounts.isEmpty else { return }
+        let ready = pendingSignedAccounts.filter { id in
+            !activeLeases.contains { lease in
+                switch lease.kind {
+                case .signing, .renewing, .managingAccount, .managingCertificate:
+                    return lease.accountID == nil || lease.accountID == id
+                default:
+                    return false
+                }
+            }
+        }
+        pendingSignedAccounts.subtract(ready)
+        for id in ready { onSignedAppIDsChanged?(id) }
+    }
+
     private func removeLease(id: UUID) {
         let previousCount = activeLeases.count
         let releasedKind = activeLeases.first(where: { $0.id == id })?.kind
@@ -227,6 +251,7 @@ final class OperationCoordinator {
         if activeLeases.count != previousCount {
             onLeasesChanged?()
             onLeaseReleased?()
+            flushSignedAccounts()
             if let releasedKind {
                 switch releasedKind {
                 case .signing, .installing, .renewing, .resettingPairing, .managingDeviceProfiles, .enablingJIT:

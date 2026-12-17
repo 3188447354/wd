@@ -4,16 +4,22 @@ enum SealUsageConsent: String {
     case undecided, allowed, declined
 
     static let key = "seal.usage.consent.v1"
-    static let title = "帮助改进 Seal"
-    static let invitation = "是否愿意共享使用数据，帮助我们改善 Seal 的体验与兼容性？"
-    static let detailTitle = "会发送哪些数据？"
-    static let details = """
-    每天首次打开 Seal 时，向开发者发送使用日期、Seal 版本、系统大版本、Seal 的签名方式和一个随机生成的安装标识，用于统计活跃情况和版本分布。
+    static let title = "共享 Seal 分析"
+    static let invitation = "通过共享分析数据，帮助我们持续改进 Seal 的功能与体验。"
+    static let detailLink = "关于分析与隐私…"
+    static let detailTitle = "关于 Seal 分析与隐私"
+    static let detailParagraphs = [
+        "Seal 分析旨在帮助我们了解 App 的使用情况，并改善产品体验。",
+        "开启共享后，Seal 会在每天首次打开时向开发者发送使用日期、Seal 版本、iOS 主版本、签名方式和随机生成的安装标识。安装标识用于去重，分析明细最多保留 180 天。",
+        "分析数据仅用于产品分析与改进，不包含你的 Apple ID、密码、设备唯一标识符（UDID）、签名证书、私钥、个人文件及应用列表。",
+        "你可以随时在「关于 Seal」中关闭「\(title)」。关闭后不影响 Seal 的正常使用。"
+    ]
+    static let details = detailParagraphs.joined(separator: "\n\n")
 
-    不发送 Apple ID、密码、UDID、证书、私钥或应用列表。
-
-    明细最多保留 180 天。可随时在「我的 → 关于 Seal → 共享使用数据」中关闭，关闭不影响使用。
-    """
+    var isSharing: Bool {
+        get { self == .allowed }
+        set { self = newValue ? .allowed : .declined }
+    }
 
     enum Action: Equatable { case none, ask, details, report }
 

@@ -408,6 +408,9 @@ actor AppRecordRecovery {
                 )
             }
         }
+        // The fast OTA check deliberately skipped the inventory. No marker yet
+        // is a completed check with no changes, not a failed inventory scan.
+        if installationsOnly { return summary }
         if !inventoryAvailable {
             if summary.installAttemptsReconciled == 0 && !summary.stage.hasPrefix("failed") {
                 summary.stage = localInventoryOnly

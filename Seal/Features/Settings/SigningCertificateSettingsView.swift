@@ -133,9 +133,15 @@ private struct PaidCertificatePresentation {
 private struct CertificatePurchaseLink: View {
     let url: URL
     var showPrompt = false
+    @Environment(\.openURL) private var openURL
+    let authorize: () async -> Bool
 
     var body: some View {
-        Link(destination: url) {
+        DeviceBindingButton(performIfAuthorized: {
+            guard await authorize() else { return false }
+            openURL(url)
+            return true
+        }) { _ in
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { purchaseText }
                     .fixedSize(horizontal: true, vertical: false)
@@ -162,6 +168,7 @@ private struct CertificatePurchaseLink: View {
 private struct PaidCertificateStatusRow: View {
     let status: PaidCertificateCheck.Status
     let purchaseURL: URL?
+    let authorize: () async -> Bool
 
     private var label: String { status.label }
     private var resultColor: Color {
@@ -183,13 +190,14 @@ private struct PaidCertificateStatusRow: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("证书状态，\(label)")
         if let purchaseURL, status == .expired || status == .revoked {
-            CertificatePurchaseLink(url: purchaseURL)
+            CertificatePurchaseLink(url: purchaseURL, authorize: authorize)
         }
     }
 }
 
 private struct PaidCertificatePageContent: View {
     let certificate: PaidCertificatePresentation?
+    var authorize: () async -> Bool = { false }
     var onViewPermissions: () -> Void = {}
     var onRename: () -> Void = {}
     var onBackup: () -> Void = {}
@@ -241,7 +249,7 @@ private struct PaidCertificatePageContent: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             if let purchaseURL {
-                CertificatePurchaseLink(url: purchaseURL, showPrompt: true)
+                CertificatePurchaseLink(url: purchaseURL, showPrompt: true, authorize: authorize)
             }
         }
         .frame(maxWidth: .infinity)
@@ -322,7 +330,7 @@ private struct PaidCertificatePageContent: View {
                 if let certificateToCheck {
                     PaidCertificateStatusRow(
                         status: status(certificateToCheck),
-                        purchaseURL: purchaseURL
+                        purchaseURL: purchaseURL, authorize: authorize
                     )
                     .id(certificateToCheck.certificate)
                     Divider()
@@ -799,6 +807,7 @@ struct SigningCertificateSettingsView: View {
                 } else {
                     PaidCertificatePageContent(
                         certificate: paidCertificatePresentation,
+                        authorize: { await viewModel.purchaseDeviceIdentifier() != nil },
                         onViewPermissions: { showsPaidCertificatePermissions = true },
                         onRename: {
                             paidCertificateName = importedCertificate?.name ?? ""

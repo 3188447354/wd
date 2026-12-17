@@ -390,6 +390,29 @@ struct ImportedCertificateInventoryTests {
                                             format: .xml, options: 0)
     }
 
+    @Test func uninstalledCertificateAppCanRestoreTheImportedIdentifier() throws {
+        let certificate = record("AA")
+        let original = "com.example.original.TEAM000001", fixed = "com.example.paid"
+        var app = AppRecord(originalBundleIdentifier: original, name: "示例",
+                            version: "1", buildNumber: "1", size: 1, state: .installed,
+                            ipaRelativePath: "Apps/Original.ipa", importedAt: Date())
+        app.certificateBundleIDDraft = fixed
+        app.mappedBundleIdentifier = fixed
+        app.preferredBundleIdentifier = fixed
+        app.capabilityValidationStatus = AppRecord.importedCertificateValidationStatus
+        app.markMissingOnDevice()
+        #expect(BundleIDPolicy.isEditable(app))
+        var draft = BundleIDEditorDraft(try certificate.targetBundleID(for: app))
+        #expect(draft.value == fixed)
+        let restored = try #require(draft.originalIDOption(for: app, certificateIDs: [fixed]))
+        draft.text = restored
+        #expect(draft.value == original)
+        #expect(try certificate.targetBundleID(for: app) == fixed)
+        app.certificateBundleIDDraft = draft.trimmed
+        #expect(try certificate.targetBundleID(for: app) == original)
+        #expect(app.preferredBundleIdentifier == nil)
+    }
+
     @Test func explicitCertificateBundleIDIsSeparateFromTheAccountAndLockedUpdates() throws {
         let certificate = record("AA")
         var app = AppRecord(originalBundleIdentifier: "com.example.original", name: "Example",
@@ -550,6 +573,22 @@ struct ImportedIPADrawerTests {
         #expect(ids("com.example.app", expires: now).isEmpty)
         #expect(ids("*").isEmpty)
         #expect(ids("com.example.*").isEmpty)
+    }
+
+    @Test func originalIDOptionOnlyAppearsForADifferentSelectedCertificateID() {
+        let app = AppRecord(originalBundleIdentifier: "com.example.original", name: "示例",
+                            version: "1", buildNumber: "1", size: 1, state: .imported,
+                            ipaRelativePath: "Apps/Original.ipa", importedAt: Date())
+        let fixed = "com.example.fixed"
+        let ids = [fixed, app.originalBundleIdentifier]
+        var draft = BundleIDEditorDraft("  " + fixed + " ")
+        #expect(draft.originalIDOption(for: app, certificateIDs: ids) == app.originalBundleIdentifier)
+        #expect(draft.originalIDOption(for: app, certificateIDs: []) == nil)
+        #expect(draft.originalIDOption(for: app, certificateIDs: ["com.example.other"]) == nil)
+        draft.text = app.originalBundleIdentifier
+        #expect(draft.originalIDOption(for: app, certificateIDs: ids) == nil)
+        draft.text = "com.example.custom"
+        #expect(draft.originalIDOption(for: app, certificateIDs: ids) == nil)
     }
 
     @Test func certificateFillIsExplicitReversibleAndBoundToTheCurrentPackage() {

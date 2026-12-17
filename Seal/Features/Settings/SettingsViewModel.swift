@@ -263,7 +263,9 @@ final class SettingsViewModel: ObservableObject {
     private var pairingUsesNotifications = false
     private var isPhonePairingAutomaticCheckRunning = false
     private var isPhoneTunnelCheckRunning = false
-    private var certificateInventoryRefreshGate = ApplePortalInventoryRefreshGate()
+    private let inventoryRefreshes = ApplePortalInventoryRefreshQueue()
+    @Published private(set) var appIDInventoryLoadingIDs: Set<UUID> = []
+    @Published private(set) var appIDInventoryFailures: [UUID: ImportFailure] = [:]
     private var hasLoaded = false
     private var lastSelfManagementDiagnostic: String?
     private var selfManagementRefreshGeneration = SettingsLoadGenerationGate()
@@ -331,6 +333,14 @@ final class SettingsViewModel: ObservableObject {
         )
         if let operationCoordinator {
             SealPacketTunnelController.shared.bind(operations: operationCoordinator, location: locationSimulation)
+            operationCoordinator.onSignedAppIDsChanged = { [weak self] id in
+                // No loaded account yet? Its first appearance already requests a live read.
+                guard let account = self?.accounts.first(where: { $0.id == id }),
+                      AccountAvailabilityPolicy.isSelectable(account) else { return }
+                Task { @MainActor [weak self] in
+                    await self?.refreshInventory(for: account, scope: .appIDs, afterCurrent: true)
+                }
+            }
         }
         pairingLiveActivity.scheduleOrphanCleanup()
     }
@@ -585,6 +595,10 @@ final class SettingsViewModel: ObservableObject {
         guard !isPhonePairingAutomaticCheckRunning, diagnosticState != .running,
               phonePairingLease == nil else { return }
         await refreshStoredPairing()
+    }
+
+    func purchaseDeviceIdentifier() async -> String? {
+        await SealDeviceIdentity.current(channel: installChannel)
     }
 
     func refreshStoredPairing() async {
@@ -1862,7 +1876,14 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func certificateInventory(for accountID: UUID) -> ApplePortalInventory? {
-        certificateInventories[accountID]
+        guard let inventory = certificateInventories[accountID],
+              inventory.certificatesFetchedAt != nil || !inventory.certificates.isEmpty else { return nil }
+        return inventory
+    }
+
+    func appIDInventory(for accountID: UUID) -> ApplePortalInventory? {
+        guard let inventory = certificateInventories[accountID], inventory.hasAppIDInventory else { return nil }
+        return inventory
     }
 
     func certificateInventoryFailure(for accountID: UUID) -> ImportFailure? {
@@ -1877,10 +1898,7 @@ final class SettingsViewModel: ObservableObject {
         certificateInventoryLoadingIDs.contains(accountID)
     }
 
-    /// Apple ID 总览同时展示 App ID 名额和证书状态；每个账号只建立一次 Apple 会话，
-    /// 避免将同一份总览拆成两次串行网络同步。
-    /// 证书页的 Apple 门户同步。`force` 为 false 时（页面打开），5 分钟内的缓存直接用，
-    /// 不打网络；下拉刷新传 `force: true` 强制拉新。多账号并行，不串行等。
+    /// 进入总览始终更新 App ID。只有证书可单独复用五分钟，下拉则两项都刷新。
     func refreshApplePortalInventories(force: Bool = false) async {
         try? await logStore?.append(category: .system, level: .info, message: "[SEAL-OP] 刷新证书库存: 强制=\(force)")
         let selectable = accounts.filter { AccountAvailabilityPolicy.isSelectable($0) }
@@ -1899,186 +1917,141 @@ final class SettingsViewModel: ObservableObject {
             : CredentialRecoveryPolicy.recoveryFailure(for: account)
     }
 
-    private func refreshApplePortalInventory(for account: AppleAccountRecord, force: Bool = false) async {
-        guard let keychain, let applePortalInventoryService else { return }
-        // 凭据待恢复账号直接跳过：不打网络、不写日志（待恢复标记已在首次缺失时落下）。
-        if unavailableCredentialAccountIDs.contains(account.id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
-            certificateInventoryFailures[account.id] = inventoryRecoveryFailure(for: account)
-            return
-        }
-        // 缓存 5 分钟内有效：证书页反复进出不重复打 Apple 门户，又慢又费流量。
-        // 下拉刷新（force: true）不受此限。
-        if force == false,
-           let cached = certificateInventories[account.id],
-           Date().timeIntervalSince(cached.fetchedAt) < 300 {
-            try? await logStore?.append(
-                category: .account,
-                message: "证书同步跳过：5 分钟内已同步（\(cached.certificates.count) 张证书，App ID \(cached.appIDs.count) 个）",
-                code: "SEAL-INVENTORY-110"
-            )
-            return
-        }
-        if certificateInventoryLoadingIDs.contains(account.id) { return }
+    private func refreshApplePortalInventory(for account: AppleAccountRecord, force: Bool) async {
+        let reuseCertificates = !force && certificateInventoryFailures[account.id] == nil
+            && certificateInventories[account.id]?.hasRecentCertificates(at: Date()) == true
+        await refreshInventory(for: account, scope: reuseCertificates ? .appIDs : .all)
+    }
 
-        let ticket = beginCertificateInventoryRefresh(for: account.id)
-        defer { finishCertificateInventoryRefresh(ticket) }
+    func refreshAppIDInventory(for account: AppleAccountRecord) async {
+        await refreshInventory(for: account, scope: .appIDs)
+    }
 
-        do {
-            guard let storedSecret = try await keychain.load(accountID: account.id, accountIdentifier: account.accountIdentifier) else {
-                // 0.1.52 第 7 项：`load` 已查钥匙串主存 + 保险库两处，两处都 miss 才是真缺失。
-                // 不再以错误级抛 `SEAL-INVENTORY-100b`（旧行为每次进页成对刷错误日志）：
-                // 标记「凭据待恢复」+ 一次性信息提示即返回，后续同步由待恢复标记直接跳过。
-                await handleMissingInventoryCredential(for: account, updatesHealth: true)
-                return
-            }
-            let secret = try await ensurePortalSession(
-                account: account,
-                secret: storedSecret,
-                operation: .validateAccount
+    private func refreshInventory(
+        for account: AppleAccountRecord, scope: ApplePortalInventoryService.FetchScope,
+        afterCurrent: Bool = false
+    ) async {
+        await inventoryRefreshes.refresh(accountID: account.id, scope: scope, afterCurrent: afterCurrent) {
+            [weak self] requested, ticket in
+            guard let self, let current = self.accounts.first(where: { $0.id == account.id }),
+                  current.teamID == account.teamID else { return }
+            await self.fetchInventory(
+                for: current, scope: requested, ticket: ticket,
+                readOnly: afterCurrent && scope == .appIDs
             )
-            // 证书页只关心证书：只拉 certificates（省掉 teams/appIDs 两次请求），
-            // App ID 列表复用缓存（与 refreshCertificateInventory 同一做法）。
-            // 无缓存时才拉全量（.all）把 App ID 列表也补上，避免计数显示 0。
-            let needsAppIDs = certificateInventories[account.id]?.appIDs.isEmpty ?? true
-            let scope: ApplePortalInventoryService.FetchScope = needsAppIDs ? .all : .certificates
-            var inventory = try await applePortalInventoryService.fetchInventory(
-                account: account,
-                secret: secret,
-                scope: scope
-            )
-            if scope == .certificates, let cachedAppIDs = certificateInventories[account.id]?.appIDs {
-                inventory = ApplePortalInventory(
-                    accountID: inventory.accountID,
-                    teamID: inventory.teamID,
-                    teamName: inventory.teamName,
-                    appIDs: cachedAppIDs,
-                    certificates: inventory.certificates,
-                    fetchedAt: inventory.fetchedAt,
-                    appIDQuota: certificateInventories[account.id]?.appIDQuota
-                )
-            }
-            inventory = inventory.filteringDismissedCertificates()
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventories[account.id] = inventory
-            certificateInventoryFailures[account.id] = nil
-            let health = await makeCertificateHealthStatus(
-                account: account,
-                secret: secret,
-                inventory: inventory
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateHealthStatuses[account.id] = health
-            saveCertificateInventoryCache(inventory)
-            let appIDSummary = "Apple 列表返回 \(inventory.appIDQuota?.returnedCount ?? inventory.usedBundleIDCount) 项，"
-                + "当前有效 \(inventory.usedBundleIDCount) 个，可新建 "
-                + "\(inventory.appIDQuota?.availableQuantity.map { String($0) } ?? "未提供") 个"
-            try? await logStore?.append(
-                category: .account,
-                message: "Apple ID 已完整同步：\(appIDSummary)，证书状态已更新"
-            )
-        } catch is CancellationError {
-            return
-        } catch let failure as ImportFailure {
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventoryFailures[account.id] = failure
-            let health = await localCertificateHealthStatus(
-                account: account,
-                portalState: .unknown
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateHealthStatuses[account.id] = health
-            try? await logStore?.append(
-                category: .account,
-                level: .error,
-                message: failure.reason,
-                code: failure.code
-            )
-        } catch {
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventoryFailures[account.id] = Self.failure(
-                title: "Apple ID 同步失败",
-                reason: "App ID 与证书状态同步失败。",
-                recovery: "重新同步",
-                code: "SEAL-INVENTORY-900b"
-            )
-            let health = await localCertificateHealthStatus(
-                account: account,
-                portalState: .unknown
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateHealthStatuses[account.id] = health
         }
     }
 
-    func refreshAppIDInventory(
-        for account: AppleAccountRecord,
-        force: Bool = true
+    private func publishInventory(
+        _ fetched: ApplePortalInventory, scope: ApplePortalInventoryService.FetchScope
+    ) -> ApplePortalInventory {
+        let id = fetched.accountID
+        let inventory = fetched.mergingUnrequestedData(from: certificateInventories[id], scope: scope)
+            .filteringDismissedCertificates()
+        certificateInventories[id] = inventory
+        saveCertificateInventoryCache(inventory)
+        if scope.includesAppIDs {
+            appIDInventoryFailures[id] = nil
+            appIDInventoryLoadingIDs.remove(id)
+        }
+        return inventory
+    }
+
+    private func fetchInventory(
+        for account: AppleAccountRecord, scope: ApplePortalInventoryService.FetchScope,
+        ticket: ApplePortalInventoryRefreshGate.Ticket, readOnly: Bool
     ) async {
         guard let keychain, let applePortalInventoryService else { return }
-        if unavailableCredentialAccountIDs.contains(account.id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
-            certificateInventoryFailures[account.id] = inventoryRecoveryFailure(for: account)
+        let id = account.id
+        if unavailableCredentialAccountIDs.contains(id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
+            let failure = inventoryRecoveryFailure(for: account)
+            if scope.includesAppIDs { appIDInventoryFailures[id] = failure }
+            if scope.includesCertificates { certificateInventoryFailures[id] = failure }
             return
         }
-        if force == false, certificateInventories[account.id]?.appIDs.isEmpty == false { return }
-        if certificateInventoryLoadingIDs.contains(account.id) { return }
-
-        let ticket = beginCertificateInventoryRefresh(for: account.id)
-        defer { finishCertificateInventoryRefresh(ticket) }
+        if scope.includesAppIDs { appIDInventoryLoadingIDs.insert(id) }
+        if scope.includesCertificates { certificateInventoryLoadingIDs.insert(id) }
+        defer {
+            if inventoryRefreshes.accepts(ticket) {
+                if appIDInventoryLoadingIDs.contains(id) { appIDInventoryLoadingIDs.remove(id) }
+                if scope.includesCertificates { certificateInventoryLoadingIDs.remove(id) }
+            }
+        }
 
         do {
-            guard let storedSecret = try await keychain.load(accountID: account.id, accountIdentifier: account.accountIdentifier) else {
-                // 与 `SEAL-INVENTORY-100b` 同口径（0.1.52 第 7 项）：真缺失（主存 + 保险库
-                // 都 miss）才标记待恢复；钥匙串瞬时不可读抛的是 `KeychainError`、走下方
-                // 通用失败路径，不会误标 —— 旧注释担心的「瞬时不可读误标失效」并不成立。
-                await handleMissingInventoryCredential(for: account, updatesHealth: false)
+            let stored = try await keychain.load(accountID: id, accountIdentifier: account.accountIdentifier)
+            guard inventoryRefreshes.accepts(ticket) else { return }
+            guard let stored else {
+                guard !readOnly else {
+                    appIDInventoryFailures[id] = inventoryRecoveryFailure(for: account)
+                    return
+                }
+                await handleMissingInventoryCredential(for: account, updatesHealth: scope.includesCertificates, ticket: ticket)
                 return
             }
-            let secret = try await ensurePortalSession(
-                account: account,
-                secret: storedSecret,
-                operation: .validateAccount
+            // Never reauthenticate or change the signing account for a post-sign quota read.
+            let secret = readOnly ? stored : try await ensurePortalSession(
+                account: account, secret: stored, operation: .validateAccount
             )
+            guard inventoryRefreshes.accepts(ticket) else { return }
             let fetched = try await applePortalInventoryService.fetchInventory(
-                account: account,
-                secret: secret,
-                scope: .appIDs
-            )
-            let merged = ApplePortalInventory(
-                accountID: fetched.accountID,
-                teamID: fetched.teamID,
-                teamName: fetched.teamName,
-                appIDs: fetched.appIDs,
-                certificates: certificateInventories[account.id]?.certificates ?? [],
-                fetchedAt: fetched.fetchedAt,
-                appIDQuota: fetched.appIDQuota
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventories[account.id] = merged
-            certificateInventoryFailures[account.id] = nil
-            saveCertificateInventoryCache(merged)
-            try? await logStore?.append(
-                category: .account,
-                // `usedBundleIDCount` 是**已注册存活**的 App ID 数量，不是剩余名额。
-                // 旧文案写成「N 个可用 App ID」语义正好相反：用户看到「10 个可用」会以为
-                // 还剩 10 个名额，实际是已经用满 10 个（免费账号上限）。
-                // 这直接导致「id 有足够的名额」的误判，进而把多扩展 App 的失败原因找错方向。
-                // 与 CertificatesRootView 的「已签名 N / 10」保持同一口径。
-                message: "Apple App ID 已同步：Apple 列表返回 \(merged.appIDQuota?.returnedCount ?? merged.usedBundleIDCount) 项，当前有效 \(merged.usedBundleIDCount) 个，可新建 \(merged.appIDQuota?.availableQuantity.map { String($0) } ?? "未提供") 个"
-            )
+                account: account, secret: secret, scope: scope
+            ) { @MainActor [weak self] partial in
+                guard let self, self.inventoryRefreshes.accepts(ticket) else { return }
+                self.inventoryRefreshes.didPublishAppIDs(ticket)
+                _ = self.publishInventory(partial, scope: .appIDs)
+            }
+            guard inventoryRefreshes.accepts(ticket) else { return }
+            // The combined read already delivered the App ID snapshot.
+            let inventory = publishInventory(fetched, scope: scope == .all ? .certificates : scope)
+            if scope.includesCertificates {
+                certificateInventoryFailures[id] = nil
+                let health = await makeCertificateHealthStatus(account: account, secret: secret, inventory: inventory)
+                guard inventoryRefreshes.accepts(ticket) else { return }
+                certificateHealthStatuses[id] = health
+            }
+            if scope.includesAppIDs {
+                let available = inventory.appIDQuota?.availableQuantity.map(String.init) ?? "未提供"
+                try? await logStore?.append(
+                    category: .account,
+                    message: "Apple App ID 已同步：当前有效 \(inventory.usedBundleIDCount) 个，可新建 \(available) 个"
+                )
+            } else {
+                try? await logStore?.append(category: .account, message: "Apple 侧证书状态已同步")
+            }
         } catch is CancellationError {
-            // 任务取消不是错误：不污染失败标记，静默返回。
             return
-        } catch let failure as ImportFailure {
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventoryFailures[account.id] = failure
         } catch {
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventoryFailures[account.id] = Self.failure(
-                title: "Apple ID 同步失败",
-                reason: "App ID 状态同步失败。",
-                recovery: "重新同步",
-                code: "SEAL-INVENTORY-900"
-            )
+            guard inventoryRefreshes.accepts(ticket) else { return }
+            let failure: ImportFailure
+            if let known = error as? ImportFailure {
+                failure = known
+            } else {
+                let failedScope = scope == .all && !appIDInventoryLoadingIDs.contains(id)
+                    ? ApplePortalInventoryService.FetchScope.certificates : scope
+                switch failedScope {
+                case .appIDs:
+                    failure = Self.failure(title: "Apple ID 同步失败", reason: "App ID 状态同步失败。",
+                                           recovery: "重新同步", code: "SEAL-INVENTORY-900")
+                case .certificates:
+                    failure = Self.failure(title: "Apple 侧同步失败", reason: "证书状态同步失败。",
+                                           recovery: "重新同步", code: "SEAL-INVENTORY-900a")
+                case .all:
+                    failure = Self.failure(title: "Apple ID 同步失败", reason: "App ID 与证书状态同步失败。",
+                                           recovery: "重新同步", code: "SEAL-INVENTORY-900b")
+                }
+            }
+            // A failed certificate query must not invalidate an already delivered App ID list.
+            if scope.includesAppIDs, appIDInventoryLoadingIDs.contains(id) {
+                appIDInventoryFailures[id] = failure
+            }
+            if scope.includesCertificates {
+                certificateInventoryFailures[id] = failure
+                let health = await localCertificateHealthStatus(account: account, portalState: .unknown)
+                guard inventoryRefreshes.accepts(ticket) else { return }
+                certificateHealthStatuses[id] = health
+            }
+            try? await logStore?.append(category: .account, level: .error, message: failure.reason, code: failure.code)
         }
     }
 
@@ -2144,100 +2117,11 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func refreshCertificateInventory(
-        for account: AppleAccountRecord,
-        force: Bool = true
+        for account: AppleAccountRecord, force: Bool = true
     ) async {
-        guard let keychain, let applePortalInventoryService else { return }
-        if unavailableCredentialAccountIDs.contains(account.id) || CredentialRecoveryPolicy.shouldSkipInventorySync(account) {
-            certificateInventoryFailures[account.id] = inventoryRecoveryFailure(for: account)
-            return
-        }
-        if force == false, certificateInventories[account.id] != nil { return }
-        if force == false, certificateInventoryLoadingIDs.contains(account.id) { return }
-
-        let ticket = beginCertificateInventoryRefresh(for: account.id)
-        defer { finishCertificateInventoryRefresh(ticket) }
-
-        do {
-            guard let storedSecret = try await keychain.load(accountID: account.id, accountIdentifier: account.accountIdentifier) else {
-                // 与 `SEAL-INVENTORY-100b` 同口径（0.1.52 第 7 项）：标记待恢复 + 一次性提示，不再错误级抛错。
-                await handleMissingInventoryCredential(for: account, updatesHealth: true)
-                return
-            }
-            let secret = try await ensurePortalSession(
-                account: account,
-                secret: storedSecret,
-                operation: .validateAccount
-            )
-            let fetched = try await applePortalInventoryService.fetchInventory(
-                account: account,
-                secret: secret,
-                scope: .certificates
-            )
-            let inventory = ApplePortalInventory(
-                accountID: fetched.accountID,
-                teamID: fetched.teamID,
-                teamName: fetched.teamName,
-                appIDs: certificateInventories[account.id]?.appIDs ?? [],
-                certificates: filterDismissedCertificates(fetched.certificates),
-                fetchedAt: fetched.fetchedAt,
-                appIDQuota: certificateInventories[account.id]?.appIDQuota
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventories[account.id] = inventory
-            certificateInventoryFailures[account.id] = nil
-            let health = await makeCertificateHealthStatus(
-                account: account,
-                secret: secret,
-                inventory: inventory
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateHealthStatuses[account.id] = health
-            saveCertificateInventoryCache(inventory)
-            try? await logStore?.append(
-                category: .account,
-                message: "Apple 侧证书状态已同步"
-            )
-        } catch let failure as ImportFailure {
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateInventoryFailures[account.id] = failure
-            let health = await localCertificateHealthStatus(
-                account: account,
-                portalState: .unknown
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateHealthStatuses[account.id] = health
-            try? await logStore?.append(
-                category: .account,
-                level: .error,
-                message: failure.reason,
-                code: failure.code
-            )
-        } catch is CancellationError {
-            // 任务取消不是错误：不污染证书健康状态/失败标记，静默返回。
-            return
-        } catch {
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            let failure = Self.failure(
-                title: "Apple 侧同步失败",
-                reason: "证书状态同步失败。",
-                recovery: "重新同步",
-                code: "SEAL-INVENTORY-900a"
-            )
-            certificateInventoryFailures[account.id] = failure
-            let health = await localCertificateHealthStatus(
-                account: account,
-                portalState: .unknown
-            )
-            guard acceptsCertificateInventoryRefresh(ticket) else { return }
-            certificateHealthStatuses[account.id] = health
-            try? await logStore?.append(
-                category: .account,
-                level: .error,
-                message: failure.reason,
-                code: failure.code
-            )
-        }
+        if !force, certificateInventoryFailures[account.id] == nil,
+           certificateInventories[account.id]?.hasRecentCertificates(at: Date()) == true { return }
+        await refreshInventory(for: account, scope: .certificates, afterCurrent: force)
     }
 
     /// 库存同步发现凭据真缺失（钥匙串主存 + 保险库都 miss）时的统一出口。
@@ -2254,16 +2138,19 @@ final class SettingsViewModel: ObservableObject {
     /// 天然不再选中待恢复账号。恢复路径 = 用户重新验证（保存 secret 时状态回 `.verified`）。
     private func handleMissingInventoryCredential(
         for account: AppleAccountRecord,
-        updatesHealth: Bool
+        updatesHealth: Bool, ticket: ApplePortalInventoryRefreshGate.Ticket
     ) async {
         await persistVerificationFailure(.localCredentialsMissing, for: account)
+        guard inventoryRefreshes.accepts(ticket) else { return }
         if let index = accounts.firstIndex(where: { $0.id == account.id }) {
             accounts[index].status = .needsVerification
             accounts[index].verificationFailureReason = .localCredentialsMissing
         }
+        appIDInventoryFailures[account.id] = CredentialRecoveryPolicy.recoveryFailure(for: account)
         certificateInventoryFailures[account.id] = CredentialRecoveryPolicy.recoveryFailure(for: account)
         if updatesHealth {
             let health = await localCertificateHealthStatus(account: account, portalState: .unknown)
+            guard inventoryRefreshes.accepts(ticket) else { return }
             certificateHealthStatuses[account.id] = health
         }
         guard CredentialRecoveryPolicy.shouldEmitRecoveryNotice(
@@ -2418,16 +2305,20 @@ final class SettingsViewModel: ObservableObject {
     }
 
     private func loadCertificateInventoryCache(for accounts: [AppleAccountRecord]) {
-        let validIDs = Set(accounts.map(\.id))
         var cached: [UUID: ApplePortalInventory] = [:]
         for account in accounts {
             guard let data = UserDefaults.standard.data(forKey: certificateInventoryCacheKey(account.id)),
-                  let inventory = try? JSONDecoder().decode(ApplePortalInventory.self, from: data) else {
+                  let inventory = try? JSONDecoder().decode(ApplePortalInventory.self, from: data),
+                  inventory.accountID == account.id, inventory.teamID == account.teamID else {
                 continue
             }
             cached[account.id] = inventory.filteringDismissedCertificates()
         }
-        certificateInventories = certificateInventories.filter { validIDs.contains($0.key) }
+        let teams = Dictionary(accounts.map { ($0.id, $0.teamID) }, uniquingKeysWith: { _, last in last })
+        for previous in certificateInventories.values where teams[previous.accountID] != previous.teamID {
+            invalidateCertificateInventoryRefresh(for: previous.accountID)
+        }
+        certificateInventories = certificateInventories.filter { teams[$0.key] == $0.value.teamID }
         for (id, inventory) in cached where certificateInventories[id] == nil {
             certificateInventories[id] = inventory
         }
@@ -2455,7 +2346,9 @@ final class SettingsViewModel: ObservableObject {
             appIDs: inventory.appIDs,
             certificates: remaining,
             fetchedAt: inventory.fetchedAt,
-            appIDQuota: inventory.appIDQuota
+            appIDQuota: inventory.appIDQuota,
+            appIDsFetchedAt: inventory.appIDsFetchedAt,
+            certificatesFetchedAt: inventory.certificatesFetchedAt
         )
         certificateInventories[accountID] = updated
         saveCertificateInventoryCache(updated)
@@ -2472,42 +2365,15 @@ final class SettingsViewModel: ObservableObject {
         removeCertificateFromInventory(serialNumber: serialNumber, accountID: accountID)
     }
 
-    /// 同步时过滤已 dismissal 的证书序列号（撤销成功的 + 用户手动隐藏的）。
-    private func filterDismissedCertificates(_ certificates: [ApplePortalCertificateSnapshot]) -> [ApplePortalCertificateSnapshot] {
-        return certificates.filter {
-            CertificateDismissalStore.isDismissed(serialNumber: $0.serialNumber) == false
-        }
-    }
-
     private func certificateInventoryCacheKey(_ accountID: UUID) -> String {
         "settings.applePortalInventory.\(accountID.uuidString)"
     }
 
-    private func beginCertificateInventoryRefresh(
-        for accountID: UUID
-    ) -> ApplePortalInventoryRefreshGate.Ticket {
-        let ticket = certificateInventoryRefreshGate.issueTicket(for: accountID)
-        certificateInventoryLoadingIDs.insert(accountID)
-        return ticket
-    }
-
-    private func finishCertificateInventoryRefresh(
-        _ ticket: ApplePortalInventoryRefreshGate.Ticket
-    ) {
-        guard certificateInventoryRefreshGate.accepts(ticket) else { return }
-        certificateInventoryLoadingIDs.remove(ticket.accountID)
-    }
-
     private func invalidateCertificateInventoryRefresh(for accountID: UUID?) {
         guard let accountID else { return }
-        certificateInventoryRefreshGate.invalidate(for: accountID)
+        inventoryRefreshes.invalidate(accountID)
+        appIDInventoryLoadingIDs.remove(accountID)
         certificateInventoryLoadingIDs.remove(accountID)
-    }
-
-    private func acceptsCertificateInventoryRefresh(
-        _ ticket: ApplePortalInventoryRefreshGate.Ticket
-    ) -> Bool {
-        certificateInventoryRefreshGate.accepts(ticket)
     }
 
     private func replaceDisplayedAccount(_ account: AppleAccountRecord) {
@@ -2804,14 +2670,12 @@ final class SettingsViewModel: ObservableObject {
         unavailableCredentialAccountIDs.remove(record.id)
         invalidateCertificateInventoryRefresh(for: record.id)
         certificateInventoryFailures[record.id] = nil
+        appIDInventoryFailures[record.id] = nil
         certificateHealthStatuses[record.id] = nil
         await load(force: true)
         if let saved = accounts.first(where: { $0.id == record.id }) {
-            // 添加 / 重新验证成功后自动拉一次**真实的 App ID 清单与配额**：
-            // 只同步证书（scope: .certificates）不会带回 appIDQuota，列表会一直显示
-            // 「已签名 0 · 可签名 —」，必须让用户进详情页手动刷新才有数字。
-            await refreshAppIDInventory(for: saved, force: true)
-            await refreshCertificateInventory(for: saved, force: true)
+            // 验证成功后共用一次会话，先展示 App ID 名额，再更新证书。
+            await refreshApplePortalInventory(for: saved, force: true)
             if activeAccountID == nil || existingAccount == nil && duplicateAccount == nil {
                 await selectActiveAccount(saved)
             }
@@ -2892,6 +2756,9 @@ final class SettingsViewModel: ObservableObject {
         }
         do {
             try await accountRepository.delete(id: account.id)
+            invalidateCertificateInventoryRefresh(for: account.id)
+            appIDInventoryFailures[account.id] = nil
+            certificateInventoryFailures[account.id] = nil
             // 只解除关联、**不删 secret**（0.1.52 第 7 项「永不自动删」）：凭据留在
             // 钥匙串归一化键 + 保险库里，重新添加同一 Apple ID 时按登录 ID 自动接回。
             try await keychain.detach(accountID: account.id)

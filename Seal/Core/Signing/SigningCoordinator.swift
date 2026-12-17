@@ -2082,6 +2082,7 @@ actor SigningCoordinator {
             app.state = originalState == .installed ? .installed : .signed
             try await appStore.save(app)
             didPersistNewSignedArtifact = true
+            await operationCoordinator?.didSignApp(accountID: accountID)
 
             let locallyRevokedSerials = await certificateRotationState.snapshot()
             let rotationRevokedSerials = Array(Set(locallyRevokedSerials + previouslyRevokedSerials)).sorted()
@@ -3889,7 +3890,7 @@ actor SigningCoordinator {
             }
         }
         // The local server's in-memory handoff disappears on relaunch. The
-        // persisted pending state still requires verification or confirmed cancellation.
+        // persisted pending state still requires an independent installation check.
         if usesOTA, SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) {
             await progress(.init(stage: .verifying, app: app,
                                  detail: SigningStageUpdate.waitingForInstallConfirmation))
@@ -4033,6 +4034,7 @@ actor SigningCoordinator {
             app.signedArtifactStatus = .awaitingVerification
             app.lastInstallFailureCode = nil
             app.lastInstallFailureReason = nil
+            SignedArtifactSnapshot.ensureInstallSnapshot(in: &app)
             app.pendingSignedSnapshot?.installAttemptID = attemptID
             app.pendingSignedSnapshot?.otaSubmittedAt = Date()
             app.pendingSignedSnapshot?.usesPublicOTA = usePublicOTA
@@ -5203,27 +5205,7 @@ actor SigningCoordinator {
         }
         let installAttemptID = resumingAttempt?.attemptID ?? UUID()
         let submissionIndex = resumingAttempt.map { $0.attemptIndex + 1 } ?? 0
-        if updated.pendingSignedSnapshot == nil {
-            updated.pendingSignedSnapshot = PendingSignedSnapshot(
-                expiryDate: updated.expiryDate,
-                provisioningProfileUUID: updated.provisioningProfileUUID,
-                provisioningProfileName: updated.provisioningProfileName,
-                provisioningProfileCreationDate: updated.provisioningProfileCreationDate,
-                provisioningProfileExpirationDate: updated.provisioningProfileExpirationDate,
-                certificateSerialNumber: updated.certificateSerialNumber,
-                signingTargets: updated.signingTargets,
-                extensionSnapshots: updated.extensions.compactMap { appExtension in
-                    guard let bundleIdentifier = appExtension.mappedBundleIdentifier else { return nil }
-                    return PendingSignedSnapshot.PendingExtensionSnapshot(
-                        bundleIdentifier: bundleIdentifier,
-                        provisioningProfileUUID: appExtension.provisioningProfileUUID,
-                        provisioningProfileName: appExtension.provisioningProfileName,
-                        provisioningProfileExpirationDate: appExtension.provisioningProfileExpirationDate,
-                        certificateSerialNumber: appExtension.certificateSerialNumber
-                    )
-                }
-            )
-        }
+        SignedArtifactSnapshot.ensureInstallSnapshot(in: &updated)
         updated.pendingSignedSnapshot?.installedPluginPaths = installedPluginPaths
         updated.pendingSignedSnapshot?.installAttemptID = installAttemptID
         updated.pendingSignedSnapshot?.wasInstalledBeforeAttempt = priorPresence == .installed

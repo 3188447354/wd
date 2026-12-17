@@ -2,6 +2,14 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// 已交给系统的安装不再提供「取消」或重复提交。当前 Seal 的替换由新进程核验。
+struct CertificateInstallWaitActions: Equatable {
+    let paused: Bool
+    let replacingSelf: Bool
+
+    var showsCheck: Bool { paused && !replacingSelf }
+}
+
 struct SigningProgressView: View {
     @ObservedObject var viewModel: AppsViewModel
     let settingsViewModel: SettingsViewModel
@@ -21,7 +29,6 @@ struct SigningProgressView: View {
     @State private var verifiedDeviceRecovery: VerifiedRecovery?
     @State private var isCheckingRecoveryRetry = false
     @State private var showsPublicInstallConsent = false
-    @State private var confirmingCancelledInstall = false
     @State private var checkingInstallResult = false
     @State private var checkedInstallResult = false
 
@@ -63,17 +70,8 @@ struct SigningProgressView: View {
             actions
         }
         .interactiveDismissDisabled(isRunning || checkingInstallResult)
-        .alert("已在系统中取消安装？", isPresented: $confirmingCancelledInstall, presenting: session) { current in
-            Button("继续等待", role: .cancel) {}
-            Button("确认已取消") {
-                checkingInstallResult = true
-                Task {
-                    defer { checkingInstallResult = false }
-                    await viewModel.acknowledgeCancelledOTA(sessionID: current.id)
-                }
-            }
-        } message: { _ in
-            Text("如果主屏幕仍在下载或安装，请继续等待。确认后将保留签名包，不会自动重装。")
+        .onChange(of: pendingInstallID) { _, _ in
+            checkedInstallResult = false
         }
         .fullScreenCover(item: $deviceRecovery, onDismiss: completeDeviceRecovery) { recovery in
             SigningDeviceRecoveryPage(viewModel: settingsViewModel, recovery: recovery)
@@ -119,8 +117,10 @@ struct SigningProgressView: View {
 
     @ViewBuilder
     private var statusContent: some View {
-        if session?.otaVerificationPaused == true {
-            Text(checkedInstallResult ? "请到主屏幕查看安装进度，完成后再检查。" : "请到主屏幕查看安装进度。安装完成后，点「检查安装结果」。")
+        if let actions = installWaitActions, actions.paused {
+            Text(actions.showsCheck
+                ? (checkedInstallResult ? "暂未检测到安装完成。请到主屏幕查看进度，完成后再检查。" : "请到主屏幕查看进度，安装完成后点「检查安装结果」。")
+                : "请返回主屏幕，更新完成后重新打开 Seal。")
                 .font(.subheadline)
                 .foregroundStyle(Color.sealTextSecondary)
         } else {
@@ -230,7 +230,7 @@ struct SigningProgressView: View {
                     .font(.footnote)
                     .foregroundStyle(Color.sealTextSecondary)
             } else if session?.usesPublicOTA == true && session?.otaSubmittedAt != nil {
-                Text("请在系统弹窗中点「安装」，等待安装完成。")
+                Text("请在系统弹窗中点「安装」。关闭此页不影响安装。")
                     .font(.footnote)
                     .foregroundStyle(Color.sealTextSecondary)
             } else if session?.stageDetail == SigningStageUpdate.confirmSystemInstallation {
@@ -528,31 +528,39 @@ struct SigningProgressView: View {
         }
     }
 
+    private var pendingInstallID: UUID? {
+        session?.otaSubmittedArtifact == nil ? nil : session?.id
+    }
+
+    private var installWaitActions: CertificateInstallWaitActions? {
+        guard let session, let artifact = session.otaSubmittedArtifact else { return nil }
+        return CertificateInstallWaitActions(
+            paused: session.otaVerificationPaused,
+            replacingSelf: SelfInstallAutoBackground.isCurrentBundle(artifact.signedArtifactBundleIdentifier)
+        )
+    }
+
     @ViewBuilder
     private var actions: some View {
-        if let session, let artifact = session.otaSubmittedArtifact {
-            VStack(spacing: 8) {
-                if session.otaVerificationPaused {
+        if let session, let actions = installWaitActions {
+            VStack(spacing: 10) {
+                if actions.showsCheck {
                     Button(checkingInstallResult ? "正在检查…" : "检查安装结果") {
                         checkingInstallResult = true
                         Task {
                             defer { checkingInstallResult = false }
                             await viewModel.checkSubmittedOTA(sessionID: session.id)
-                            checkedInstallResult = true
+                            if pendingInstallID == session.id { checkedInstallResult = true }
                         }
                     }
                     .sealPrimaryAction(cornerRadius: 14)
-                }
-                HStack {
-                    if !SealLocalOTAInstaller.shared.isTransferring(artifact)
-                        && (session.otaVerificationPaused || (session.installProgress ?? 0) == 0) {
-                        Button("我已取消安装") { confirmingCancelledInstall = true }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
                     Button("关闭") { dismiss() }
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .sealOutlineAction(cornerRadius: 14)
+                } else {
+                    Button("关闭") { dismiss() }
+                        .sealPrimaryAction(cornerRadius: 14)
+                        .accessibilityHint("关闭此页面，系统安装会继续。")
                 }
-                .font(.callout)
             }
             .disabled(checkingInstallResult)
         } else {

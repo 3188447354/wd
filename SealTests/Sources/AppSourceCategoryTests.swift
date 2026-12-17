@@ -5,6 +5,136 @@ import ZIPFoundation
 
 struct AppSourceCategoryTests {
     @Test
+    func largeCatalogPaginationKeepsDuplicateEntriesAndStopsAtLastPage() throws {
+        let catalog = try decode(#"{"name":"Demo","apps":[{"name":"A","version":"1"},{"name":"B","version":"2"}]}"#)
+        let entries = (0..<5_003).map { catalog.apps[$0 % 2] }
+        var page = SourceAppListPage()
+        page.apply(entries, category: .all)
+        #expect(page.visible.count == 20)
+        var passes = 0
+        while !page.isLastPage, passes < 300 {
+            let oldEnd = page.visible.endIndex
+            page.loadMore(for: .all)
+            #expect(page.visible.endIndex > oldEnd)
+            #expect(page.visible.endIndex <= entries.count)
+            passes += 1
+        }
+        #expect(passes < 60)
+        #expect(page.visible.elementsEqual(entries))
+        #expect(page.scrollGeneration == 0)
+        page.apply([entries[1]], category: .source("短"))
+        #expect(page.scrollGeneration == 1)
+        page.reset()
+        #expect(page.scrollGeneration == 1)
+        #expect(page.visible.count == 1)
+        #expect(page.visible.first?.name == "B")
+    }
+
+    @Test @MainActor
+    func catalogDateLabelsKeepShanghaiTimeAndHandleMalformedDates() {
+        #expect(sourceVersionDateLabel("2026-12-16T18:10:12.000Z") == "2026/12/17")
+        #expect(sourceVersionDateLabel("2026-12-16 23:55:00") == "2026/12/16")
+        #expect(sourceVersionDateLabel("2026-12-16") == "2026/12/16")
+        #expect(sourceVersionDateLabel("2026/12/17") == "2026/12/17")
+        #expect(sourceVersionDateLabel("invalid") == nil)
+        #expect(sourceVersionDateLabel("invalid") == nil)
+    }
+
+    @Test
+    func websiteActionsPreserveQueriesAndNeverBecomeFileDownloads() throws {
+        let link = try #require(URL(string: "https://example.com/path%20here?a=1%26b%3D2&a=3#part"))
+        let web = AppSourceExternalAction.website(link)
+        #expect(web.browserDestinations.map(\.absoluteString) == ["x-safari-" + link.absoluteString, link.absoluteString])
+        let legacy = try #require(URL(string: "http://example.com/file?id=12"))
+        #expect(AppSourceExternalAction.website(legacy).browserDestinations == [legacy])
+        #expect(AppSourceExternalAction.website(URL(fileURLWithPath: "/invalid")).browserDestinations.isEmpty)
+        let credentials = try #require(URL(string: "https://user:pass@example.com/"))
+        #expect(AppSourceExternalAction.website(credentials).browserDestinations.isEmpty)
+        let mini = try #require(URL(string: "weixin://dl/business/?t=sample"))
+        #expect(AppSourceExternalAction.miniProgram(mini).browserDestinations.isEmpty)
+        let catalog = try decode(#"""
+        {"name":"Test","apps":[{"name":"Demo","versions":[
+          {"version":"1.0","downloadAction":{"type":"web","url":"https://example.com/web"}},
+          {"version":"1.0","downloadURL":"https://example.com/current.ipa"}
+        ]}]}
+        """#)
+        let app = try #require(catalog.apps.first)
+        let source = AppSourceSubscription(id: UUID(), sourceURL: link.absoluteString,
+                                           name: "Test", apps: [app], updatedAt: .now)
+        let page = try #require(app.versions.first)
+        let ipa = try #require(app.versions.last)
+        #expect(page.opensDownloadInBrowser)
+        #expect(!ipa.opensDownloadInBrowser)
+        var item = AppSourceDownloadStatus(id: AppSourceDownloadStatus.key(app: app, source: source),
+            app: app, source: source, version: page, downloadURL: link,
+            phase: .needsAction, progress: nil, localURL: nil, message: nil, externalAction: web)
+        #expect(item.isWebsiteOnly)
+        #expect(!item.locksVersion)
+        #expect(item.applicable(to: ipa) == nil)
+        #expect(item.applicable(to: page) != nil)
+        #expect(item.displayed(for: ipa) == nil)
+        #expect(item.displayed(for: page)?.externalAction == web)
+        item.phase = .failed
+        #expect(item.isWebsiteOnly)
+        item.externalAction = nil
+        #expect(item.isWebsiteOnly)
+        item.externalAction = .miniProgram(mini)
+        #expect(!item.isWebsiteOnly)
+        #expect(item.applicable(to: ipa) != nil)
+        item.externalAction = web
+        item.phase = .ready
+        item.localURL = URL(fileURLWithPath: "/tmp/file.ipa")
+        #expect(!item.isWebsiteOnly)
+        #expect(item.locksVersion)
+        #expect(AppSourceDownloadStatus.isWebsiteOnly(phase: .needsAction, localURL: nil,
+                                                     externalURL: link, version: ipa))
+        #expect(!AppSourceDownloadStatus.isWebsiteOnly(phase: .failed, localURL: nil,
+                                                      externalURL: nil, version: ipa))
+    }
+
+    @Test
+    func categorySwitchResetsDeepPaginationAndRejectsStaleScrollEvents() throws {
+        let catalog = try decode(#"{"name":"Test","apps":[{"name":"App","category":"工具"}]}"#)
+        let app = try #require(catalog.apps.first)
+        let many = Array(repeating: app, count: 143)
+        var page = SourceAppListPage()
+        page.apply(many, category: .all)
+        for _ in 0..<8 { page.loadMore(for: .all) }
+        #expect(page.visible.count == 143)
+        page.apply([app], category: .source("工具"))
+        #expect(page.visible.first == app)
+        #expect(page.isLastPage)
+        page.apply(many, category: .recent)
+        page.loadMore(for: .source("工具"))
+        #expect(page.visible.count == 20)
+        page.loadMore(for: .recent)
+        #expect(page.visible.count == 40)
+        page.apply(many, category: .recent)
+        #expect(page.visible.count == 40)
+        page.apply([], category: .source("游戏"))
+        #expect(page.visible.isEmpty)
+        page.apply(many, category: .all)
+        #expect(page.visible.count == 20)
+    }
+
+    @Test
+    func shortCategoryRefreshAndSearchResetNeverLeaveTheFirstPageEmpty() throws {
+        let source = try decode(#"{"name":"Test","apps":[{"name":"A"},{"name":"B"}]}"#)
+        let app = try #require(source.apps.first)
+        var page = SourceAppListPage()
+        page.apply(Array(repeating: app, count: 120), category: .all)
+        page.loadMore(for: .all)
+        page.apply(source.apps, category: .all)
+        #expect(page.visible.map(\.name) == ["A", "B"])
+        page.reset()
+        page.apply(Array(repeating: app, count: 25), category: .all)
+        #expect(page.visible.count == 20)
+        page.loadMore(for: .all)
+        #expect(page.visible.count == 25)
+        #expect(page.isLastPage)
+    }
+
+    @Test
     func usesLabelsFromEverySourceCategoryField() throws {
         let source = try decode(#"{"name":"Test","apps":[{"name":"App","category":2}],"categories":{},"typeMap":{"2":"游戏"}}"#)
         #expect(source.apps.first?.category == "游戏")
@@ -384,9 +514,30 @@ struct AppSourceCategoryTests {
         #expect(AppSourceListCache.read(at: listURL, catalogURL: catalogURL) == nil)
     }
 
+    @Test @MainActor
+    func openingCatalogWebsiteDoesNotCreateADownloadOrBadge() throws {
+        let catalog = try decode(#"{"name":"Test","apps":[{"name":"Demo","version":"1","downloadAction":{"type":"web","url":"/link?q=a%20b"}}]}"#)
+        let app = try #require(catalog.apps.first)
+        let source = AppSourceSubscription(id: UUID(), sourceURL: "https://example.com/catalog",
+                                           name: "Test", apps: [app], updatedAt: .now)
+        let model = AppSourcesViewModel()
+        let version = try #require(app.selectedVersion)
+        var opened: [URL] = []
+        for _ in 0..<2 {
+            let result = model.performSourceDownloadAction(app: app, version: version, source: source) { item in
+                if let url = item.externalAction?.url { opened.append(url) }
+            }
+            #expect(result == nil)
+        }
+        #expect(opened.map(\.absoluteString) == Array(repeating: "https://example.com/link?q=a%20b", count: 2))
+        #expect(model.sourceDownloadStatus(for: app, from: source) == nil)
+        #expect(model.sourceDownloadGroups.isEmpty)
+        #expect(model.sourceDownloadCount == 0)
+    }
+
     @MainActor
-    @Test
-    func savedSourceListAndOfficialAuthorizationRestoreIndependently() async throws {
+    @Test(arguments: [true, false])
+    func savedSourceListAndOfficialAuthorizationRestoreIndependently(legacy: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -401,8 +552,10 @@ struct AppSourceCategoryTests {
         try encoder.encode([added]).write(to: directory.appending(path: "AppSources.json"))
         try encoder.encode(official).write(to: directory.appending(path: "OfficialSourceCatalog.json"))
         let now = Date().timeIntervalSinceReferenceDate
+        let field = legacy ? "deviceIdentifier" : "deviceKey"
+        let value = legacy ? "fixture-device" : "80b2f897e93e81f769edd02733c0f3e41ecf29e43d76d10a263c67b726b1fe67"
         let payload: [String: Any] = [
-            "deviceIdentifier": "fixture-device", "savedAt": now, "locks": [false],
+            field: value, "savedAt": now, "locks": [false],
             "source": try JSONSerialization.jsonObject(with: encoder.encode(official))
         ]
         try JSONSerialization.data(withJSONObject: payload)

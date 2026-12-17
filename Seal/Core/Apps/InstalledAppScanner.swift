@@ -100,14 +100,22 @@ final class InstalledAppScanner: Sendable {
         }
     }
 
-    func installedArtifactMarker(for bundleIdentifier: String) async -> String? {
+    func installedArtifactMarker(for bundleIdentifier: String, requireInstalledCopy: Bool = false) async -> String? {
         #if targetEnvironment(simulator)
         return nil
         #else
         return await Task.detached(priority: .utility) {
-            guard let proxy = Self.applicationProxy(for: bundleIdentifier),
-                  let url = Self.readableBundleURL(from: proxy),
+            guard let proxy = Self.applicationProxy(for: bundleIdentifier) else { return nil }
+            if requireInstalledCopy {
+                guard Self.booleanValue("isInstalled", on: proxy) == true,
+                      Self.booleanValue("isPlaceholder", on: proxy) == false else { return nil }
+            }
+            guard let url = Self.readableBundleURL(from: proxy),
                   let info = Bundle(url: url)?.infoDictionary else { return nil }
+            if requireInstalledCopy,
+               (info["CFBundleIdentifier"] as? String)?.caseInsensitiveCompare(bundleIdentifier) != .orderedSame {
+                return nil
+            }
             return SealInstalledAppMarker.artifactIdentifier(in: info)
         }.value
         #endif

@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 import Testing
 @testable import Seal
@@ -148,6 +149,10 @@ struct SelfUpdateKeychainTests {
         var fail: SelfAccessMismatch.KeychainStep?
         var alteredAccount = false
         var corruptWrite = false
+        var sourceControl: SecAccessControl?
+        var destinationAttributes: Query?
+        var lastInsert: Query?
+        var readStatus: OSStatus?
 
         func row(_ group: String, ref: UInt8 = 1) -> Query {
             [kSecAttrService as String: service, kSecAttrAccount as String: account,
@@ -157,6 +162,7 @@ struct SelfUpdateKeychainTests {
 
         func run() throws {
             let items = KeychainPasswordItems(copyMatching: { query in
+                #expect((query[kSecUseAuthenticationContext as String] as? LAContext)?.interactionNotAllowed == true)
                 if query[kSecMatchLimit as String] as? String == kSecMatchLimitAll as String {
                     #expect(query[kSecReturnData as String] == nil)
                     #expect(query[kSecReturnAttributes as String] as? Bool == true)
@@ -167,24 +173,37 @@ struct SelfUpdateKeychainTests {
                 }
                 #expect(query[kSecMatchLimit as String] as? String == kSecMatchLimitOne as String)
                 #expect(query[kSecReturnData as String] as? Bool == true)
+                #expect(query[kSecReturnAttributes as String] as? Bool == true)
                 if let ref = query[kSecValuePersistentRef as String] as? Data {
                     self.reads += 1
                     if self.fail == .read { throw KeychainError(status: errSecItemNotFound) }
+                    if let status = self.readStatus { throw KeychainError(status: status) }
                     var item = try #require(self.rows.first { $0[kSecValuePersistentRef as String] as? Data == ref })
                     if self.alteredAccount { item[kSecAttrAccount as String] = "other" }
+                    if let control = self.sourceControl { item[kSecAttrAccessControl as String] = control }
                     item[kSecValueData as String] = self.original
                     return item
                 }
                 #expect(query[kSecAttrAccessGroup as String] as? String == self.target.applicationIdentifier)
                 if self.fail == .verify { throw KeychainError(status: errSecInteractionNotAllowed) }
-                return try #require(self.destination)
+                var item = self.destinationAttributes ?? self.row(self.target.applicationIdentifier, ref: 2)
+                let bytes = try #require(self.destination)
+                item[kSecValueData as String] = bytes
+                return item
             }, add: { insert in
                 self.adds += 1
+                self.lastInsert = insert
                 #expect(insert[kSecAttrAccessGroup as String] as? String == self.target.applicationIdentifier)
-                #expect(insert[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+                #expect((insert[kSecUseAuthenticationContext as String] as? LAContext)?.interactionNotAllowed == true)
+                if insert[kSecAttrAccessControl as String] != nil {
+                    #expect(insert[kSecAttrAccessible as String] == nil)
+                } else {
+                    #expect(insert[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+                }
                 #expect(insert[kSecAttrSynchronizable as String] as? Bool == false)
                 if self.fail == .add { return errSecMissingEntitlement }
                 if self.destination != nil { return errSecDuplicateItem }
+                if self.destinationAttributes == nil { self.destinationAttributes = insert }
                 self.destination = self.corruptWrite ? Data([0]) : insert[kSecValueData as String] as? Data
                 return errSecSuccess
             })
@@ -257,6 +276,92 @@ struct SelfUpdateKeychainTests {
     }
 
     @Test
+    func normalControlIsPreservedWithOrWithoutSeparateAccessibility() throws {
+        for hasLevel in [true, false] {
+            let store = Store()
+            let level = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let original = try #require(SecAccessControlCreateWithFlags(nil, level, [], nil))
+            let returned = try #require(SecAccessControlCreateWithFlags(nil, level, [], nil))
+            var source = store.row(store.template)
+            if !hasLevel { source[kSecAttrAccessible as String] = nil }
+            source[kSecAttrAccessControl as String] = original
+            store.rows = [source]
+            var verified = store.row(store.target.applicationIdentifier, ref: 2)
+            verified[kSecAttrAccessControl as String] = returned
+            store.destinationAttributes = verified
+            store.fail = .verify
+            #expect(throws: SelfAccessMismatch.keychain(.verify, errSecInteractionNotAllowed)) { try store.run() }
+            store.fail = nil
+            let value = try #require(store.lastInsert?[kSecAttrAccessControl as String])
+            #expect(CFEqual(value as CFTypeRef, original))
+            #expect(store.lastInsert?[kSecAttrAccessible as String] == nil)
+            #expect(store.destination == store.original)
+            try store.run()
+            #expect(store.destination == store.original)
+        }
+    }
+
+    @Test
+    func neverDowngradesOrSilentlySkipsAuthentication() throws {
+        let store = Store()
+        let control = try #require(SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .userPresence, nil
+        ))
+        store.rows = [store.row(store.template)]
+        store.rows[0][kSecAttrAccessControl as String] = control
+        store.readStatus = errSecInteractionNotAllowed
+        #expect(throws: SelfAccessMismatch.keychain(.read, errSecInteractionNotAllowed)) { try store.run() }
+        #expect(store.adds == 0)
+        store.readStatus = nil
+        store.fail = .add
+        #expect(throws: SelfAccessMismatch.keychain(.add, errSecMissingEntitlement)) { try store.run() }
+        #expect(store.adds == 1)
+        #expect(store.lastInsert?[kSecAttrAccessible as String] == nil)
+        #expect(store.destination == nil)
+    }
+
+    @Test
+    func refusesChangedProtectionEvenForMatchingData() throws {
+        let store = Store()
+        let level = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let ordinary = try #require(SecAccessControlCreateWithFlags(nil, level, [], nil))
+        let protected = try #require(SecAccessControlCreateWithFlags(nil, level, .userPresence, nil))
+        store.rows = [store.row(store.template)]
+        store.rows[0][kSecAttrAccessControl as String] = ordinary
+        store.sourceControl = protected
+        #expect(throws: SelfAccessMismatch.keychain(.sourceProtectionChanged)) { try store.run() }
+        #expect(store.adds == 0)
+        store.sourceControl = nil
+        store.destination = store.original
+        var destination = store.row(store.target.applicationIdentifier, ref: 2)
+        for control in [protected, nil] {
+            destination[kSecAttrAccessControl as String] = control
+            store.destinationAttributes = destination
+            #expect(throws: SelfAccessMismatch.keychain(.destinationProtectionChanged)) { try store.run() }
+            #expect(store.destination == store.original)
+        }
+        store.rows[0][kSecAttrAccessControl as String] = nil
+        destination[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        store.destinationAttributes = destination
+        #expect(throws: SelfAccessMismatch.keychain(.destinationProtectionChanged)) { try store.run() }
+    }
+
+    @Test
+    func rejectsUnverifiableMetadataAndWrongDestination() {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        store.rows[0][kSecAttrAccount as String] = nil
+        #expect(throws: SelfAccessMismatch.keychain(.missingAccount)) { try store.run() }
+        store.rows = [store.row(store.template)]
+        store.rows[0][kSecAttrAccessible as String] = nil
+        #expect(throws: SelfAccessMismatch.keychain(.missingProtection)) { try store.run() }
+        #expect(store.reads == 0 && store.adds == 0)
+        store.rows = [store.row(store.template)]
+        store.destinationAttributes = store.row(store.template)
+        #expect(throws: SelfAccessMismatch.keychain(.verify)) { try store.run() }
+    }
+
+    @Test
     func missingReferenceOrCorruptWriteDoesNotPass() {
         let store = Store()
         store.rows = [store.row(store.template)]
@@ -280,6 +385,43 @@ struct SelfUpdateKeychainTests {
         store.service = "test.opaque-key"
         store.rows = [store.row(store.template)]
         #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
+    }
+
+    @Test
+    func allowsOnlyOneFirstIssuanceBetweenPreflightAndInstall() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        let source = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                   authToken: "fixture", password: nil, certificateP12BySerial: ["1": Data([4])],
+                                   certificateMachineIdentifierBySerial: ["1": "old"])
+        store.original = try JSONEncoder().encode(source)
+        try store.run()
+        var issued = source
+        issued.storeCertificateMaterial(p12: Data([5]), serialNumber: "02", machineIdentifier: "new")
+        let saved = try JSONEncoder().encode(issued)
+        store.destination = saved
+        try store.run()
+        #expect(store.destination == saved)
+
+        var changed = issued
+        changed.certificateP12BySerial["1"] = nil
+        var incomplete = issued
+        incomplete.certificateP12BySerial["2"] = nil
+        var replaced = source
+        replaced.storeCertificateMaterial(p12: Data([9]), serialNumber: "01", machineIdentifier: "new")
+        var extra = issued
+        extra.storeCertificateMaterial(p12: Data([7]), serialNumber: "03", machineIdentifier: nil)
+        var newSession = AccountSecret(email: source.email, accountIdentifier: source.accountIdentifier,
+                                       dsid: source.dsid, authToken: "changed", password: source.password,
+                                       certificateP12BySerial: source.certificateP12BySerial,
+                                       certificateMachineIdentifierBySerial: source.certificateMachineIdentifierBySerial)
+        newSession.storeCertificateMaterial(p12: Data([5]), serialNumber: "02", machineIdentifier: "new")
+        for conflict in [changed, incomplete, replaced, extra, newSession] {
+            let existing = try JSONEncoder().encode(conflict)
+            store.destination = existing
+            #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
+            #expect(store.destination == existing)
+        }
     }
 
     @Test

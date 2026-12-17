@@ -92,7 +92,11 @@ enum SelfAccessMismatch: Error, Equatable, Sendable {
     enum KeychainStep: String, Sendable {
         case inventory = "枚举条目"
         case unexpectedGroup = "原访问组无法确认"
-        case protectedItem = "条目保护条件无法保留"
+        case missingAccount = "缺少条目账号属性"
+        case missingProtection = "缺少条目保护属性"
+        case protectedItem = "条目保护属性无法识别"
+        case sourceProtectionChanged = "原条目保护条件已变化"
+        case destinationProtectionChanged = "新组保护条件不一致"
         case read = "读取原条目"
         case add = "写入新组"
         case verify = "回读新组"
@@ -121,7 +125,8 @@ enum SelfAccessMismatch: Error, Equatable, Sendable {
             return ImportFailure(
                 title: "请保留当前 Seal",
                 reason: "暂时无法确认更新后能否继续使用本机凭据。",
-                recovery: step == .conflict
+                recovery: step == .conflict || step == .missingAccount || step == .missingProtection
+                    || step == .protectedItem || step == .destinationProtectionChanged
                     ? "请导出诊断日志联系作者，请勿卸载 Seal。"
                     : "请重新打开 Seal 后重试。若仍失败，请导出诊断日志联系作者。",
                 code: "SEAL-SELF-132",

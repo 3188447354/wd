@@ -36,12 +36,29 @@ struct SigningGuideCatalogTests {
         }
     }
 
+    @Test(arguments: [true, false], [true, false])
+    func certificateGuideWithoutPairing(phone: Bool, builtIn: Bool) throws {
+        let groups = SigningGuideCatalog.groups(phonePairing: phone, builtInTunnel: builtIn)
+        let index = SigningGuideSearchIndex(groups)
+        for keyword in ["绑定设备", "免配对", "没电脑", "没配对文件", "UDID", "bangdingshebei"] {
+            let guide = try #require(index.results(for: keyword).flatMap(\.articles).first { $0.title == "免配对用证书签名" })
+            let steps = guide.steps.joined()
+            #expect(steps.contains("已下载描述文件"))
+            #expect(steps.contains("签名并安装"))
+            #expect(!steps.contains("卡密"))
+            #expect(!steps.contains("购买"))
+        }
+    }
+
     @Test
     func findsDownloadCenterByNameAndCommonActions() throws {
         let groups = SigningGuideCatalog.groups(phonePairing: true, builtInTunnel: false)
         let index = SigningGuideSearchIndex(groups)
         let section = try #require(groups.first { $0.title == "更多功能" })
         let article = try #require(section.articles.first { $0.title == "下载中心" })
+        let source = try #require(section.articles.first { $0.title == "添加软件源" })
+        #expect(index.results(for: "打开链接").flatMap(\.articles).contains { $0.id == source.id })
+        #expect(source.answers.contains { $0.text.contains("网页下载不显示在 Seal 下载中心") })
         for query in ["下载中心", "xiazaizhongxin", "xzzx", "暂停下载", "批量导入", "下载记录", "删除下载"] {
             #expect(index.results(for: query).first?.articles.first?.id == article.id, "query \(query)")
         }

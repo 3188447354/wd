@@ -23,6 +23,27 @@ struct SealUsageStatisticsTests {
         #expect(SealUsageConsent.allowed.action(available: true, foreground: true, idle: true, details: false) == .report)
     }
 
+    @Test func analyticsSwitchReflectsSavedChoiceAndNeverOptsInOnRead() throws {
+        #expect(SealUsageConsent.key == "seal.usage.consent.v1")
+        for raw in ["undecided", "declined", "allowed"] {
+            var choice = try #require(SealUsageConsent(rawValue: raw))
+            #expect(choice.isSharing == (raw == "allowed"))
+            #expect(choice.rawValue == raw)
+            choice.isSharing = true
+            #expect(choice.action(available: true, foreground: true, idle: false, details: false) == .report)
+            choice.isSharing = false
+            #expect(choice == .declined)
+            #expect(choice.action(available: true, foreground: true, idle: true, details: false) == .none)
+        }
+    }
+
+    @Test func privacyDetailsExplainTheReportBeforeAndAfterConsent() {
+        let notice = SealUsageConsent.details
+        for field in ["使用日期", "Seal 版本", "iOS 主版本", "签名方式", "安装标识", "180 天", SealUsageConsent.title] {
+            #expect(notice.contains(field))
+        }
+    }
+
     @Test func noConsentCreatesNoFilesAndSendsNothing() async {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

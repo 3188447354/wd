@@ -118,7 +118,40 @@ private actor PaidCatalogGate {
     }
 }
 
+private actor PurchaseDevice {
+    var value: String?
+    func set(_ id: String?) { value = id }
+}
+
 final class OfficialSourceFlowTests: XCTestCase {
+    @MainActor
+    func testPurchaseAndRetryRecheckCurrentDevice() async {
+        let reader = PurchaseDevice()
+        let service = FixtureService()
+        let model = OfficialSourceViewModel(dependencies: .init(
+            service: service, orderStore: MemoryOrders(), readDeviceIdentifier: { await reader.value }))
+        await model.refresh()
+        XCTAssertFalse(model.canPurchase)
+        await reader.set("verified-device")
+        await model.refresh()
+        XCTAssertTrue(model.canPurchase)
+        await reader.set(nil)
+        let rejected = await model.purchase()
+        XCTAssertFalse(rejected)
+        let created = await service.created
+        XCTAssertEqual(created, 0)
+        await reader.set("verified-device")
+        await model.refresh()
+        let success = await model.purchase()
+        XCTAssertTrue(success)
+        let attempts = await service.retryCount
+        await reader.set(nil)
+        await model.retryPayment()
+        let after = await service.retryCount
+        XCTAssertEqual(attempts, after)
+        XCTAssertFalse(model.canPurchase)
+    }
+
     @MainActor
     func testPaidResultDoesNotWaitForSlowApplicationCatalog() async {
         let service = FixtureService()

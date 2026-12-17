@@ -19,6 +19,7 @@ struct AboutView: View {
                 updateSection
                 compatibilitySection
                 legalSection
+                analyticsSection
                 VStack(spacing: 4) {
                     Text(verbatim: "Developed by MJorb")
                     Text(verbatim: "© 2026 MJorb. All rights reserved.")
@@ -122,16 +123,34 @@ struct AboutView: View {
                 navigationRow("用户协议")
             }
             .buttonStyle(.plain)
-            Divider()
-            NavigationLink { UsageSharingSettings() } label: {
-                HStack(spacing: 12) {
-                    infoRow("共享使用数据", usageConsent == .allowed ? "开启" : "关闭")
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
+        }
+    }
+
+    private var analyticsSection: some View {
+        let link = Text(SealUsageConsent.detailLink).foregroundStyle(Color(uiColor: .systemBlue))
+        return VStack(alignment: .leading, spacing: 8) {
+            aboutSection("分析与改进") {
+                Toggle(SealUsageConsent.title, isOn: $usageConsent.isSharing)
+                    .toggleStyle(.switch)
+                    .tint(Color(uiColor: .systemGreen))
+                    .font(.body)
+                    .frame(minHeight: 54)
+                    .accessibilityIdentifier("about-analytics-switch")
+            }
+            NavigationLink {
+                SealAnalyticsPrivacyView()
+            } label: {
+                Text("\(SealUsageConsent.invitation)\(link)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .accessibilityIdentifier("about-analytics-privacy")
         }
     }
 
@@ -238,36 +257,24 @@ struct AboutView: View {
     }
 }
 
-
-
-private struct UsageSharingSettings: View {
-    @AppStorage(SealUsageConsent.key) private var choice = SealUsageConsent.undecided
-
+private struct SealAnalyticsPrivacyView: View {
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle("共享使用数据", isOn: Binding(
-                    get: { choice == .allowed },
-                    set: { choice = $0 ? .allowed : .declined }
-                ))
-                .padding(.horizontal, 16)
-                .frame(minHeight: 54)
-                .sealContentCard(.standard)
-                Text("帮助开发者了解各版本的使用情况。")
-                    .font(.subheadline)
-                    .foregroundStyle(Color.sealTextSecondary)
-                DisclosureGroup(SealUsageConsent.detailTitle) {
-                    Text(SealUsageConsent.details)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.sealTextSecondary)
-                        .padding(.top, 8)
+            VStack(alignment: .leading, spacing: 19) {
+                ForEach(SealUsageConsent.detailParagraphs, id: \.self) { paragraph in
+                    Text(paragraph)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .tint(.sealAccent)
             }
-            .padding(20)
+            .font(.body)
+            .lineSpacing(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            .sealReadableWidth()
         }
-        .navigationTitle("使用统计")
+        .navigationTitle(SealUsageConsent.detailTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .sealScreenBackground()
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
     }
 }

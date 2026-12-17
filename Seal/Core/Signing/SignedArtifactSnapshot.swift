@@ -22,6 +22,31 @@ enum SignedArtifactSnapshot {
         app.signedArtifactStatus == .awaitingVerification && app.signedArtifactUsesImportedCertificate
     }
 
+    /// A cached IPA may have no pending snapshot after an earlier installation.
+    /// Give the new attempt a place to persist its ID without changing installed metadata.
+    static func ensureInstallSnapshot(in app: inout AppRecord) {
+        guard app.pendingSignedSnapshot == nil else { return }
+        app.pendingSignedSnapshot = PendingSignedSnapshot(
+            expiryDate: app.expiryDate,
+            provisioningProfileUUID: app.provisioningProfileUUID,
+            provisioningProfileName: app.provisioningProfileName,
+            provisioningProfileCreationDate: app.provisioningProfileCreationDate,
+            provisioningProfileExpirationDate: app.provisioningProfileExpirationDate,
+            certificateSerialNumber: app.certificateSerialNumber,
+            signingTargets: app.signingTargets,
+            extensionSnapshots: app.extensions.compactMap { appExtension in
+                guard let bundleIdentifier = appExtension.mappedBundleIdentifier else { return nil }
+                return PendingSignedSnapshot.PendingExtensionSnapshot(
+                    bundleIdentifier: bundleIdentifier,
+                    provisioningProfileUUID: appExtension.provisioningProfileUUID,
+                    provisioningProfileName: appExtension.provisioningProfileName,
+                    provisioningProfileExpirationDate: appExtension.provisioningProfileExpirationDate,
+                    certificateSerialNumber: appExtension.certificateSerialNumber
+                )
+            }
+        )
+    }
+
     static func markCustomizationChanged(in app: inout AppRecord) {
         guard app.belongsInSignedList, app.signedArtifactStatus != .awaitingVerification else { return }
         if app.pendingSignedSnapshot != nil {
@@ -38,11 +63,36 @@ enum SignedArtifactSnapshot {
         app.pendingSignedSnapshot?.customizationChanged != true
     }
 
-    static func afterUserConfirmedOTACancellation(_ current: AppRecord, expected: AppRecord) -> AppRecord? {
-        guard shouldWaitForSubmittedOTA(current), current.id == expected.id,
-              current.hasSignedArtifact, current.signedIPASHA256 == expected.signedIPASHA256,
+    /// Only a user-initiated check may release a pending package. A public link can
+    /// still serve iOS for an hour (Server/SealUpdateAPI/ota.php, LINK_TTL).
+    static func canRecheckUnconfirmedOTA(_ app: AppRecord, now: Date) -> Bool {
+        guard shouldWaitForSubmittedOTA(app), app.hasSignedArtifact,
+              let pending = app.pendingSignedSnapshot, pending.installAttemptID != nil,
+              let submitted = pending.otaSubmittedAt, let usesPublicOTA = pending.usesPublicOTA else { return false }
+        let lifetime = usesPublicOTA ? 3600 : InstallRecoveryJournalEntry.confirmationGrace
+        return now.timeIntervalSince(submitted) >= lifetime
+    }
+
+    /// Keep the signed package and committed identity. Expiry alone is never
+    /// evidence that the system discarded this attempt.
+    static func afterUnconfirmedOTACheck(
+        _ current: AppRecord, expected: AppRecord, entry: InstallRecoveryJournalEntry,
+        confirmedMissing: Bool, installedMarker: String?, now: Date
+    ) -> AppRecord? {
+        guard canRecheckUnconfirmedOTA(current, now: now), current.id == expected.id,
+              entry.phase == .awaitingDeviceConfirmation, entry.appRecordID == current.id,
+              entry.attemptID == current.pendingSignedSnapshot?.installAttemptID,
+              entry.bundleIdentifier == current.signedArtifactBundleIdentifier,
+              entry.selfOTASubmitter != InstallRecoveryJournalEntry.processToken,
+              current.pendingSignedSnapshot?.usesPublicOTA == expected.pendingSignedSnapshot?.usesPublicOTA,
+              current.signedIPASHA256 == expected.signedIPASHA256,
               current.pendingSignedSnapshot?.installAttemptID == expected.pendingSignedSnapshot?.installAttemptID,
               current.pendingSignedSnapshot?.otaSubmittedAt == expected.pendingSignedSnapshot?.otaSubmittedAt else { return nil }
+        if let installedMarker {
+            guard let target = entry.artifactMarker, installedMarker != target else { return nil }
+        } else {
+            guard confirmedMissing, entry.selfOTASubmitter == nil else { return nil }
+        }
         var available = current
         available.signedArtifactStatus = .available
         available.pendingSignedSnapshot?.installAttemptID = nil

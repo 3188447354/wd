@@ -8,6 +8,18 @@ import CodeSignKit
 
 struct SigningWorkspaceTests {
     @Test
+    func pluginQueueKeepsSigningDraftsSeparate() {
+        var app = AppRecord(originalBundleIdentifier: "org.test.demo", name: "Demo", version: "1",
+                            buildNumber: "1", size: 1, state: .imported, ipaRelativePath: "Original.ipa",
+                            certificateBundleIDDraft: "org.test.cert", importedAt: Date())
+        #expect(app.pluginImportTarget == "org.test.cert")
+        app.preferredBundleIdentifier = "org.test.apple"
+        #expect(app.pluginImportTarget == nil)
+        app.certificateBundleIDDraft = nil
+        #expect(app.pluginImportTarget == "org.test.apple")
+    }
+
+    @Test
     func installedShareUsesCommittedCertificateIdentifierAndRequiresSource() throws {
         var app = AppRecord(
             originalBundleIdentifier: "test.original", mappedBundleIdentifier: "test.installed",
@@ -476,6 +488,105 @@ struct SigningWorkspaceTests {
     }
 
     @Test
+    func corruptPluginFilterCannotBecomeAnUnrestrictedLibrary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func archive(_ name: String, _ filter: String) throws -> URL {
+            let url = root.appendingPathComponent(name + ".zip")
+            let zip = try Archive(url: url, accessMode: .create)
+            for file in ["Demo.dylib", filter] {
+                try zip.addEntry(with: file, type: .file, uncompressedSize: Int64(3)) { _, count in
+                    Data(repeating: 0, count: count)
+                }
+            }
+            return url
+        }
+        _ = try DebPluginPackage(source: archive("Unrelated", "Other.plist"))
+        let damaged = try archive("Damaged", "demo.DYLIB.plist")
+        #expect(throws: ImportFailure.self) { _ = try DebPluginPackage(source: damaged) }
+        #expect(throws: ImportFailure.self) { _ = try DebPluginPackage.Filter.targets([42]) }
+    }
+
+    @Test(arguments: ["ALTBundleID", "ALTBundleIdentifier"])
+    func pluginTargetsSurviveResigningAndExcludeUnrelatedLibraries(key: String) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let payload = root.appendingPathComponent("Payload")
+        let app = payload.appendingPathComponent("Demo.app")
+        try fm.createDirectory(at: app, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        func plist(_ value: [String: Any]) throws -> Data {
+            try PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
+        }
+        func binary(_ kind: UInt32) -> Data {
+            let words: [UInt32] = [0xfeedfacf, 0x0100000c, 0, kind, 0, 0, 0, 0]
+            return words.withUnsafeBytes { Data($0) } + Data(count: 4096)
+        }
+        let info = app.appendingPathComponent("Info.plist")
+        try plist(["CFBundleExecutable": "Runner", "CFBundleIdentifier": "org.clone.demo",
+                   key: "org.test.original"]).write(to: info)
+        try binary(2).write(to: app.appendingPathComponent("Runner"))
+        let ipa = root.appendingPathComponent("Demo.ipa")
+        try fm.zipItem(at: payload, to: ipa)
+        func package(_ name: String, matching: Bool) throws -> URL {
+            let url = root.appendingPathComponent(name + ".zip")
+            let archive = try Archive(url: url, accessMode: .create)
+            var entries: [(String, Data)] = [
+                ("Other.dylib", binary(6)),
+                ("Other.plist", try plist(["Filter": ["Executables": ["OtherHost", "AnotherHost"]]])),
+                ("Helper.dylib", binary(6))
+            ]
+            if matching {
+                entries += [
+                    ("Original.dylib", binary(6)),
+                    ("Original.plist", try plist(["Filter": ["Bundles": " org.test.original "]])),
+                    ("RunnerEffect.dylib", binary(6)),
+                    ("RunnerEffect.dylib.plist", try plist(["Filter": ["Executables": [" Other ", " runner "]]]))
+                ]
+            }
+            for (path, bytes) in entries {
+                try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count)) { offset, count in
+                    bytes.subdata(in: Int(offset)..<(Int(offset) + count))
+                }
+            }
+            return url
+        }
+        let unrelated = try package("Wrong", matching: false)
+        do {
+            try IPAPluginEdit.preflightImports([unrelated], appIPA: ipa)
+            Issue.record("无目标的辅助库不能代替插件匹配当前应用")
+        } catch let failure as ImportFailure {
+            #expect(failure.code == "SEAL-PLUGIN-004")
+            #expect(failure.reason.contains("OtherHost"))
+            #expect(failure.reason.contains("AnotherHost"))
+            #expect(failure.reason.contains("Runner"))
+        }
+        let mixed = try package("Mixed", matching: true)
+        try IPAPluginEdit.preflightImports([mixed], appIPA: ipa, targetBundleIdentifier: "org.new.demo")
+        try plist(["CFBundleExecutable": "Runner", "CFBundleIdentifier": "org.new.demo",
+                   key: "org.test.original"]).write(to: info)
+        try IPAPluginEdit.applyAdditions([try IPAPluginEdit.importing(mixed)], to: app,
+                                        targetBundleIdentifier: "org.new.demo", originalBundleIdentifier: "org.clone.demo")
+        let result = try IPAPluginEdit.artifactInventory(at: app, removedPaths: [], expectedAdditions: ["Mixed.zip"])
+        let names = Set(result.managedLoads.map { ($0.library as NSString).lastPathComponent })
+        #expect(names == ["Original.dylib", "RunnerEffect.dylib", "Helper.dylib"])
+        let path = "Frameworks/SealPlugins/Mixed.zip.sealplugin"
+        let original = app.appendingPathComponent(path + "/Original.dylib")
+        let before = try Data(contentsOf: original)
+        let wrong = try IPAPluginEdit.importing(unrelated)
+        #expect(throws: ImportFailure.self) {
+            try IPAPluginEdit.replace(path, with: wrong).apply(to: app)
+        }
+        #expect(try Data(contentsOf: original) == before)
+        try IPAPluginEdit.replace(path, with: try IPAPluginEdit.importing(mixed)).apply(to: app)
+        let replaced = try IPAPluginEdit.artifactInventory(at: app, removedPaths: [], expectedAdditions: ["Mixed.zip"])
+        #expect(Set(replaced.managedLoads.map { ($0.library as NSString).lastPathComponent }) == names)
+        let files = try fm.subpathsOfDirectory(atPath: app.path)
+        #expect(!files.contains { $0.hasSuffix("/Other.dylib") || $0.hasSuffix("/Other.plist") })
+    }
+
+    @Test
     func routesEachPluginComponentAndVerifiesAndRemovesItsActualLoads() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -638,6 +749,7 @@ struct SigningWorkspaceTests {
         }
         let main = try load("Payload/Demo.app/Info.plist")
         #expect(main["CFBundleIdentifier"] as? String == "org.test.edited")
+        #expect(main["ALTBundleID"] as? String == "com.example.demo")
         #expect(main["CFBundleDisplayName"] as? String == "改名")
         #expect(main["ALTDevicePairingString"] == nil)
         let localized = try load("Payload/Demo.app/zh-Hans.lproj/InfoPlist.strings")

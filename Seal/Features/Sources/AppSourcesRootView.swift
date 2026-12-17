@@ -2313,7 +2313,7 @@ private struct SourceDownloadCenterContent: View {
         }
         #endif
 
-        .alert("无法导出插件", isPresented: Binding(
+        .alert("插件操作未完成", isPresented: Binding(
             get: { pluginShareError != nil },
             set: { if !$0 { pluginShareError = nil } }
         )) {
@@ -2716,7 +2716,12 @@ private struct SourceDownloadCenterContent: View {
                 didQueuePlugins = true
             } catch {
                 pluginsToQueue = nil
-                pluginShareError = error.localizedDescription
+                if let failure = error as? ImportFailure {
+                    pluginShareError = failure.userMessage
+                    await appsViewModel.logPluginFailure(operation: "添加", failure: failure)
+                } else {
+                    pluginShareError = error.localizedDescription
+                }
             }
         }
     }

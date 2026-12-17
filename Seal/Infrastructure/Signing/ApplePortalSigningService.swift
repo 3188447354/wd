@@ -1960,7 +1960,7 @@ actor ApplePortalSigningService {
         if let serial = effectiveSerial,
            serial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
            let local = SigningCertificateMaterialPolicy.availableCertificate(secret: secret, serialNumber: serial),
-           let machineID = secret.certificateMachineIdentifier,
+           let machineID = secret.machineIdentifier(for: serial),
            machineID.isEmpty == false {
             local.machineIdentifier = machineID
             // ⚠️ **不能再 `try?` 吞掉错误**（2026-09-18 真机）。
@@ -2302,7 +2302,7 @@ actor ApplePortalSigningService {
         return Self.failure(
             title: "本机缺少证书私钥",
             reason: "Apple 账号下仍有证书（序列号末尾 …\(normalizedSerial.suffix(12))），但本机没有可用的 P12 私钥。已安装的 App 仍可能继续运行，因为它们使用的是包内已签入的证书；新签名不能只靠 Apple 服务器上的公钥证书完成。",
-            recovery: "请在原签名工具检查这张证书的签名身份；重新登录 Apple ID 无法恢复缺失的本机私钥。",
+            recovery: "请在「我的 → 签名证书 → Apple ID」导入原 Seal 导出的 P12 后重试。",
             code: "SEAL-CERT-204c"
         )
     }

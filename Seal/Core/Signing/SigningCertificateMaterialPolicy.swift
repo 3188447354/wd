@@ -37,6 +37,18 @@ struct SigningCertificateRotationCandidate: Equatable, Sendable {
 enum SigningCertificateMaterialPolicy {
     static let minimumRemainingLifetime: TimeInterval = 7 * 24 * 3600
 
+    static func permitsAutomaticCleanup(_ certificate: ApplePortalCertificateSnapshot, now: Date = Date()) -> Bool {
+        // Another installation can still have the key even when this device reports no references.
+        guard !certificate.hasLocalPrivateKey, let expiry = certificate.expirationDate else { return false }
+        return expiry <= now && CertificateCleanupPolicy.isIOSDevelopmentCertificate(name: certificate.certificateName)
+    }
+
+    static func canImport(_ certificate: ApplePortalCertificateSnapshot, now: Date = Date()) -> Bool {
+        guard !certificate.hasLocalPrivateKey else { return false }
+        // Missing expiry is checked against the signed certificate at import.
+        return certificate.expirationDate.map { $0.timeIntervalSince(now) > minimumRemainingLifetime } ?? true
+    }
+
     static func externalSealSerial(
         isSeal: Bool,
         teamID: String,

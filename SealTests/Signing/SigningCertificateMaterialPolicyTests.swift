@@ -6,6 +6,39 @@ struct SigningCertificateMaterialPolicyTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     @Test
+    func anotherSealMayHoldTheKeyEvenWithoutLocalReferences() {
+        func snapshot(_ days: Double?, local: Bool = false) -> ApplePortalCertificateSnapshot {
+            ApplePortalCertificateSnapshot(
+                serialNumber: "001ABC", certificateName: "Apple Development", machineName: "Seal",
+                machineIdentifier: nil, hasLocalPrivateKey: local,
+                expirationDate: days.map { now.addingTimeInterval($0 * 86400) }
+            )
+        }
+        for certificate in [snapshot(nil), snapshot(30), snapshot(7), snapshot(1), snapshot(-1, local: true)] {
+            #expect(!SigningCertificateMaterialPolicy.permitsAutomaticCleanup(certificate, now: now))
+        }
+        #expect(SigningCertificateMaterialPolicy.permitsAutomaticCleanup(snapshot(-1), now: now))
+        #expect(SigningCertificateMaterialPolicy.canImport(snapshot(8), now: now))
+        #expect(SigningCertificateMaterialPolicy.canImport(snapshot(nil), now: now))
+        #expect(!SigningCertificateMaterialPolicy.canImport(snapshot(7), now: now))
+        #expect(!SigningCertificateMaterialPolicy.canImport(snapshot(15, local: true), now: now))
+    }
+
+    @Test
+    func importingDevelopmentCertificatePreservesPreviousKeysAndSession() {
+        var secret = AccountSecret(email: "test@example.invalid", accountIdentifier: "test", dsid: "test",
+                                   authToken: "session", password: nil)
+        secret.storeCertificateMaterial(p12: Data([1]), serialNumber: "001a", machineIdentifier: "first")
+        secret.storeCertificateMaterial(p12: Data([2]), serialNumber: "02b", machineIdentifier: "second")
+        #expect(secret.p12(for: "1A") == Data([1]))
+        #expect(secret.machineIdentifier(for: "1A") == "first")
+        #expect(secret.p12(for: "2B") == Data([2]))
+        #expect(secret.machineIdentifier(for: "2B") == "second")
+        #expect(secret.authToken == "session")
+        #expect(secret.password == nil)
+    }
+
+    @Test
     func externalSealCanEstablishNewIdentityOnlyForItsRunningTeam() {
         #expect(SigningCertificateMaterialPolicy.externalSealSerial(
             isSeal: true, teamID: "TEAM", runningTeamID: "TEAM", runningSerials: ["0AA11"], remoteSerials: ["AA11"], localPrivateKeySerials: [], expectedSerialNumber: "AA11"

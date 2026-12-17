@@ -252,7 +252,8 @@ struct AppSigningSheet: View {
         }
         .sheet(isPresented: $showsPluginManager) {
             if workingApp.canManageSigningPlugins {
-                IPAPluginManagerSheet(app: workingApp, viewModel: viewModel, paths: $pluginPaths)
+                IPAPluginManagerSheet(app: workingApp, targetBundleIdentifier: displayBundleIdentifier,
+                                      viewModel: viewModel, paths: $pluginPaths)
             } else {
                 NavigationStack {
                     List(pluginPaths ?? [], id: \.self) { path in
@@ -1685,6 +1686,7 @@ extension IPAPluginPlan {
 
 private struct IPAPluginManagerSheet: View {
     let app: AppRecord
+    let targetBundleIdentifier: String
     @ObservedObject var viewModel: AppsViewModel
     @Binding var paths: [String]?
     @Environment(\.dismiss) private var dismiss
@@ -2122,7 +2124,9 @@ private struct IPAPluginManagerSheet: View {
             defer { busy = false }
             var prepared: [URL] = []
             do {
-                prepared = try await viewModel.preparePluginImports(urls, for: app)
+                prepared = try await viewModel.preparePluginImports(
+                    urls, for: app, targetBundleIdentifier: targetBundleIdentifier
+                )
                 var filenames = Set<String>()
                 for url in prepared {
                     let name = url.lastPathComponent

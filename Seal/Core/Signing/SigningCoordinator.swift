@@ -1943,7 +1943,7 @@ actor SigningCoordinator {
                         if case .blockedByInUseKeylessCerts(let appNames, let deviceOnlyCount) = cleanupOutcome {
                             if policy(for: app).allowsRevocationPrompt == false {
                                 // 自动清理回退不弹通用候选列表；Seal 自签失败有独立入口，
-                                // 会定位当前 Seal 证书，并由恢复页的主按钮触发撤销。
+                                // 优先导入已有私钥，另选更换时才确认撤销当前证书。
                                 throw failure
                             }
                             throw Self.inUseKeylessCertificatesFailure(
@@ -3104,8 +3104,7 @@ actor SigningCoordinator {
     /// - 远端清单必须拉到：判定基于当下 Apple 侧状态，不用缓存；
     /// - 至少成功撤销一张（名额没有释放时重试无意义）。
     ///
-    /// 残留风险（用户已知情决策，2026-09-14）：同一 Apple ID 在**其他设备**上安装的
-    /// App 不在本机描述文件里，其证书可能被一并撤销。
+    /// 本机无引用无法证明其他 Seal 未使用它。仅清理已确认过期的证书。
     private func autoCleanOrphanCertificatesIfPossible(
         account: AppleAccountRecord,
         secret: AccountSecret
@@ -3198,7 +3197,7 @@ actor SigningCoordinator {
         let certificateService = ApplePortalCertificateService(logStore: logStore, teamCache: portal.teamCache)
         // 一次只释放一张，撤销结果未知时不能继续尝试下一张。
         guard let certificate = plan.revocable.first(where: {
-            CertificateCleanupPolicy.isIOSDevelopmentCertificate(name: $0.certificateName)
+            SigningCertificateMaterialPolicy.permitsAutomaticCleanup($0)
         }) else { return .noCandidates }
         try Task.checkCancellation()
         do {

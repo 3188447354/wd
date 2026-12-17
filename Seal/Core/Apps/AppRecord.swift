@@ -585,6 +585,16 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
+    var pluginImportTarget: String? {
+        if requiresLockedSigningIdentity || replacesInstalledAppID != nil || belongsInInstalledList {
+            return mappedBundleIdentifier ?? preferredBundleIdentifier
+        }
+        let drafts = Set([preferredBundleIdentifier, certificateBundleIDDraft].compactMap { value in
+            value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty })
+        return drafts.count == 1 ? drafts.first : nil
+    }
+
     var canEditPlugins: Bool {
         !isSeal && !needsIPAImport && !ipaRelativePath.isEmpty
             && signedIPARelativePath == nil && pendingSignedSnapshot == nil

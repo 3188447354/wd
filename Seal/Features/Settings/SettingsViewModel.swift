@@ -948,6 +948,68 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    func importDevelopmentCertificate(
+        accountID: UUID, expectedSerial: String?, p12: Data, password: String
+    ) async throws -> AppleAccountRecord {
+        let unavailable = Self.failure(title: "无法导入开发证书", reason: "请重新验证当前 Apple ID。",
+                                       recovery: "知道了", code: "SEAL-CERT-IMPORT-102")
+        guard let keychain, let accountRepository, let applePortalCertificateService else { throw unavailable }
+        guard beginCertificateOperation(for: accountID) else {
+            throw operationConflictFailure(requested: .managingCertificate)
+        }
+        defer { endCertificateOperation(for: accountID) }
+        guard let lease = await acquireOperation(.managingCertificate, accountID: accountID) else {
+            throw operationConflictFailure(requested: .managingCertificate)
+        }
+        defer { releaseOperation(lease) }
+        return try await SigningMaterialQueue.shared.withAccess(accountID) {
+            guard let account = try await accountRepository.fetchAll().first(where: { $0.id == accountID }),
+                  let stored = try await keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier),
+                  stored.accountIdentifier == account.accountIdentifier else { throw unavailable }
+            let secret = try await ensurePortalSession(account: account, secret: stored, operation: .validateAccount)
+            let imported = try await applePortalCertificateService.developmentIdentity(
+                account: account, secret: secret, expectedSerial: expectedSerial, p12: p12, password: password
+            )
+            guard let original = try await accountRepository.fetchAll().first(where: { $0.id == accountID }),
+                  original.teamID == account.teamID, original.accountIdentifier == account.accountIdentifier,
+                  let latest = try await keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier),
+                  latest.hasSameCriticalFields(as: secret) else { throw unavailable }
+            try Task.checkCancellation()
+            var updated = original
+            updated.selectedCertificateSerialNumber = imported.serial
+            updated.certificateSerialNumber = imported.serial
+            invalidateCertificateInventoryRefresh(for: accountID)
+            do {
+                try await keychain.save(imported.secret, for: accountID)
+                guard let check = try await keychain.load(accountID: accountID, accountIdentifier: account.accountIdentifier),
+                      check.hasSameCriticalFields(as: imported.secret) else { throw unavailable }
+                try await accountRepository.save(updated)
+            } catch {
+                // Import never owns the remote certificate. Roll back local writes only.
+                do {
+                    try await keychain.save(latest, for: accountID)
+                    try await accountRepository.save(original)
+                } catch {
+                    throw Self.failure(title: "请检查本机证书", reason: "本机资料未能完整恢复，请重新打开签名证书页核对。",
+                                       recovery: "知道了", code: "SEAL-CERT-IMPORT-104")
+                }
+                throw Self.failure(title: "无法导入开发证书", reason: "证书未能保存，请稍后重试。",
+                                   recovery: "知道了", code: "SEAL-CERT-IMPORT-103")
+            }
+            await portalSessionService?.invalidateCertificatesCache(forTeamIdentifier: account.teamID)
+            invalidateCertificateInventoryRefresh(for: accountID)
+            replaceDisplayedAccount(updated)
+            certificateInventoryFailures[accountID] = nil
+            let inventory = publishInventory(imported.inventory, scope: .certificates)
+            certificateHealthStatuses[accountID] = await makeCertificateHealthStatus(
+                account: updated, secret: imported.secret, inventory: inventory
+            )
+            await SealAppEnvironment.container?.appsViewModel.didImportDevelopmentCertificate(updated, secret: imported.secret)
+            try? await logStore?.append(category: .account, message: "开发证书已导入并通过本机回读校验")
+            return updated
+        }
+    }
+
     func createLocalCertificate(for account: AppleAccountRecord) async {
         guard let keychain,
               let accountRepository,
@@ -2243,8 +2305,9 @@ final class SettingsViewModel: ObservableObject {
             expectedSerial: serial
         )
         let localSerialMatches = localCertificate.serialMatches
+        let normalizedSerial = SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
         let portalCertificate = inventory?.certificates.first {
-            $0.serialNumber.caseInsensitiveCompare(serial) == .orderedSame
+            normalizedSerial != "0" && SigningCertificateSelectionPolicy.normalizedSerialNumber($0.serialNumber) == normalizedSerial
         }
 
         let portalPresence = portalStateOverride
@@ -2273,7 +2336,6 @@ final class SettingsViewModel: ObservableObject {
             }
         }
 
-        let normalizedSerial = SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
         let usableAppIDCount = Set(relatedApps.compactMap { app -> String? in
             let signedBundleID = app.mappedBundleIdentifier ?? app.preferredBundleIdentifier ?? app.originalBundleIdentifier
             guard let deviceID = app.signedDeviceIdentifier, deviceID.isEmpty == false else { return nil }

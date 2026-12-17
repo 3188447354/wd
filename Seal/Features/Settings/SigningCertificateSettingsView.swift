@@ -611,7 +611,9 @@ struct SigningCertificateSettingsView: View {
     @State private var localInstalledIconData: [String: Data] = [:]
     @State private var isRefreshingInstalledBundleIdentifiers = false
     @State private var installedBundleIdentifierRetryRequested = false
-    @State private var certificateExportAccount: AppleAccountRecord?
+    @State private var certificateExportAccount: DevelopmentCertificateTarget?
+    @State private var developmentImport: DevelopmentCertificateTarget?
+    @State private var exportPassword = ""
     @State private var certificateExportDocument: CertificateExportDocument?
     @State private var isCertificateFileExporterPresented = false
     @State private var certificateExportSucceeded = false
@@ -636,25 +638,33 @@ struct SigningCertificateSettingsView: View {
 
     var body: some View {
         certificatePage
+        .sheet(item: $developmentImport) { target in
+            DevelopmentCertificateImportSheet(viewModel: viewModel, target: target) { _ in
+                developmentImport = nil
+            }
+        }
         .overlay {
             Color.clear
                 .allowsHitTesting(false)
-                .alert("导出证书到文件？", isPresented: Binding(
+                .alert("导出开发证书", isPresented: Binding(
                     get: { certificateExportAccount != nil },
                     set: {
                         if !$0 {
                             certificateExportAccount = nil
                         }
                     }
-                ), presenting: certificateExportAccount) { account in
+                ), presenting: certificateExportAccount) { target in
+                    SecureField("设置导出密码（至少 8 位）", text: $exportPassword)
                     Button("导出证书") {
-                        let serial = effectiveCertificateSerialNumber(for: account)
+                        let password = exportPassword
+                        exportPassword = ""
                         certificateExportAccount = nil
                         Task {
                             do {
+                                guard let account = viewModel.accounts.first(where: { $0.id == target.accountID }),
+                                      let serial = target.serial else { throw CocoaError(.fileReadUnknown) }
                                 let data = try await certificateExportHandler.certificateForFile(
-                                    account: account,
-                                    serialNumber: serial
+                                    account: account, serialNumber: serial, password: password
                                 )
                                 certificateExportDocument = CertificateExportDocument(data: data)
                                 isCertificateFileExporterPresented = true
@@ -665,11 +675,13 @@ struct SigningCertificateSettingsView: View {
                             }
                         }
                     }
+                    .disabled(exportPassword.count < 8)
                     Button("取消", role: .cancel) {
+                        exportPassword = ""
                         certificateExportAccount = nil
                     }
                 } message: { _ in
-                    Text("导出的证书使用固定密码 1。导入其他签名工具时，请输入密码 1。")
+                    Text("P12 包含签名私钥。请妥善保管，导入时需输入此密码。")
                 }
         }
         .fileExporter(
@@ -691,7 +703,7 @@ struct SigningCertificateSettingsView: View {
         .alert("证书已保存", isPresented: $certificateExportSucceeded) {
             Button("知道了", role: .cancel) {}
         } message: {
-            Text("导入其他签名工具时，证书密码为 1。")
+            Text("在另一份 Seal 的「签名证书 → Apple ID」中导入此文件。")
         }
     }
 
@@ -1241,14 +1253,24 @@ struct SigningCertificateSettingsView: View {
         .sealContentCard(.prominent)
     }
 
-    /// 单个证书卡片：本机在用证书（如有）在上，账号下其余证书（可撤销）合并展示。
     private func unifiedCertificateCard(account: AppleAccountRecord) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if effectiveCertificateSerialNumber(for: account).isEmpty == false {
+        let hasSelection = !effectiveCertificateSerialNumber(for: account).isEmpty
+        let others = nonLocalCertificates(account: account)
+        return VStack(alignment: .leading, spacing: 0) {
+            if hasSelection {
                 localCertificateSection(account: account)
-            } else {
+            } else if others.isEmpty {
                 missingCertificateHeader
-                otherCertificatesSection(account: account)
+            }
+            if hasSelection && !others.isEmpty {
+                Divider().padding(.vertical, 14)
+                Text("账号下的其他证书")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.sealTextSecondary)
+            }
+            ForEach(Array(others.enumerated()), id: \.element.id) { index, certificate in
+                if index > 0 { Divider() }
+                remoteCertificateRow(certificate, account: account)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1259,6 +1281,10 @@ struct SigningCertificateSettingsView: View {
     private func localCertificateSection(account: AppleAccountRecord) -> some View {
         let health = viewModel.certificateHealthStatus(for: account.id)
         let issue = certificateIssue(account: account, health: health)
+        let serial = effectiveCertificateSerialNumber(for: account)
+        let normalize = SigningCertificateSelectionPolicy.normalizedSerialNumber
+        let remote = viewModel.certificateInventory(for: account.id)?.certificates.first { normalize($0.serialNumber) == normalize(serial) }
+        let canImport = remote.map { SigningCertificateMaterialPolicy.canImport($0) } == true && health?.localPrivateKey != .valid
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
                 Text(localCertificateDisplayName(account))
@@ -1270,10 +1296,8 @@ struct SigningCertificateSettingsView: View {
                     Button("查看全部权限", systemImage: "list.bullet.rectangle") {
                         certificatePermissionsAccount = account
                     }
-                    Button {
-                        certificateExportAccount = account
-                    } label: {
-                        Label("导出证书", systemImage: "square.and.arrow.up")
+                    if health?.localPrivateKey == .valid {
+                        exportButton(account, serial: serial)
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -1286,9 +1310,14 @@ struct SigningCertificateSettingsView: View {
                 .accessibilityLabel("证书操作")
             }
             .padding(.top, 8)
-            .padding(.bottom, 12)
+            .padding(.bottom, 4)
 
-            if let issue {
+            Text(fullSerialText(serial))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(Color.sealTextSecondary).singleLine()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 12)
+            if let issue, !canImport {
                 Text(issue.guidance)
                     .font(.footnote)
                     .foregroundStyle(Color.sealTextSecondary)
@@ -1306,12 +1335,16 @@ struct SigningCertificateSettingsView: View {
                 )
                 Divider()
                 certificateHealthRow(
-                    "本机证书密钥",
+                    "本机私钥",
                     value: localPrivateKeyText(health),
                     state: health?.localPrivateKey,
-                    showsStateIcon: false
+                    showsStateIcon: false, missingKey: canImport
                 )
                 Divider()
+                if canImport {
+                    importButton(account, serial: serial)
+                    Divider()
+                }
                 installedAppsSection(account: account)
             }
         }
@@ -1330,40 +1363,37 @@ struct SigningCertificateSettingsView: View {
         .padding(.bottom, 6)
     }
 
-    @ViewBuilder
-    private func otherCertificatesSection(account: AppleAccountRecord) -> some View {
-        let certificates = nonLocalCertificates(account: account)
-        if certificates.isEmpty {
-            EmptyView()
-        } else {
-            Divider()
-                .padding(.vertical, 14)
-            Text("账号下的其他证书")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.sealTextSecondary)
-                .singleLine()
-                .padding(.bottom, 6)
-            ForEach(Array(certificates.enumerated()), id: \.element.id) { index, certificate in
-                if index > 0 { Divider() }
-                remoteCertificateRow(certificate)
+    private func exportButton(_ account: AppleAccountRecord, serial: String) -> some View {
+        Button {
+            exportPassword = ""
+            certificateExportAccount = .init(accountID: account.id, serial: serial)
+        } label: {
+            Label("导出证书", systemImage: "square.and.arrow.up")
+        }
+    }
+
+    private func importButton(_ account: AppleAccountRecord, serial: String) -> some View {
+        VStack(spacing: 0) {
+            Button {
+                developmentImport = .init(accountID: account.id, serial: serial)
+            } label: {
+                Text("导入证书").font(.body.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.sealAccent)
+            Text("可从其他 Seal 导出此证书后导入。")
+                .font(.footnote).foregroundStyle(Color.sealTextSecondary)
+                .padding(.bottom, 8)
         }
     }
 
     private func nonLocalCertificates(account: AppleAccountRecord) -> [ApplePortalCertificateSnapshot] {
         let inventory = viewModel.certificateInventory(for: account.id)
         let allCertificates = inventory?.certificates ?? []
-        // 本机证书的认定与上方本机区同源（统一取源）：`isLocalCertificate`
-        // 只认 `certificateSerialNumber`，切换过证书（只写 selected）时，
-        // 正在用的那张会被同时列进「其他证书」并给出撤销入口 —— 必须按
-        // effective 序列号一并排除（归一化比对，与全仓序列号口径一致）。
         let effectiveSerial = effectiveCertificateSerialNumber(for: account)
         let normalizedEffective = SigningCertificateSelectionPolicy.normalizedSerialNumber(effectiveSerial)
         return deduplicatedCertificates(allCertificates).filter { certificate in
-            guard CertificateRevocationImpact.isLocalCertificate(
-                serialNumber: certificate.serialNumber,
-                account: account
-            ) == false else { return false }
             guard effectiveSerial.isEmpty == false else { return true }
             return SigningCertificateSelectionPolicy.normalizedSerialNumber(certificate.serialNumber)
                 != normalizedEffective
@@ -1400,69 +1430,56 @@ struct SigningCertificateSettingsView: View {
     }
 
     private func remoteCertificateRow(
-        _ certificate: ApplePortalCertificateSnapshot
+        _ certificate: ApplePortalCertificateSnapshot, account: AppleAccountRecord
     ) -> some View {
         let labels = roleLabels(for: certificate)
-        // 真实签名者或「无法确认关联」都不提供撤销入口（ViewModel 层还有硬拒绝兜底）。
-        let revocationAllowed = labels.contains(.currentSealSigner) == false
-            && labels.contains(.associationUnknown) == false
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(certificate.displayName)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 6) {
-                    ForEach(labels, id: \.title) { label in
-                        Text(label.title)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(label == .currentSealSigner ? Color.sealDanger : Color.sealTextSecondary)
-                            .singleLine()
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                (label == .currentSealSigner ? Color.sealDanger : Color.sealTextSecondary).opacity(0.12),
-                                in: Capsule()
-                            )
-                    }
-                }
-                Text(fullSerialText(certificate.serialNumber))
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .singleLine()
-                Text(expirationLine(certificate))
-                    .font(.caption)
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .singleLine()
-                if let expiration = certificate.expirationDate, expiration <= Date() {
-                    let isSealSigner = labels.contains(.currentSealSigner)
-                    let issue: CertificateHealthIssue = labels.contains(.associationUnknown)
-                        ? .unconfirmed : (isSealSigner ? .sealCertificateExpired : .otherCertificateExpired)
-                    Text(issue.guidance)
-                        .font(.footnote)
-                        .foregroundStyle(Color.sealTextSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 8)
-            if revocationAllowed {
-                VStack(spacing: 8) {
-                    Button {
-                        certificatePendingRevocation = certificate
+        let revocationAllowed = !labels.contains(.currentSealSigner) && !labels.contains(.associationUnknown)
+            && !CertificateRevocationImpact.isLocalCertificate(serialNumber: certificate.serialNumber, account: account)
+        let present = certificate.hasLocalPrivateKey
+        let canImport = SigningCertificateMaterialPolicy.canImport(certificate)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(certificate.displayName).font(.headline).lineLimit(1)
+                Spacer(minLength: 8)
+                if present || revocationAllowed {
+                    Menu {
+                        if present {
+                            exportButton(account, serial: certificate.serialNumber)
+                        }
+                        if revocationAllowed {
+                            Button("撤销证书", role: .destructive) { certificatePendingRevocation = certificate }
+                        }
                     } label: {
-                        Text("撤销证书")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.sealDanger)
-                            .singleLine()
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.sealDanger.opacity(0.12), in: Capsule())
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .accessibilityLabel("证书操作")
                 }
             }
-        }
-        .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            Text(fullSerialText(certificate.serialNumber))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(Color.sealTextSecondary).singleLine()
+            HStack(spacing: 6) {
+                ForEach(labels, id: \.title) { label in
+                    Text(label.title).font(.caption).foregroundStyle(Color.sealTextSecondary)
+                }
+            }.padding(.vertical, 6)
+            Divider()
+            let expired = certificate.expirationDate.map { $0 <= Date() } == true
+            certificateHealthRow("有效期至",
+                value: expired ? "已过期" : certificate.expirationDate.map { SealSettingsDateFormatter.string(from: $0) } ?? "待核对",
+                state: expired ? .invalid : nil, showsStateIcon: false)
+            Divider()
+            certificateHealthRow("本机私钥", value: present ? "已保存" : "未保存",
+                state: present ? .valid : nil, showsStateIcon: false, missingKey: !present)
+            if canImport {
+                Divider()
+                importButton(account, serial: certificate.serialNumber)
+            } else if !present && !expired {
+                Text("剩余有效期不超过 7 天，无法用于本轮续签。")
+                    .font(.footnote).foregroundStyle(Color.sealTextSecondary)
+            }
+        }.padding(.vertical, 4)
     }
 
     private func revocationWarning(for certificate: ApplePortalCertificateSnapshot) -> String {
@@ -1478,7 +1495,7 @@ struct SigningCertificateSettingsView: View {
         _ title: String,
         value: String,
         state: CertificateHealthStatus.CheckState?,
-        showsStateIcon: Bool = true
+        showsStateIcon: Bool = true, missingKey: Bool = false
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(title)
@@ -1492,7 +1509,7 @@ struct SigningCertificateSettingsView: View {
                         .accessibilityHidden(true)
                 }
                 Text(value)
-                    .foregroundStyle(state.map { stateColor($0) } ?? Color.primary)
+                    .foregroundStyle(missingKey ? Color.sealWarning : (state.map { stateColor($0) } ?? Color.primary))
                     .multilineTextAlignment(.trailing)
             }
         }
@@ -1545,8 +1562,8 @@ struct SigningCertificateSettingsView: View {
     private func localPrivateKeyText(_ health: CertificateHealthStatus?) -> String {
         guard let health else { return "检查中" }
         switch health.localPrivateKey {
-        case .valid: return "可用"
-        case .invalid: return health.hasLocalCertificateMaterial == true && health.p12Readable == .invalid ? "损坏" : "缺失"
+        case .valid: return "已保存"
+        case .invalid: return health.hasLocalCertificateMaterial == true && health.p12Readable == .invalid ? "损坏" : "未保存"
         case .unknown: return "无法确认"
         }
     }
@@ -1807,6 +1824,112 @@ private struct CertificateCardAppIcon: View {
         .frame(width: 36, height: 36)
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .accessibilityHidden(true)
+    }
+}
+
+struct DevelopmentCertificateTarget: Identifiable {
+    let id = UUID()
+    let accountID: UUID
+    let serial: String?
+}
+
+struct DevelopmentCertificateImportSheet: View {
+    @ObservedObject var viewModel: SettingsViewModel
+    let target: DevelopmentCertificateTarget
+    let onImport: (AppleAccountRecord) -> Void
+    @State private var choosing = false
+    @State private var busy = false
+    @State private var file: Data?
+    @State private var filename = ""
+    @State private var password = ""
+    @State private var problem: String?
+
+    var body: some View {
+        SealDrawer(title: "导入开发证书", heightTier: .compact) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(spacing: 14) {
+                    Button {
+                        choosing = true
+                    } label: {
+                        HStack {
+                            Text("P12 证书").foregroundStyle(.primary)
+                            Spacer()
+                            Text(file == nil ? "请选择" : filename)
+                                .foregroundStyle(Color.sealAccent).lineLimit(1).truncationMode(.middle)
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary).font(.footnote)
+                        }.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                    SecureField("证书密码", text: $password)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .onChange(of: password) { _, _ in problem = nil }
+                }
+                .padding(16)
+                .sealContentCard(.prominent)
+                Text("请选择从其他 Seal 导出的 Apple ID 开发证书。")
+                    .font(.footnote).foregroundStyle(Color.sealTextSecondary)
+                if let serial = target.serial {
+                    Text("证书序列号  \(serial)").font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(Color.sealTextSecondary).singleLine()
+                }
+                if let problem {
+                    Text(problem).font(.footnote).foregroundStyle(Color.sealDanger).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } footer: {
+            Button(busy ? "处理中…" : "导入") {
+                guard let file, !busy else { return }
+                busy = true
+                problem = nil
+                Task {
+                    defer { busy = false }
+                    do {
+                        let saved = try await viewModel.importDevelopmentCertificate(
+                            accountID: target.accountID, expectedSerial: target.serial, p12: file, password: password
+                        )
+                        self.file = nil
+                        password = ""
+                        onImport(saved)
+                    } catch let failure as ImportFailure {
+                        problem = failure.reason
+                    } catch {
+                        problem = "暂时无法核对 Apple 开发证书，请检查网络后重试。"
+                    }
+                }
+            }
+            .sealPrimaryAction(cornerRadius: 14)
+            .disabled(file == nil || busy)
+        }
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+        .background {
+            SealLocalFilePicker(isPresented: choosing,
+                                contentTypes: ImportedSigningCertificateSheet.Selection.certificate.contentTypes,
+                                allowsMultipleSelection: false) { result in
+                choosing = false
+                guard let result else { return }
+                file = nil
+                filename = ""
+                password = ""
+                problem = nil
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        let urls = try result.get()
+                        defer { urls.forEach { SealPickedFileCopy.discard(at: $0) } }
+                        guard let url = urls.first else { throw CocoaError(.fileReadNoSuchFile) }
+                        file = try await Task.detached(priority: .userInitiated) {
+                            try ImportedSigningCertificateSheet.read(url, suffix: "p12")
+                        }.value
+                        filename = url.lastPathComponent
+                    } catch {
+                        problem = "请选择可读取的 P12 文件（不超过 1 MB）。"
+                    }
+                }
+            }
+        }
     }
 }
 

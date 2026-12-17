@@ -430,7 +430,7 @@ struct SigningProgressView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("Apple 暂时无法新建证书；撤销旧证书后可重试。")
+                        Text("可导入其他 Seal 已有的开发证书，继续签名。")
                             .font(.system(size: 13))
                             .foregroundStyle(Color.sealTextSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -448,7 +448,7 @@ struct SigningProgressView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.sealWarning)
-                Text("撤销可能影响关联应用；继续前请查看影响范围。")
+                Text("更换证书会影响使用原证书的其他 Seal 和应用。")
                     .font(.system(size: 13))
                     .foregroundStyle(Color.sealTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -635,7 +635,7 @@ struct SigningProgressView: View {
                 }
                 .sealOutlineAction(cornerRadius: 14)
             } else if CertificateRequestFailurePolicy.sacrificeSelectionEligibleCodes.contains(failure.code) {
-                Button("撤销并继续") {
+                Button("恢复签名") {
                     isCertificatePickerPresented = true
                 }
                 .sealPrimaryAction(cornerRadius: 14)
@@ -987,7 +987,7 @@ struct SigningProgressView: View {
         if failure.isTwoFactorInterruption { return "重新验证 Apple ID" }
         if let title = semanticPrimaryRecoveryTitle(failure) { return title }
         if isNonRetryableFailure(failure) { return "知道了" }
-        if CertificateRequestFailurePolicy.sacrificeSelectionEligibleCodes.contains(failure.code) { return "撤销并继续" }
+        if CertificateRequestFailurePolicy.sacrificeSelectionEligibleCodes.contains(failure.code) { return "恢复签名" }
         if failure.code == "SEAL-CERT-204g" { return "重新读取证书" }
         if failure.code == "SEAL-CERT-204f" { return "重新读取证书" }
         if failure.code.hasPrefix("SEAL-NET-") { return retryOperationTitle }

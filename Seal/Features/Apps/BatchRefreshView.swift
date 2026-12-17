@@ -352,7 +352,7 @@ struct BatchRefreshView: View {
         case .completed(let result):
             VStack(spacing: 10) {
                 if viewModel.batchCertificateRecovery != nil {
-                    Button("选择证书并继续续签") {
+                    Button("恢复签名") {
                         isCertificatePickerPresented = true
                     }
                     .sealPrimaryAction(cornerRadius: 14)

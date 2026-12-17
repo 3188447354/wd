@@ -1370,6 +1370,7 @@ final class AppsViewModel: ObservableObject {
             }
 
             // 应用快照已在读取账号前发布；此处不重复写入旧快照。
+            guard generation == loadGeneration else { return }
             // 2026-10-09 重设计：证书可用性不在这里重算。此时 accountSecrets 还是旧的，
             // 用旧钥匙串算新记录必错。等钥匙串重读回来（下方的 refreshCertAvailability）
             // 再算。UI 短暂显示旧值，好过显示错值。
@@ -4462,6 +4463,38 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
+    func didImportDevelopmentCertificate(_ account: AppleAccountRecord, secret: AccountSecret) async {
+        guard hasLoaded, let index = accounts.firstIndex(where: { $0.id == account.id }) else {
+            await load(force: true)
+            return
+        }
+        // 导入前开始的钥匙串读取不能覆盖刚通过回读校验的证书。
+        loadGeneration &+= 1
+        accounts[index] = account
+        accountSecrets[account.id] = secret
+        fullAccountEmails[account.id] = secret.email
+        await refreshCertAvailability()
+    }
+
+    func resumeAfterCertificateImport(_ account: AppleAccountRecord, sessionID: UUID?, batch: BatchCertificateRecovery?) {
+        if let batch {
+            guard batch.accountID == account.id, batchCertificateRecovery == batch else { return }
+            Task {
+                if let batchRefreshTask { await batchRefreshTask.value }
+                guard batchCertificateRecovery == batch else { return }
+                batchCertificateRecovery = nil
+                refreshFailedItems()
+            }
+            return
+        }
+        guard var current = signingSession, current.id == sessionID, current.account?.id == account.id,
+              case .failed(let failure) = current.status,
+              CertificateRequestFailurePolicy.recoveryEligibleCodes.contains(failure.code) else { return }
+        current.selectedCertificateSerialNumber = account.selectedCertificateSerialNumber
+        signingSession = current
+        restartSigning(current, importedAccount: account)
+    }
+
     func loadCertificateSacrificeCandidates() async throws -> CertificateSacrificeCandidateLoadResult {
         guard let session = signingSession else {
             try? await logStore?.append(
@@ -4848,13 +4881,14 @@ final class AppsViewModel: ObservableObject {
         updateCachedPluginPlan(plan, for: current.id)
     }
 
-    func preparePluginImports(_ urls: [URL], for app: AppRecord) async throws -> [URL] {
+    func preparePluginImports(
+        _ urls: [URL], for app: AppRecord, targetBundleIdentifier: String
+    ) async throws -> [URL] {
         guard let fileStore else { throw IPAPluginEdit.failure("找不到待安装包。") }
         let source = try await fileStore.fileURL(relativePath: app.ipaRelativePath)
         let logger = logStore
         try? await logger?.append(category: .system,
             message: "插件添加：选择器已交付 \(urls.count) 项，开始读取本地副本")
-        let targetBundleIdentifier = app.preferredBundleIdentifier
         let worker = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let copies = try SealPickedFileCopy.stageCopies(urls)
@@ -4895,9 +4929,10 @@ final class AppsViewModel: ObservableObject {
             throw IPAPluginEdit.failure("请先在此应用的插件管理中保存旧草稿。")
         }
         let sourceIPA = try await fileStore.fileURL(relativePath: current.ipaRelativePath)
+        // 下载中心尚未选签名方式。只采用明确的目标，不把两份不同的草稿混在一起。
+        let target = current.pluginImportTarget
         try await Task.detached(priority: .userInitiated) {
-            try IPAPluginEdit.preflightImports(urls, appIPA: sourceIPA,
-                                               targetBundleIdentifier: current.preferredBundleIdentifier)
+            try IPAPluginEdit.preflightImports(urls, appIPA: sourceIPA, targetBundleIdentifier: target)
         }.value
         var plan = draft.plan
         var existing = Set(plan.additions.map { $0.name.lowercased() })
@@ -8370,7 +8405,8 @@ final class AppsViewModel: ObservableObject {
 
     private func restartSigning(
         _ session: SigningSession,
-        forceResign: Bool = false
+        forceResign: Bool = false,
+        importedAccount: AppleAccountRecord? = nil
     ) {
         guard signingCoordinator != nil else { return }
         guard signingTask == nil else {
@@ -8390,7 +8426,7 @@ final class AppsViewModel: ObservableObject {
             )
             return
         }
-        guard let account = session.account else { return }
+        guard let account = importedAccount ?? session.account else { return }
         signingSession?.renewalExecutionPath = nil
         // 重试 = 又要跑一遍 `signAndInstall` ⇒ 子流程簿记同样清空（理由见 `startSigning`）。
         rotationSubflowStage = nil

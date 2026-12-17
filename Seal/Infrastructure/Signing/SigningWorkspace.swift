@@ -221,8 +221,12 @@ struct SigningWorkspace: Sendable {
             let data = try Data(contentsOf: url)
             var format = PropertyListSerialization.PropertyListFormat.binary
             guard let info = try PropertyListSerialization.propertyList(from: data, format: &format) as? [String: Any],
-                  let updated = rewrite(info) as? [String: Any],
+                  var updated = rewrite(info) as? [String: Any],
                   !NSDictionary(dictionary: info).isEqual(to: updated) else { continue }
+            if includesIdentifiers, let prior = info["CFBundleIdentifier"] as? String,
+               prior != updated["CFBundleIdentifier"] as? String {
+                updated["ALTBundleID"] = IPAPluginEdit.savedIdentifier(info) ?? prior
+            }
             try PropertyListSerialization.data(fromPropertyList: updated, format: format, options: 0)
                 .write(to: url, options: .atomic)
         }
@@ -1044,7 +1048,7 @@ struct SigningWorkspace: Sendable {
         info["CFBundleIdentifier"] = identifier
         // 对齐 SideStore/AltStore：保留原始 Bundle ID 供运行时识别
         if let originalIdentifier, originalIdentifier.isEmpty == false {
-            info["ALTBundleID"] = originalIdentifier
+            info["ALTBundleID"] = IPAPluginEdit.savedIdentifier(info) ?? originalIdentifier
         }
         // 对齐 AltStore：占位符，实际配对字符串由运行时注入
         info["ALTDevicePairingString"] = "<insert pairing file here>"
@@ -2176,7 +2180,10 @@ enum IPAPluginEdit: Sendable {
         guard suffix.utf8.count == 10, suffix.utf8.allSatisfy({
             (48...57).contains($0) || (65...90).contains($0)
         }) else { return false }
-        return String(candidate[..<dot]).caseInsensitiveCompare(target) == .orderedSame
+        let base = String(candidate[..<dot])
+        if base.caseInsensitiveCompare(target) == .orderedSame { return true }
+        // Older Seal builds used <bundle>.seal.<team> instead of <bundle>.<team>.
+        return base.caseInsensitiveCompare(target + ".seal") == .orderedSame
     }
 
     static func preflightImports(_ urls: [URL], appIPA: URL? = nil, targetBundleIdentifier: String? = nil) throws {
@@ -2195,7 +2202,8 @@ enum IPAPluginEdit: Sendable {
             let deviceLibraries = try IPAPluginMachO.read(library, fileType: 6, ignoringLegacyArchitectures: true)
                 .filter(IPAPluginMachO.isDeviceIOS)
             guard !deviceLibraries.isEmpty else { throw failure("「\(library.lastPathComponent)」没有 iOS 真机架构。") }
-            guard let source, let main else { return }
+            guard let source else { return }
+            guard let main else { throw failure("无法找到主程序，请检查应用安装包。") }
             let selected = try matchingHosts(for: library.lastPathComponent, filters: filters, hosts: hosts, main: main,
                                              targetBundleIdentifier: targetBundleIdentifier)
             for host in selected {
@@ -2234,8 +2242,9 @@ enum IPAPluginEdit: Sendable {
             case .add(let library):
                 try validate(library, filters: [])
             case .addDeb(let package):
-                for path in try pluginCodePaths(in: package.files) {
-                    try validate(pluginBinary(for: path, in: package.files), filters: package.filters)
+                let selected = try components(of: package, hosts: hosts, target: targetBundleIdentifier)
+                for path in try pluginCodePaths(in: selected.files) {
+                    try validate(pluginBinary(for: path, in: selected.files), filters: selected.filters)
                 }
             default:
                 break
@@ -3408,13 +3417,22 @@ enum IPAPluginEdit: Sendable {
     static func applyAdditions(
         _ edits: [Self], to app: URL, targetBundleIdentifier: String? = nil, originalBundleIdentifier: String? = nil
     ) throws {
+        guard !edits.isEmpty else { return }
+        let hosts = diskHosts(in: app, files: try bundleFiles(in: app))
         var providers: [String: DependencyProvider] = [:]
+        var pending: [(Self, PluginComponents?)] = []
         for edit in edits {
             try Task.checkCancellation()
             let files: [URL]
             switch edit {
-            case .add(let url): files = [url]
-            case .addDeb(let package): files = package.files
+            case .add(let url):
+                pending.append((edit, nil))
+                files = [url]
+            case .addDeb(let package):
+                let selected = try components(of: package, hosts: hosts, target: targetBundleIdentifier,
+                                              original: originalBundleIdentifier)
+                pending.append((edit, selected))
+                files = selected.files
             default: throw failure("批量添加只能包含插件文件。")
             }
             guard let name = edit.proposedName else { throw failure("插件文件名无效。") }
@@ -3427,12 +3445,10 @@ enum IPAPluginEdit: Sendable {
                 }
             }
         }
-        guard !edits.isEmpty else { return }
-        let hosts = diskHosts(in: app, files: try bundleFiles(in: app))
-        for edit in edits {
+        for (edit, selected) in pending {
             try Task.checkCancellation()
             try edit.apply(to: app, batchProviders: providers, targetBundleIdentifier: targetBundleIdentifier,
-                           originalBundleIdentifier: originalBundleIdentifier, hosts: hosts)
+                           originalBundleIdentifier: originalBundleIdentifier, hosts: hosts, selected: selected)
         }
     }
 
@@ -3442,7 +3458,7 @@ enum IPAPluginEdit: Sendable {
 
     private func apply(
         to app: URL, batchProviders: [String: DependencyProvider], targetBundleIdentifier: String? = nil,
-        originalBundleIdentifier: String? = nil, hosts: [PluginHost]? = nil
+        originalBundleIdentifier: String? = nil, hosts: [PluginHost]? = nil, selected: PluginComponents? = nil
     ) throws {
         switch self {
         case .remove(let path):
@@ -3452,9 +3468,15 @@ enum IPAPluginEdit: Sendable {
             // in place only when the incoming component supports the same architectures.
             let group = app.appendingPathComponent(path)
             let files: [URL]
+            var replacement: PluginComponents?
             switch edit {
             case .add(let url): files = [url]
-            case .addDeb(let package): files = package.files
+            case .addDeb(let package):
+                let available = try hosts ?? Self.diskHosts(in: app, files: Self.bundleFiles(in: app))
+                let choice = try Self.components(of: package, hosts: available, target: targetBundleIdentifier,
+                                                 original: originalBundleIdentifier)
+                replacement = choice
+                files = choice.files
             default: throw Self.failure("请选择替换插件。")
             }
             var retained = Set<String>()
@@ -3478,7 +3500,7 @@ enum IPAPluginEdit: Sendable {
             }
             try Self.removeLibraries([path], from: app, retaining: retained)
             try edit.apply(to: app, batchProviders: batchProviders, targetBundleIdentifier: targetBundleIdentifier,
-                           originalBundleIdentifier: originalBundleIdentifier, hosts: hosts)
+                           originalBundleIdentifier: originalBundleIdentifier, hosts: hosts, selected: replacement)
         case .add(let source):
             let accessing = source.startAccessingSecurityScopedResource()
             defer { if accessing { source.stopAccessingSecurityScopedResource() } }
@@ -3487,9 +3509,12 @@ enum IPAPluginEdit: Sendable {
                             targetBundleIdentifier: targetBundleIdentifier, originalBundleIdentifier: originalBundleIdentifier,
                             hosts: hosts, batchProviders: batchProviders)
         case .addDeb(let package):
-            try Self.inject(package.files, named: package.filename, into: app, filters: package.filters,
+            let available = try hosts ?? Self.diskHosts(in: app, files: Self.bundleFiles(in: app))
+            let choice = try selected ?? Self.components(of: package, hosts: available, target: targetBundleIdentifier,
+                                                        original: originalBundleIdentifier)
+            try Self.inject(choice.files, named: package.filename, into: app, filters: choice.filters,
                             targetBundleIdentifier: targetBundleIdentifier, originalBundleIdentifier: originalBundleIdentifier,
-                            hosts: hosts, batchProviders: batchProviders)
+                            hosts: available, batchProviders: batchProviders)
         }
     }
 
@@ -3537,6 +3562,20 @@ enum IPAPluginEdit: Sendable {
         let executable: String
         let kind: UInt64
         let identifier: String?
+        let savedIdentifier: String?
+    }
+
+    /// Metadata for matching a package's declared targets only, never a signing identity.
+    fileprivate static func savedIdentifier(_ info: [String: Any]) -> String? {
+        for key in ["ALTBundleIdentifier", "ALTBundleID"] {
+            guard let raw = info[key] as? String, raw.utf8.count <= 255 else { continue }
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard id.contains("."), !id.contains(".."), !id.hasPrefix("."), !id.hasSuffix("."),
+                  id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                      (97...122).contains($0) || $0 == 45 || $0 == 46 }) else { continue }
+            return id
+        }
+        return nil
     }
 
     private static func host(
@@ -3548,7 +3587,8 @@ enum IPAPluginEdit: Sendable {
         let executable = folder.isEmpty ? name : folder + "/" + name
         guard files.contains(executable) else { return nil }
         return PluginHost(executable: executable, kind: folder.hasSuffix(".framework") ? 6 : 2,
-                          identifier: plist["CFBundleIdentifier"] as? String)
+                          identifier: plist["CFBundleIdentifier"] as? String,
+                          savedIdentifier: savedIdentifier(plist))
     }
 
     private static func isHostInfo(_ path: String) -> Bool {
@@ -3620,22 +3660,69 @@ enum IPAPluginEdit: Sendable {
         }
     }
 
+    private typealias PluginComponents = (files: [URL], filters: [DebPluginPackage.Filter])
+
+    // Only omit a component explicitly targeting another app when a sibling explicitly
+    // matches. An unfiltered helper or a resource cannot make a wrong package eligible.
+    private static func components(
+        of package: DebPluginPackage, hosts: [PluginHost], target: String?, original: String? = nil
+    ) throws -> PluginComponents {
+        let all = (package.files, package.filters)
+        guard package.filters.contains(where: \.hasTargets),
+              let main = hosts.first(where: { !$0.executable.contains("/") }) else { return all }
+        var matched = false
+        var excluded = Set<String>()
+        var excludedFilters = Set<URL>()
+        var firstMismatch: ImportFailure?
+        for path in try pluginCodePaths(in: package.files) {
+            try Task.checkCancellation()
+            let rules = filters(for: path, in: package.filters)
+            guard rules.contains(where: \.hasTargets) else { continue }
+            do {
+                _ = try matchingHosts(for: path, filters: rules, hosts: hosts, main: main,
+                                     targetBundleIdentifier: target, originalBundleIdentifier: original)
+                matched = true
+            } catch let error as ImportFailure where error.code == "SEAL-PLUGIN-004" {
+                firstMismatch = firstMismatch ?? error
+                excluded.insert(String(path.prefix { $0 != "/" }))
+                excludedFilters.formUnion(rules.map(\.source))
+            }
+        }
+        guard let firstMismatch else { return all }
+        guard matched else { throw firstMismatch }
+        return (package.files.filter { !excluded.contains($0.lastPathComponent) },
+                package.filters.filter { !excludedFilters.contains($0.source) })
+    }
+
+    private static func filters(for library: String, in filters: [DebPluginPackage.Filter]) -> [DebPluginPackage.Filter] {
+        let file = (library as NSString).lastPathComponent
+        let name = (file as NSString).deletingPathExtension
+        return filters.filter {
+            $0.basename.caseInsensitiveCompare(name) == .orderedSame ||
+                $0.basename.caseInsensitiveCompare(file) == .orderedSame
+        }
+    }
+
     private static func matchingHosts(
         for library: String, filters: [DebPluginPackage.Filter], hosts: [PluginHost],
         main: PluginHost, targetBundleIdentifier: String?, originalBundleIdentifier: String? = nil
     ) throws -> [PluginHost] {
         let name = (((library as NSString).lastPathComponent) as NSString).deletingPathExtension
-        let applicable = filters.filter { $0.basename.caseInsensitiveCompare(name) == .orderedSame }
-        guard applicable.contains(where: { !$0.bundles.isEmpty || !$0.executables.isEmpty }) else { return [main] }
+        let applicable = Self.filters(for: library, in: filters)
+        guard applicable.contains(where: \.hasTargets) else { return [main] }
         let matched = hosts.filter { host in
             let executable = (host.executable as NSString).lastPathComponent
-            var identifiers = host.identifier.map { [$0] } ?? []
+            var identifiers = [host.identifier, host.savedIdentifier].compactMap { $0 }
             let original = originalBundleIdentifier ?? main.identifier
-            if host.executable == main.executable, let original { identifiers.append(original) }
-            if let original, let effective = targetBundleIdentifier, let identifier = host.identifier {
-                if host.executable == main.executable { identifiers.append(effective) }
-                if identifier.hasPrefix(original + ".") {
-                    identifiers.append(effective + identifier.dropFirst(original.count))
+            if host.executable == main.executable {
+                if let original { identifiers.append(original) }
+                if let targetBundleIdentifier { identifiers.append(targetBundleIdentifier) }
+            } else if let original, let identifier = host.identifier,
+                      identifier.lowercased().hasPrefix(original.lowercased() + ".") {
+                let suffix = identifier.dropFirst(original.count)
+                if let targetBundleIdentifier { identifiers.append(targetBundleIdentifier + suffix) }
+                if host.kind == 2, let saved = main.savedIdentifier {
+                    identifiers.append(saved + suffix)
                 }
             }
             return applicable.contains { rule in
@@ -3644,7 +3731,28 @@ enum IPAPluginEdit: Sendable {
             }
         }
         guard !matched.isEmpty else {
-            throw failure("「\(name)」的目标与此应用的主程序、扩展及 Framework 均不匹配。")
+            func summary(_ values: [String]) -> String {
+                var seen = Set<String>()
+                let unique = values.filter { seen.insert($0).inserted }
+                let labels = unique.prefix(3).map { value in
+                    String(value.prefix(96)).components(separatedBy: .controlCharacters).joined()
+                }
+                return labels.joined(separator: "、") + (unique.count > 3 ? " 等" : "")
+            }
+            var lines = ["「\(summary([name]))」未找到适用的应用组件。"]
+            let executables = applicable.flatMap(\.executables)
+            let bundles = applicable.flatMap(\.bundles)
+            if !executables.isEmpty {
+                lines.append("要求的程序名：\(summary(executables))")
+                lines.append("当前主程序：\(summary([main.executable]))")
+            }
+            if !bundles.isEmpty {
+                lines.append("要求的 Bundle ID：\(summary(bundles))")
+                let ids = [main.savedIdentifier, originalBundleIdentifier, main.identifier, targetBundleIdentifier].compactMap { $0 }
+                lines.append("本应用：\(ids.isEmpty ? "未读取到标识" : summary(ids))")
+            }
+            throw ImportFailure(title: "插件与应用不匹配", reason: lines.joined(separator: "\n"),
+                                recovery: "请选择适用于此应用版本的插件。", code: "SEAL-PLUGIN-004")
         }
         return matched
     }

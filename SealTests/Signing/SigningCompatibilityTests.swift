@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import ZIPFoundation
 @testable import Seal
 
 struct SigningCompatibilityTests {
@@ -82,5 +83,106 @@ struct SigningCompatibilityTests {
                                requestedGroups: nil, keepPacketTunnel: true, removedClip: false)
         #expect(plan.values[network] == nil)
         #expect(plan.omitted == [network])
+    }
+}
+
+extension SigningCompatibilityTests {
+    @Test func appGroupsRequireAnExactOrExplicitChoice() throws {
+        let ids = (1...5).map { "group.example.\($0)" }
+        let profile = Policy.snapshot([Policy.groups: Array(ids.reversed())])
+        let target = CertificateAppGroups(bundleID: "app.one", original: ["group.original"], profile: profile)
+        #expect(target.options == ids)
+        #expect(target.planned(selecting: nil) == [])
+        let chosen = try #require(target.planned(selecting: ids[2]))
+        #expect(chosen == [ids[2]])
+        let plan = Policy.plan(original: [Policy.groups: ["group.original"]], authorized: [Policy.groups: ids],
+                               prepared: [:], requestedGroups: chosen, keepPacketTunnel: false, removedClip: false)
+        #expect(plan.values[Policy.groups] as? [String] == chosen)
+        #expect(target.planned(selecting: "group.unknown") == nil)
+    }
+
+    @Test func undeclaredGroupCanBeAddedWithoutPropagatingToExtensions() {
+        let group = "group.demo.shared"
+        let profile = Policy.snapshot([Policy.groups: [group]])
+        let choices: CertificateAppGroups.Choices = ["app": group, "app.share": group]
+        for id in ["app", "app.share", "app.widget"] {
+            let target = CertificateAppGroups(bundleID: id, original: [], profile: profile)
+            #expect(target.planned(selecting: choices[id]) == (id == "app.widget" ? [] : [group]))
+        }
+        let changed = CertificateAppGroups(bundleID: "app", original: [],
+                                            profile: Policy.snapshot([Policy.groups: ["group.different"]]))
+        #expect(changed.planned(selecting: choices["app"]) == nil)
+    }
+
+    @Test func appGroupsRejectTemplatesAndMissingGrants() {
+        for grants in [[], ["*"], ["group.*"], ["group.", "invalid"]] {
+            let item = CertificateAppGroups(bundleID: "app", original: [],
+                                             profile: Policy.snapshot([Policy.groups: grants]))
+            #expect(item.options.isEmpty)
+            #expect(item.planned(selecting: "*") == nil)
+            #expect(item.planned(selecting: "group.guess") == nil)
+        }
+    }
+
+    @Test func appGroupMetadataPreservesMatchesAndUnrelatedValues() {
+        let target = CertificateAppGroups(bundleID: "app.files", original: ["group.keep", "group.old"],
+                                          profile: Policy.snapshot([Policy.groups: ["group.keep", "group.new"]]))
+        #expect(target.planned(selecting: nil) == ["group.keep"])
+        #expect(target.planned(selecting: "group.keep") == ["group.keep"])
+        let key = "NSExtensionFileProviderDocumentGroup"
+        for old in ["group.keep", "group.old", "group.unrelated"] {
+            var info: [String: Any] = ["NSExtension": [key: old], "unrelated": old]
+            target.updateMetadata(&info, selected: "group.new")
+            #expect(info["ALTAppGroups"] as? [String] == ["group.new", "group.keep"])
+            #expect(info["unrelated"] as? String == old)
+            #expect((info["NSExtension"] as? [String: String])?[key] == (old == "group.old" ? "group.new" : old))
+        }
+    }
+
+    @Test func selectedGroupStaysFirstWithoutLeakingUnapprovedGroups() {
+        let groups = ["group.a", "group.z"]
+        let plan = Policy.plan(original: [:], authorized: [Policy.groups: groups], prepared: [:],
+                               requestedGroups: groups, keepPacketTunnel: false, removedClip: false,
+                               preferredGroup: "group.z")
+        #expect(plan.values[Policy.groups] as? [String] == ["group.z", "group.a"])
+        #expect(CertificateAppGroups.ordered(groups, first: "group.other") == groups)
+        #expect(!CertificateAppGroups.matchesSignature(groups, expected: groups, preferred: "group.z"))
+    }
+
+    @Test func signatureReadbackRequiresExactlyThePlannedGroups() {
+        #expect(CertificateAppGroups.matchesSignature(nil, expected: []))
+        #expect(CertificateAppGroups.matchesSignature(["group.b", "group.a"], expected: ["group.a", "group.b"]))
+        #expect(!CertificateAppGroups.matchesSignature(nil, expected: ["group.a"]))
+        #expect(!CertificateAppGroups.matchesSignature(["group.b"], expected: ["group.a"]))
+        #expect(!CertificateAppGroups.matchesSignature(["group.a", "group.b"], expected: ["group.a"]))
+    }
+}
+
+extension SigningCompatibilityTests {
+    @Test func previewMapsMainAndExtensionsFromAnUnsignedArchive() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ipa")
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            let archive = try Archive(url: file, accessMode: .create)
+            func add(_ path: String, _ data: Data) throws {
+                try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(data.count),
+                                     compressionMethod: .deflate) { offset, count in
+                    data.subdata(in: Int(offset)..<(Int(offset) + count))
+                }
+            }
+            // Minimal unsigned Mach-O header, no load commands or executable instructions.
+            let header = Data([0xcf, 0xfa, 0xed, 0xfe]) + Data(repeating: 0, count: 28)
+            let base = "Folder/Payload/Demo.app/"
+            for (path, suffix) in [("", ""), ("PlugIns/Share.appex/", ".share"),
+                                   ("Watch/Watch.app/PlugIns/Watch.appex/", ".watch")] {
+                let info = ["CFBundleIdentifier": "org.example.demo" + suffix, "CFBundleExecutable": "Test"]
+                try add(base + path + "Info.plist",
+                        PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0))
+                try add(base + path + "Test", header)
+            }
+        }
+        let items = try IPAAppGroupPreview.read(file, bundleID: "org.example.copy")
+        #expect(items.map(\.id) == ["org.example.copy", "org.example.copy.share"])
+        #expect(items.allSatisfy { $0.permissions.isEmpty })
     }
 }

@@ -66,6 +66,7 @@ struct SigningSession: Identifiable, Equatable, Sendable {
     let account: AppleAccountRecord?
     let importedCertificateID: String?
     let importedCertificateName: String?
+    let appGroupChoices: CertificateAppGroups.Choices
     let requestedBundleIdentifier: String?
     // var：签名开始时可能为 nil（签名时才申请证书），证书确定后由回调回写，
     // 让进度/失败回看界面显示真实证书而非“未准备”。
@@ -114,6 +115,7 @@ struct SigningSession: Identifiable, Equatable, Sendable {
         account: AppleAccountRecord? = nil,
         importedCertificateID: String? = nil,
         importedCertificateName: String? = nil,
+        appGroupChoices: CertificateAppGroups.Choices = [:],
         requestedBundleIdentifier: String? = nil,
         selectedCertificateSerialNumber: String? = nil,
         completionMode: SigningCompletionMode = .signAndInstall,
@@ -128,6 +130,7 @@ struct SigningSession: Identifiable, Equatable, Sendable {
         self.account = account
         self.importedCertificateID = importedCertificateID
         self.importedCertificateName = importedCertificateName
+        self.appGroupChoices = appGroupChoices
         self.requestedBundleIdentifier = requestedBundleIdentifier
         self.selectedCertificateSerialNumber = selectedCertificateSerialNumber
         self.isInstallationOnly = isInstallationOnly

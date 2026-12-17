@@ -18,8 +18,27 @@ enum SignedArtifactSnapshot {
         app.state = originalState == .installed ? .installed : .signed
     }
 
+    static func pendingPairedCertificateInstall(_ app: AppRecord) -> Bool {
+        app.pendingSignedSnapshot?.pairedCertificateInstall == true
+            && app.pendingSignedSnapshot?.installAttemptID != nil
+            && app.pendingSignedSnapshot?.otaSubmittedAt == nil
+    }
+
     static func shouldWaitForSubmittedOTA(_ app: AppRecord) -> Bool {
         app.signedArtifactStatus == .awaitingVerification && app.signedArtifactUsesImportedCertificate
+            && !pendingPairedCertificateInstall(app)
+    }
+
+    static func canUsePairedCertificateOverwrite(_ app: AppRecord, publicOTA: Bool) -> Bool {
+        !publicOTA && !app.isSeal && !app.isStandaloneSealCopy && app.signedArtifactUsesImportedCertificate
+            && (app.replacesInstalledAppID != nil || app.belongsInInstalledList)
+            && app.pendingSignedSnapshot?.installAttemptID == nil && app.pendingSignedSnapshot?.otaSubmittedAt == nil
+            && app.signedArtifactStatus != .awaitingVerification
+    }
+
+    /// An installed predecessor does not make a separate pending replacement an installed record.
+    static func unconfirmedState(for app: AppRecord, wasInstalled: Bool) -> AppState {
+        wasInstalled && app.replacesInstalledAppID == nil ? .installed : .signed
     }
 
     /// A cached IPA may have no pending snapshot after an earlier installation.
@@ -73,11 +92,37 @@ enum SignedArtifactSnapshot {
         return now.timeIntervalSince(submitted) >= lifetime
     }
 
+    /// A positive lookup of one installed, non-placeholder application. A partial
+    /// proxy dictionary cannot prove the absence of an IPA marker.
+    struct InstalledCopy: Equatable, Sendable {
+        let bundleID: String
+        let version: String
+        let build: String
+        let team: String?
+        let marker: String?
+        var verifiedMarkerAbsence = false
+
+        func matchesPrevious(_ previous: AppRecord?, entry: InstallRecoveryJournalEntry) -> Bool {
+            guard entry.selfOTASubmitter == nil, entry.wasInstalledBeforeAttempt,
+                  let previous, previous.belongsInInstalledList, !previous.isSeal,
+                  previous.id == (entry.replacesInstalledRecordID ?? entry.appRecordID),
+                  bundleID == entry.bundleIdentifier,
+                  (previous.mappedBundleIdentifier ?? previous.originalBundleIdentifier) == bundleID,
+                  !version.isEmpty, !build.isEmpty, !entry.expectedVersion.isEmpty, !entry.expectedBuildNumber.isEmpty,
+                  version == previous.version, build == previous.buildNumber else { return false }
+            if let team, let priorTeam = previous.effectiveSigningTeamID, team != priorTeam { return false }
+            if verifiedMarkerAbsence && marker == nil && entry.artifactMarker != nil { return true }
+            return entry.canConfirmVersionFromInventory == true
+                && (version != entry.expectedVersion || build != entry.expectedBuildNumber)
+        }
+    }
+
     /// Keep the signed package and committed identity. Expiry alone is never
     /// evidence that the system discarded this attempt.
     static func afterUnconfirmedOTACheck(
         _ current: AppRecord, expected: AppRecord, entry: InstallRecoveryJournalEntry,
-        confirmedMissing: Bool, installedMarker: String?, now: Date
+        confirmedMissing: Bool, installedMarker: String?, now: Date,
+        installedCopy: InstalledCopy? = nil, previous: AppRecord? = nil
     ) -> AppRecord? {
         guard canRecheckUnconfirmedOTA(current, now: now), current.id == expected.id,
               entry.phase == .awaitingDeviceConfirmation, entry.appRecordID == current.id,
@@ -88,8 +133,11 @@ enum SignedArtifactSnapshot {
               current.signedIPASHA256 == expected.signedIPASHA256,
               current.pendingSignedSnapshot?.installAttemptID == expected.pendingSignedSnapshot?.installAttemptID,
               current.pendingSignedSnapshot?.otaSubmittedAt == expected.pendingSignedSnapshot?.otaSubmittedAt else { return nil }
-        if let installedMarker {
-            guard let target = entry.artifactMarker, installedMarker != target else { return nil }
+        if let installedCopy, installedCopy.bundleID != entry.bundleIdentifier { return nil }
+        if let marker = installedCopy?.marker ?? installedMarker {
+            guard let target = entry.artifactMarker, marker != target else { return nil }
+        } else if let installedCopy {
+            guard installedCopy.matchesPrevious(previous, entry: entry) else { return nil }
         } else {
             guard confirmedMissing, entry.selfOTASubmitter == nil else { return nil }
         }

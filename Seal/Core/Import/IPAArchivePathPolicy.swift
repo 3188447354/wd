@@ -1,4 +1,5 @@
 import Foundation
+import CodeSignKit
 import ZIPFoundation
 
 /// 只映射主应用的固定路径，资源名、插件路径和原始 ZIP 字节保持原样。
@@ -180,5 +181,97 @@ enum IPAArchivePathPolicy {
             }
         }
         return false
+    }
+}
+
+/// Only opened on demand by the App Group editor. Do not unpack resources or execute the IPA.
+enum IPAAppGroupPreview {
+    struct Target: Sendable {
+        let id: String
+        let permissions: SigningCompatibility.Snapshot
+    }
+
+    static func read(_ url: URL, bundleID: String) throws -> [Target] {
+        let archive = try Archive(url: url, accessMode: .read)
+        let limit = ArchiveLimits().maximumMetadataSize
+        let encoding = IPAArchivePathPolicy.selectEncoding(
+            utf8Archive: archive, defaultArchive: archive, maximumMetadataSize: limit
+        )
+        var main: Entry?
+        var extensions: [Entry] = []
+        for entry in archive where entry.type == .file {
+            try Task.checkCancellation()
+            let path = encoding.path(for: entry)
+            if IPAArchivePathPolicy.isMainInfoPlist(path) {
+                guard main == nil else { throw CocoaError(.fileReadCorruptFile) }
+                main = entry
+            } else if path.hasSuffix(".appex/Info.plist"), !IPAArchivePathPolicy.isPackagingMetadata(path) {
+                extensions.append(entry)
+            }
+        }
+        guard let main else { throw CocoaError(.fileReadCorruptFile) }
+        let root = String(encoding.path(for: main).dropLast("Info.plist".count))
+        var paths: [String: String] = [:]
+        var ids: [String] = []
+        var originalMain = ""
+        for entry in [main] + extensions {
+            let path = encoding.path(for: entry)
+            guard path.hasPrefix(root), !path.hasPrefix(root + "Watch/"), !path.hasPrefix(root + "AppClips/") else { continue }
+            guard entry.uncompressedSize <= limit else { throw CocoaError(.fileReadTooLarge) }
+            var data = Data()
+            let crc = try archive.extract(entry) { chunk in
+                try Task.checkCancellation()
+                guard UInt64(data.count + chunk.count) <= limit else { throw CocoaError(.fileReadTooLarge) }
+                data.append(chunk)
+            }
+            guard crc == entry.checksum, UInt64(data.count) == entry.uncompressedSize,
+                  let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let original = info["CFBundleIdentifier"] as? String, !original.isEmpty,
+                  let binary = info["CFBundleExecutable"] as? String, !binary.contains("/"),
+                  ArchivePathValidator.isSafe(binary) else { throw CocoaError(.fileReadCorruptFile) }
+            if let ext = info["NSExtension"] as? [String: Any],
+               let point = ext["NSExtensionPointIdentifier"] as? String,
+               ["com.apple.app-clip", "com.apple.watchkit", "com.apple.watchkit2-extension"].contains(point) { continue }
+            if ids.isEmpty { originalMain = original }
+            let id = ids.isEmpty ? bundleID : BundleIDMapper().extensionBundleID(
+                original: original, originalMainBundleID: originalMain, mappedMainBundleID: bundleID
+            )
+            guard !ids.contains(id) else { throw CocoaError(.fileReadCorruptFile) }
+            paths[String(path.dropLast("Info.plist".count)) + binary] = id
+            ids.append(id)
+        }
+        var result: [String: Target] = [:]
+        for entry in archive where entry.type == .file {
+            try Task.checkCancellation()
+            guard let id = paths[encoding.path(for: entry)] else { continue }
+            guard result[id] == nil else { throw CocoaError(.fileReadCorruptFile) }
+            result[id] = Target(id: id, permissions: try readExecutable(entry, archive: archive))
+        }
+        guard ids.first == bundleID, result.count == ids.count else { throw CocoaError(.fileReadCorruptFile) }
+        return ids.compactMap { result[$0] }
+    }
+
+    private static func readExecutable(_ entry: Entry, archive: Archive) throws -> SigningCompatibility.Snapshot {
+        let fm = FileManager.default
+        let file = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let required = SealStorageBudget.adding(SealStorageBudget.reserve, entry.uncompressedSize)
+        guard SealStorageBudget.permits(available: SealStorageBudget.available(at: fm.temporaryDirectory), required: required),
+              fm.createFile(atPath: file.path, contents: nil) else { throw CocoaError(.fileWriteOutOfSpace) }
+        defer { try? fm.removeItem(at: file) }
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        var remaining = entry.uncompressedSize
+        let crc = try archive.extract(entry, bufferSize: 256 * 1024) { chunk in
+            try Task.checkCancellation()
+            guard UInt64(chunk.count) <= remaining else { throw CocoaError(.fileReadTooLarge) }
+            remaining -= UInt64(chunk.count)
+            try handle.write(contentsOf: chunk)
+        }
+        guard remaining == 0, crc == entry.checksum else { throw CocoaError(.fileReadCorruptFile) }
+        let xml = try MachOParser.entitlements(at: file)
+        if xml.isEmpty { return [:] }
+        guard let plist = try PropertyListSerialization.propertyList(from: Data(xml.utf8), format: nil) as? [String: Any]
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return plist.compactMapValues(ProvisioningEntitlementValue.make)
     }
 }

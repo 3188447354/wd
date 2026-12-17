@@ -145,8 +145,24 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
         "Seal.ImportedCertificates.artifact." + appID.uuidString
     }
 
-    func rememberPackage(for appID: UUID, sha256: String) {
-        UserDefaults.standard.set(["sha256": sha256, "package": id], forKey: Self.artifactKey(appID))
+    func rememberPackage(for appID: UUID, sha256: String, bundleID: String,
+                         appGroupChoices: CertificateAppGroups.Choices) {
+        let reference: [String: Any] = ["sha256": sha256, "package": id, "bundleID": bundleID,
+                                        "selectedGroups": appGroupChoices]
+        UserDefaults.standard.set(reference, forKey: Self.artifactKey(appID))
+    }
+
+    static func savedAppGroups(for app: AppRecord, package: String, bundleID: String) -> CertificateAppGroups.Choices {
+        guard let hash = app.signedIPASHA256, !hash.isEmpty,
+              let reference = UserDefaults.standard.dictionary(forKey: artifactKey(app.id)),
+              reference["sha256"] as? String == hash, reference["package"] as? String == package,
+              reference["bundleID"] as? String == bundleID,
+              let choices = reference["selectedGroups"] as? CertificateAppGroups.Choices else { return [:] }
+        let targets = app.pendingSignedSnapshot?.signingTargets ?? app.signingTargets
+        return choices.filter { id, group in
+            targets.contains { $0.bundleIdentifier == id &&
+                CertificateAppGroups.identifiers($0.signedPermissions ?? [:]).contains(group) }
+        }
     }
 
     static func matchingPackage(in candidates: [Self], profileUUIDs: Set<String>, savedID: String?) -> Self? {
@@ -314,6 +330,106 @@ struct ImportedSigningCertificate: Codable, Sendable, Identifiable {
     ) -> [T] {
         guard let bundleID, profiles.count > 1 else { return profiles }
         return profiles.filter { allows(pattern($0), bundleID: bundleID) }
+    }
+
+    struct ProfileCandidate: Sendable {
+        let data: Data
+        let binding: ProvisioningProfileBinding
+        let distribution: ProvisioningProfileReader.DistributionKind?
+    }
+
+    func profileCandidatesForSigning() -> [ProfileCandidate] {
+        let reader = ProvisioningProfileReader()
+        return profiles.compactMap { data in
+            guard let binding = try? reader.binding(from: data),
+                  binding.teamIdentifier.caseInsensitiveCompare(team) == .orderedSame else { return nil }
+            return ProfileCandidate(data: data, binding: binding, distribution: try? reader.distributionKind(from: data))
+        }
+    }
+
+    // Compare the actual signed identifier, never a profile wildcard, serial number or an inferred team prefix.
+    struct InstalledTarget: Equatable, Sendable {
+        let bundleID: String
+        let team: String
+        let appID: String
+
+        init?(bundleID: String, team: String, appID: String?) {
+            guard !bundleID.isEmpty, !team.isEmpty, let appID, !appID.isEmpty, !appID.contains("*") else { return nil }
+            self.bundleID = bundleID
+            self.team = team
+            self.appID = appID
+        }
+
+        init?(_ record: SigningTargetRecord) {
+            let actual: String?
+            if case .string(let value) = record.signedPermissions?["application-identifier"] {
+                actual = value
+            } else {
+                actual = record.applicationIdentifier
+            }
+            self.init(bundleID: record.bundleIdentifier, team: record.teamIdentifier, appID: actual)
+        }
+
+        func matches(_ profile: ProvisioningProfileBinding) -> Bool {
+            guard profile.teamIdentifier == team,
+                  case .string(let value) = profile.entitlements["application-identifier"] else { return false }
+            return ImportedSigningCertificate.signedApplicationIdentifier(
+                profileAppID: value, profileBundleID: profile.bundleIdentifier, targetBundleID: bundleID
+            ) == appID
+        }
+    }
+
+    // The group editor and actual signing use exactly the same per-target profile ranking.
+    static func rankedProfiles(_ available: [ProfileCandidate], bundleID: String,
+                               requested: SigningCompatibility.Snapshot, device: String?, now: Date,
+                               installed: InstalledTarget? = nil) -> [ProfileCandidate] {
+        let candidates = profileCandidates(available, bundleID: bundleID) { $0.binding.bundleIdentifier }
+        let current = candidates.filter { $0.binding.expirationDate > now }
+        func localOTAPriority(
+            _ distribution: ProvisioningProfileReader.DistributionKind?,
+            _ binding: ProvisioningProfileBinding
+        ) -> Int {
+            if distribution == .enterprise { return 2 }
+            guard distribution == .registeredDevices else { return 0 }
+            guard let device, !device.isEmpty else { return 1 }
+            return binding.deviceIdentifiers.contains { PairingDeviceIdentity.matches($0, device) } ? 2 : 0
+        }
+
+        let requestedGroups = CertificateAppGroups.identifiers(requested)
+        return (current.isEmpty ? candidates : current).sorted { a, b in
+            let aStoreDistribution = a.distribution == .distribution
+            let bStoreDistribution = b.distribution == .distribution
+            if aStoreDistribution != bStoreDistribution { return !aStoreDistribution }
+            if let device, !device.isEmpty {
+                let aExcludesDevice = a.distribution != .enterprise && !a.binding.deviceIdentifiers.isEmpty
+                    && !a.binding.deviceIdentifiers.contains { PairingDeviceIdentity.matches($0, device) }
+                let bExcludesDevice = b.distribution != .enterprise && !b.binding.deviceIdentifiers.isEmpty
+                    && !b.binding.deviceIdentifiers.contains { PairingDeviceIdentity.matches($0, device) }
+                if aExcludesDevice != bExcludesDevice { return !aExcludesDevice }
+            }
+            if let installed, installed.bundleID == bundleID {
+                let keepsA = installed.matches(a.binding)
+                let keepsB = installed.matches(b.binding)
+                if keepsA != keepsB { return keepsA }
+            }
+            let aMatch = ImportedSigningCertificate.profileMatchSpecificity(
+                a.binding.bundleIdentifier, bundleID: bundleID
+            )
+            let bMatch = ImportedSigningCertificate.profileMatchSpecificity(
+                b.binding.bundleIdentifier, bundleID: bundleID
+            )
+            if aMatch != bMatch { return (aMatch ?? -1) > (bMatch ?? -1) }
+            let aOTA = localOTAPriority(a.distribution, a.binding)
+            let bOTA = localOTAPriority(b.distribution, b.binding)
+            if aOTA != bOTA { return aOTA > bOTA }
+            let aGroupCoverage = SigningCompatibility.approvedGroups(requestedGroups, profile: a.binding.entitlements).count
+            let bGroupCoverage = SigningCompatibility.approvedGroups(requestedGroups, profile: b.binding.entitlements).count
+            if aGroupCoverage != bGroupCoverage { return aGroupCoverage > bGroupCoverage }
+            let aCoverage = SigningCompatibility.coverage(requested, profile: a.binding.entitlements)
+            let bCoverage = SigningCompatibility.coverage(requested, profile: b.binding.entitlements)
+            if aCoverage != bCoverage { return aCoverage > bCoverage }
+            return a.binding.expirationDate > b.binding.expirationDate
+        }
     }
 
     static func signedApplicationIdentifier(

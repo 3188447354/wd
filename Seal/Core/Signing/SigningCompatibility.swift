@@ -54,6 +54,13 @@ enum SigningCompatibility {
         }.sorted()
     }
 
+    static func approvedGroups(_ groups: [String], profile: Snapshot) -> [String] {
+        let rule = profile[Self.groups]
+        return Array(Set(groups.filter {
+            !$0.isEmpty && !$0.contains("*") && rule?.permits(.array([.string($0)])) == true
+        })).sorted()
+    }
+
     struct Plan {
         var values: Plist
         var omitted: Set<String>
@@ -62,7 +69,7 @@ enum SigningCompatibility {
     static func plan(original: Plist, authorized: Plist, prepared: Plist,
                      requestedGroups: [String]?, keepPacketTunnel: Bool,
                      removedClip: Bool, importedKeychain: [String]? = nil,
-                     additionalKeychain: [String] = []) -> Plan {
+                     additionalKeychain: [String] = [], preferredGroup: String? = nil) -> Plan {
         let profile = snapshot(authorized)
         var result = prepared.filter { managed.contains($0.key) }
         var omitted = Set<String>()
@@ -94,12 +101,9 @@ enum SigningCompatibility {
                 omitted.insert(key)
             }
         }
-        // Mapped groups have already been selected by the portal or the widget resolver.
         let wanted = requestedGroups ?? (original[groups] as? [String] ?? [])
-        let approved = Set(wanted.filter {
-            !$0.isEmpty && !$0.contains("*") && profile[groups]?.permits(.array([.string($0)])) == true
-        })
-        result[groups] = approved.isEmpty ? nil : approved.sorted()
+        let approved = CertificateAppGroups.ordered(approvedGroups(wanted, profile: profile), first: preferredGroup)
+        result[groups] = approved.isEmpty ? nil : approved
         if approved.count != Set(wanted).count { omitted.insert(groups) }
 
         // Never sign a wildcard authorization template. Preserve the existing default group order.
@@ -126,5 +130,61 @@ enum SigningCompatibility {
             result.removeValue(forKey: key)
         }
         return Plan(values: result, omitted: omitted)
+    }
+}
+
+/// One choice per executable. An omitted target always uses its own original permissions.
+struct CertificateAppGroups: Equatable, Sendable {
+    typealias Choices = [String: String]
+    typealias Snapshot = SigningCompatibility.Snapshot
+
+    let bundleID: String
+    let original: [String]
+    let retained: [String]
+    let options: [String]
+
+    static func identifiers(_ permissions: Snapshot) -> [String] {
+        guard case let .array(values) = permissions[SigningCompatibility.groups] else { return [] }
+        return Array(Set(values.compactMap { value -> String? in
+            guard case let .string(id) = value, !id.isEmpty, !id.contains("*") else { return nil }
+            return id
+        })).sorted()
+    }
+
+    init(bundleID: String, original: [String], profile: Snapshot) {
+        self.bundleID = bundleID
+        self.original = Array(Set(original)).sorted()
+        retained = SigningCompatibility.approvedGroups(original, profile: profile)
+        // A wildcard may preserve an original claim, but is never a selectable container.
+        options = Self.identifiers(profile).filter { $0.hasPrefix("group.") && $0.count > 6 }
+    }
+
+    // Some apps read only the first group. Keep the explicit selection first at both boundaries.
+    static func ordered(_ approved: [String], first: String?) -> [String] {
+        guard let first, approved.contains(first) else { return approved }
+        return [first] + approved.filter { $0 != first }
+    }
+
+    func planned(selecting choice: String?) -> [String]? {
+        guard let choice else { return retained }
+        guard options.contains(choice) else { return nil }
+        return [choice] + retained.filter { $0 != choice }
+    }
+
+    static func matchesSignature(_ actual: [String]?, expected: [String], preferred: String? = nil) -> Bool {
+        if let preferred, actual?.first != preferred { return false }
+        return (actual ?? []).sorted() == expected.sorted()
+    }
+
+    // Only update documented group references. No substitutions inside executable code.
+    func updateMetadata(_ info: inout [String: Any], selected: String) {
+        guard let planned = planned(selecting: selected) else { return }
+        info["ALTAppGroups"] = planned
+        if var ext = info["NSExtension"] as? [String: Any],
+           let old = ext["NSExtensionFileProviderDocumentGroup"] as? String,
+           original.contains(old), !retained.contains(old) {
+            ext["NSExtensionFileProviderDocumentGroup"] = selected
+            info["NSExtension"] = ext
+        }
     }
 }

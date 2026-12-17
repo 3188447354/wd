@@ -1170,6 +1170,12 @@ struct SigningWorkspace: Sendable {
         return png
     }
 
+    func applyAppGroup(_ choice: String, to target: SignedBundleTarget, plan: CertificateAppGroups) throws {
+        try mutateInfoPlist(at: target.bundleURL.appending(path: "Info.plist")) {
+            plan.updateMetadata(&$0, selected: choice)
+        }
+    }
+
     private func mutateInfoPlist(
         at infoURL: URL,
         mutation: (inout [String: Any]) -> Void

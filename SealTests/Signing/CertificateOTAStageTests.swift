@@ -164,6 +164,98 @@ struct CertificateOTAStageTests {
         #expect(app.belongsInUnsignedList)
     }
 
+    @Test(arguments: ["1", "2", "3"])
+    func certificateReplacementKeepsOldCopyUntilVerified(version: String) throws {
+        var previous = pendingApp()
+        previous.version = "2"
+        previous.state = .installed
+        previous.mappedBundleIdentifier = previous.originalBundleIdentifier
+        previous.signingTeamID = "TEAM"
+        var draft = pendingApp()
+        draft.version = version
+        draft.mappedBundleIdentifier = previous.originalBundleIdentifier
+        #expect(!SignedArtifactSnapshot.canUsePairedCertificateOverwrite(draft, publicOTA: false))
+        draft.replacesInstalledAppID = previous.id
+        #expect(SignedArtifactSnapshot.canUsePairedCertificateOverwrite(draft, publicOTA: false))
+        #expect(!SignedArtifactSnapshot.canUsePairedCertificateOverwrite(draft, publicOTA: true))
+        #expect(SignedArtifactSnapshot.unconfirmedState(for: draft, wasInstalled: true) == .signed)
+        #expect(SignedArtifactSnapshot.unconfirmedState(for: previous, wasInstalled: true) == .installed)
+        let submitted = Date()
+        let attempt = UUID()
+        draft.signedArtifactStatus = .awaitingVerification
+        draft.pendingSignedSnapshot?.installAttemptID = attempt
+        draft.pendingSignedSnapshot?.pairedCertificateInstall = true
+        let restored = try JSONDecoder().decode(AppRecord.self, from: JSONEncoder().encode(draft))
+        #expect(SignedArtifactSnapshot.pendingPairedCertificateInstall(restored))
+        #expect(!SignedArtifactSnapshot.shouldWaitForSubmittedOTA(restored))
+        #expect(!SignedArtifactSnapshot.canUsePairedCertificateOverwrite(restored, publicOTA: false))
+        draft.pendingSignedSnapshot?.pairedCertificateInstall = nil
+        draft.pendingSignedSnapshot?.otaSubmittedAt = submitted
+        draft.pendingSignedSnapshot?.usesPublicOTA = false
+        draft.pendingSignedSnapshot?.wasInstalledBeforeAttempt = true
+        #expect(SignedArtifactSnapshot.shouldWaitForSubmittedOTA(draft))
+        #expect(!SignedArtifactSnapshot.pendingPairedCertificateInstall(draft))
+        let entry = InstallRecoveryJournalEntry(
+            attemptID: attempt, appRecordID: draft.id, replacesInstalledRecordID: previous.id,
+            bundleIdentifier: previous.originalBundleIdentifier, relatedBundleIdentifiers: [],
+            expectedVersion: version, expectedBuildNumber: "1", teamIdentifier: "TEAM",
+            markerVersion: 2, artifactMarker: "new", canConfirmVersionFromInventory: version != "2",
+            canReconcileFromInventory: true, pendingSnapshot: draft.pendingSignedSnapshot, expiryDate: nil,
+            wasInstalledBeforeAttempt: true, startedAt: submitted
+        )
+        func check(_ marker: String?, team: String = "TEAM", build: String = "1",
+                   time: TimeInterval = 181, verifiedAbsence: Bool = false) -> AppRecord? {
+            SignedArtifactSnapshot.afterUnconfirmedOTACheck(
+                draft, expected: draft, entry: entry, confirmedMissing: false, installedMarker: nil,
+                now: submitted.addingTimeInterval(time),
+                installedCopy: .init(bundleID: previous.originalBundleIdentifier, version: "2",
+                                     build: build, team: team, marker: marker,
+                                     verifiedMarkerAbsence: verifiedAbsence), previous: previous
+            )
+        }
+        #expect(check("new") == nil)
+        #expect(check("old", time: 30) == nil)
+        #expect(check("old")?.signedArtifactStatus == .available)
+        #expect(check("old")?.replacesInstalledAppID == previous.id)
+        #expect(check(nil, team: "OTHER") == nil)
+        #expect(check(nil, build: "9") == nil)
+        #expect((check(nil) != nil) == (version != "2"))
+        #expect(check(nil, verifiedAbsence: true)?.signedArtifactStatus == .available)
+        #expect(check(nil, team: "OTHER", verifiedAbsence: true) == nil)
+        #expect(check(nil, time: 30, verifiedAbsence: true) == nil)
+    }
+
+    @Test
+    func certificateOverwriteHonorsPreviousSignedIdentifierWithinEligibleProfiles() throws {
+        typealias Certificate = ImportedSigningCertificate
+        let now = Date()
+        func profile(_ pattern: String, prefix: String, device: String = "PHONE",
+                     valid: Bool = true) -> Certificate.ProfileCandidate {
+            .init(data: Data(prefix.utf8), binding: .init(
+                bundleIdentifier: pattern, profileUUID: UUID().uuidString, profileName: nil,
+                teamIdentifier: "TEAM", creationDate: nil, expirationDate: valid ? .distantFuture : .distantPast,
+                certificateSerialNumbers: ["new"], deviceIdentifiers: [device],
+                entitlements: ["application-identifier": .string(prefix + "." + pattern)]
+            ), distribution: .registeredDevices)
+        }
+        let id = "org.example"
+        let old = try #require(Certificate.InstalledTarget(bundleID: id, team: "TEAM", appID: "OLD." + id))
+        let exact = profile(id, prefix: "OTHER")
+        let wildcard = profile("org.*", prefix: "OLD")
+        func first(_ candidates: [Certificate.ProfileCandidate],
+                   _ previous: Certificate.InstalledTarget?) -> Data? {
+            Certificate.rankedProfiles(candidates, bundleID: id, requested: [:], device: "PHONE",
+                                       now: now, installed: previous).first?.data
+        }
+        #expect(first([exact, wildcard], old) == wildcard.data)
+        #expect(first([exact, wildcard], nil) == exact.data)
+        #expect(first([exact, profile("*", prefix: "OLD", valid: false)], old) == exact.data)
+        #expect(first([exact, profile("*", prefix: "OLD", device: "OTHER")], old) == exact.data)
+        #expect(first([exact, profile("org.different", prefix: "OLD")], old) == exact.data)
+        #expect(Certificate.InstalledTarget(bundleID: id, team: "TEAM", appID: "OLD.*") == nil)
+        #expect(!old.matches(profile("*", prefix: "OTHER").binding))
+    }
+
     private func pendingApp() -> AppRecord {
         AppRecord(originalBundleIdentifier: "org.example", name: "Example", version: "1", buildNumber: "1",
                   size: 42, state: .signed, capabilityValidationStatus: AppRecord.importedCertificateValidationStatus,

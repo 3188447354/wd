@@ -378,12 +378,13 @@ final class SealLocalOTAInstaller {
     func cancel(_ id: UUID) {
         guard let current = sessions.removeValue(forKey: id) else { return }
         current.expiry?.cancel()
+        let delivery = current.host.deliveryDescription
         current.host.stop()
         try? FileManager.default.removeItem(at: current.file)
         if current.backgroundTask != .invalid {
             UIApplication.shared.endBackgroundTask(current.backgroundTask)
         }
-        trace("供包会话已释放：\(current.bundleID)，任务 \(id)")
+        trace("供包会话已释放：\(current.bundleID)，任务 \(id)。\(delivery)")
     }
 
     private func trace(_ message: String, level: SealLogEntry.Level = .info) {

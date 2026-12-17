@@ -3266,22 +3266,89 @@ actor SigningCoordinator {
         }
     }
 
+    /// Keep the installed identity independent of the pending IPA and its version.
+    /// A readable on-device signature takes precedence over a potentially stale Seal record.
+    private func certificateOverwriteTargets(
+        for app: AppRecord, bundleID: String
+    ) async -> [String: ImportedSigningCertificate.InstalledTarget] {
+        guard !app.isSeal, !app.isStandaloneSealCopy else { return [:] }
+        let prior: AppRecord?
+        if app.belongsInInstalledList {
+            prior = app
+        } else if let records = try? await appStore.fetchAll() {
+            prior = BundleIDPolicy.installedOverwriteTarget(for: bundleID, app: app, in: records)
+        } else {
+            prior = nil
+        }
+        guard let prior, (prior.mappedBundleIdentifier ?? prior.originalBundleIdentifier) == bundleID else { return [:] }
+        var targets: [String: ImportedSigningCertificate.InstalledTarget] = [:]
+        for record in prior.signingTargets {
+            targets[record.bundleIdentifier] = .init(record)
+        }
+        if let identity = await InstalledAppScanner().signingIdentity(for: bundleID),
+           identity.mainTarget?.bundleIdentifier == bundleID {
+            for target in identity.targets where target.isComplete || target.status == .signerIdentified {
+                if let actual = ImportedSigningCertificate.InstalledTarget(
+                    bundleID: target.bundleIdentifier, team: target.teamIdentifier, appID: target.applicationIdentifier
+                ) { targets[target.bundleIdentifier] = actual }
+            }
+        }
+        return targets
+    }
+
+    func previewAppGroups(for app: AppRecord, identity: ImportedSigningCertificate,
+                          bundleID: String) async throws -> [CertificateAppGroups] {
+        let ipa = try await fileStore.fileURL(relativePath: app.ipaRelativePath)
+        let device = await installChannel.verifiedDeviceIdentifier()
+        let installed = await certificateOverwriteTargets(for: app, bundleID: bundleID)
+        let scan = Task.detached(priority: .userInitiated) {
+            let profiles = identity.profileCandidatesForSigning()
+            let targets = try IPAAppGroupPreview.read(ipa, bundleID: bundleID)
+            let now = Date()
+            return targets.map { target in
+                let selected = ImportedSigningCertificate.rankedProfiles(
+                    profiles, bundleID: target.id, requested: target.permissions, device: device, now: now,
+                    installed: installed[target.id]
+                ).first
+                let usable = selected.map { $0.binding.expirationDate > now } == true
+                return CertificateAppGroups(
+                    bundleID: target.id, original: CertificateAppGroups.identifiers(target.permissions),
+                    profile: usable ? (selected?.binding.entitlements ?? [:]) : [:]
+                )
+            }
+        }
+        return try await withTaskCancellationHandler { try await scan.value } onCancel: { scan.cancel() }
+    }
+
     func signWithImportedCertificate(
-        appID: UUID,
+        source: AppRecord,
         identity: ImportedSigningCertificate,
         requestedBundleID: String? = nil,
+        appGroupChoices: CertificateAppGroups.Choices = [:],
         onInstallProgress: @escaping @Sendable (Double) async -> Void = { _ in },
         progress: @escaping @Sendable (SigningStageUpdate) async -> Void
     ) async throws -> AppRecord {
+        let appID = source.id
         guard var app = try await fetchRecordForSigning(appID: appID, diagnosticCode: "SEAL-CERT-502"),
               identity.expires > Date() else {
             throw ImportedSigningCertificate.failure("应用记录不可用或证书已过期。")
         }
         if SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) { return app }
-        let reader = ProvisioningProfileReader()
-        let profiles = identity.profiles.compactMap { data in
-            (try? reader.binding(from: data)).map { (data, $0) }
+        if SignedArtifactSnapshot.pendingPairedCertificateInstall(app) {
+            if let settled = try await checkExistingNativeInstall(app, mayResubmit: false) { return settled }
+            guard let current = try await appStore.fetchAll().first(where: { $0.id == appID }),
+                  current.pendingSignedSnapshot?.installAttemptID == nil else {
+                throw MinimuxerInstallChannel.installReplyUnavailableFailure
+            }
+            app = current
         }
+        if !appGroupChoices.isEmpty {
+            guard source.ipaRelativePath == app.ipaRelativePath, source.importedAt == app.importedAt,
+                  source.originalBundleIdentifier == app.originalBundleIdentifier, source.size == app.size else {
+                throw ImportedSigningCertificate.failure("原始 IPA 已变化，请重新选择 App Group。")
+            }
+        }
+        let available = identity.profileCandidatesForSigning()
         let targetID = try identity.targetBundleID(for: app, requested: requestedBundleID)
         guard BundleIDPolicy.validationError(for: targetID, allowsEmoji: true) == nil else {
             throw ImportedSigningCertificate.failure("Bundle ID 格式无效。")
@@ -3335,7 +3402,11 @@ actor SigningCoordinator {
         let hasSealCompanion = widgetID != nil
             && declaredOriginalID?.caseInsensitiveCompare(BundleIDPolicy.canonicalSealBundleIdentifier()) == .orderedSame
         let signsSealBundle = app.isSeal || app.isStandaloneSealCopy || hasSealCompanion
-        let appGroupsEntitlementKey = "com.apple.security.application-groups"
+        let appGroupsEntitlementKey = SigningCompatibility.groups
+        guard appGroupChoices.isEmpty || (!signsSealBundle &&
+              Set(appGroupChoices.keys).isSubset(of: targets.map(\.bundleIdentifier))) else {
+            throw ImportedSigningCertificate.failure("应用或扩展已变化，请重新选择 App Group。")
+        }
         var requestedPermissions: [String: SigningCompatibility.Snapshot] = [:]
         var requestedAppGroupsByBundleID: [String: [String]] = [:]
         for target in targets {
@@ -3349,73 +3420,18 @@ actor SigningCoordinator {
             let groups = entitlements[ALTEntitlement(rawValue: appGroupsEntitlementKey)] as? [String] ?? []
             requestedAppGroupsByBundleID[target.bundleIdentifier] = Array(Set(groups)).sorted()
         }
-        let available = profiles.map { data, binding in
-            (data: data, binding: binding, distribution: try? reader.distributionKind(from: data))
-        }
         guard !available.isEmpty else {
             throw ImportedSigningCertificate.failure("证书缺少可读取的描述文件。")
         }
         let now = Date()
-        let targetProfiles = targets.map { target in
-            let candidates = ImportedSigningCertificate.profileCandidates(
-                available, bundleID: target.bundleIdentifier
-            ) { $0.binding.bundleIdentifier }
-            let current = candidates.filter { $0.binding.expirationDate > now }
-            return (target: target, profiles: current.isEmpty ? candidates : current)
-        }
-        // Prefer profiles that can install on this device when more than one matches.
         let device = await installChannel.verifiedDeviceIdentifier()
-        func localOTAPriority(
-            _ distribution: ProvisioningProfileReader.DistributionKind?,
-            _ binding: ProvisioningProfileBinding
-        ) -> Int {
-            if distribution == .enterprise { return 2 }
-            guard distribution == .registeredDevices else { return 0 }
-            guard let device, !device.isEmpty else { return 1 }
-            return binding.deviceIdentifiers.contains { PairingDeviceIdentity.matches($0, device) } ? 2 : 0
-        }
-
-        let rankedProfiles = targetProfiles.map { target, candidates in
-            let requestedGroups = requestedAppGroupsByBundleID[target.bundleIdentifier] ?? []
-            let ranked = candidates.sorted { a, b in
-                let aStoreDistribution = a.distribution == .distribution
-                let bStoreDistribution = b.distribution == .distribution
-                if aStoreDistribution != bStoreDistribution { return !aStoreDistribution }
-                if let device, !device.isEmpty {
-                    let aExcludesDevice = a.distribution != .enterprise && !a.binding.deviceIdentifiers.isEmpty
-                        && !a.binding.deviceIdentifiers.contains { PairingDeviceIdentity.matches($0, device) }
-                    let bExcludesDevice = b.distribution != .enterprise && !b.binding.deviceIdentifiers.isEmpty
-                        && !b.binding.deviceIdentifiers.contains { PairingDeviceIdentity.matches($0, device) }
-                    if aExcludesDevice != bExcludesDevice { return !aExcludesDevice }
-                }
-                let aMatch = ImportedSigningCertificate.profileMatchSpecificity(
-                    a.binding.bundleIdentifier, bundleID: target.bundleIdentifier
-                )
-                let bMatch = ImportedSigningCertificate.profileMatchSpecificity(
-                    b.binding.bundleIdentifier, bundleID: target.bundleIdentifier
-                )
-                if aMatch != bMatch { return (aMatch ?? -1) > (bMatch ?? -1) }
-                let aOTA = localOTAPriority(a.distribution, a.binding)
-                let bOTA = localOTAPriority(b.distribution, b.binding)
-                if aOTA != bOTA { return aOTA > bOTA }
-                let aGroupCoverage = Self.authorizedAppGroupCount(
-                    requested: requestedGroups,
-                    profile: a.binding,
-                    entitlementKey: appGroupsEntitlementKey
-                )
-                let bGroupCoverage = Self.authorizedAppGroupCount(
-                    requested: requestedGroups,
-                    profile: b.binding,
-                    entitlementKey: appGroupsEntitlementKey
-                )
-                if aGroupCoverage != bGroupCoverage { return aGroupCoverage > bGroupCoverage }
-                let requested = requestedPermissions[target.bundleIdentifier] ?? [:]
-                let aCoverage = SigningCompatibility.coverage(requested, profile: a.binding.entitlements)
-                let bCoverage = SigningCompatibility.coverage(requested, profile: b.binding.entitlements)
-                if aCoverage != bCoverage { return aCoverage > bCoverage }
-                return a.binding.expirationDate > b.binding.expirationDate
-            }
-            return (target: target, candidates: ranked)
+        let installed = await certificateOverwriteTargets(for: app, bundleID: targetID)
+        let rankedProfiles = targets.map { target in
+            (target: target, candidates: ImportedSigningCertificate.rankedProfiles(
+                available, bundleID: target.bundleIdentifier,
+                requested: requestedPermissions[target.bundleIdentifier] ?? [:], device: device, now: now,
+                installed: installed[target.bundleIdentifier]
+            ))
         }
 
         var preferredProfiles: [String: Data] = [:]
@@ -3500,23 +3516,30 @@ actor SigningCoordinator {
         var universalTargets = Set<String>()
         var unmatchedBundleIDs = Set<String>()
         var material: [SideSignAppSigner.ProfileMaterial] = []
+        var plannedGroups: [String: [String]] = [:]
         for (target, candidates) in rankedProfiles {
             let requestedGroups = requestedAppGroupsByBundleID[target.bundleIdentifier] ?? []
             let preferred = preferredProfiles[target.bundleIdentifier]
             guard let selected = candidates.first(where: { $0.data == preferred }) ?? candidates.first else {
                 throw ImportedSigningCertificate.profileAuthorizationFailure("\(target.bundleIdentifier) 缺少匹配且有效的描述文件。")
             }
-            if requestedGroups.isEmpty == false {
-                let authorizedCount = Self.authorizedAppGroupCount(
-                    requested: requestedGroups,
-                    profile: selected.binding,
-                    entitlementKey: appGroupsEntitlementKey
-                )
-                try? await logStore?.append(
-                    category: .signing,
-                    level: authorizedCount == requestedGroups.count ? .info : .warning,
-                    message: "证书签名 App Group：\(target.bundleIdentifier) 声明 \(requestedGroups.count) 个，所选描述文件授权 \(authorizedCount) 个；签名只写入描述文件允许的组。"
-                )
+            if !signsSealBundle {
+                let id = target.bundleIdentifier
+                let plan = CertificateAppGroups(bundleID: id, original: requestedGroups, profile: selected.binding.entitlements)
+                let choice = appGroupChoices[id]
+                guard let planned = plan.planned(selecting: choice),
+                      choice == nil || selected.binding.expirationDate > now else {
+                    throw ImportedSigningCertificate.profileAuthorizationFailure("请重新选择此描述文件已授权的 App Group。")
+                }
+                plannedGroups[id] = planned
+                if let choice { try workspace.applyAppGroup(choice, to: target, plan: plan) }
+                if plan.retained.count < requestedGroups.count || choice != nil {
+                    let role = target.isMainApplication ? "主应用" : "扩展"
+                    try? await logStore?.append(
+                        category: .signing, level: choice == nil ? .warning : .info,
+                        message: "证书签名 App Group · \(role)原有 \(requestedGroups.count) 个，保留 \(plan.retained.count) 个，手动选择 \(choice == nil ? 0 : 1) 个。"
+                    )
+                }
             }
             if !ImportedSigningCertificate.allows(selected.binding.bundleIdentifier, bundleID: target.bundleIdentifier) {
                 unmatchedBundleIDs.insert(target.bundleIdentifier)
@@ -3572,6 +3595,7 @@ actor SigningCoordinator {
             profiles: material, useExplicitTargetProfiles: true,
             additionalAppGroupsByTarget: additionalWidgetGroups,
             additionalKeychainGroupsByTarget: additionalWidgetKeychainGroups,
+            mappedGroups: plannedGroups, preferredAppGroups: appGroupChoices,
             packetTunnelTargets: signsSealBundle ? (tunnelID.map { Set([mainID, $0]) } ?? []) : [],
             onDiagnostic: { [logStore] line in
                 Task { try? await logStore?.append(category: .signing, level: .info, message: line) }
@@ -3591,6 +3615,18 @@ actor SigningCoordinator {
             }
             guard appID == expectedAppID else {
                 throw ImportedSigningCertificate.failure("签名产物中的描述文件或 App ID 不匹配。")
+            }
+            if let expected = plannedGroups[target.bundleIdentifier] {
+                let actual = signedEntitlements[ALTEntitlement(rawValue: appGroupsEntitlementKey)] as? [String]
+                guard CertificateAppGroups.matchesSignature(actual, expected: expected,
+                                                          preferred: appGroupChoices[target.bundleIdentifier]) else {
+                    throw ImportedSigningCertificate.failure("App Group 写入核验失败，请重新选择已授权的组。")
+                }
+                if !expected.isEmpty {
+                    let role = target.isMainApplication ? "主应用" : "扩展"
+                    try? await logStore?.append(category: .signing, level: .info,
+                        message: "证书签名 App Group · \(role)已写入并核对 \(expected.count) 个。")
+                }
             }
             if target.bundleIdentifier == prepared.mappedMainBundleID, let runningSealFallbackAccess {
                 let groups = signedEntitlements[ALTEntitlement(rawValue: "keychain-access-groups")] as? [String]
@@ -3626,6 +3662,15 @@ actor SigningCoordinator {
         }
         guard let mainProfile = profileBindings[prepared.mappedMainBundleID] else {
             throw ImportedSigningCertificate.failure("签名产物缺少主应用描述文件。")
+        }
+        if !signsSealBundle, let old = installed[mainID] {
+            let sameTeam = old.team == identity.team
+            let sameID = old.appID == applicationIDs[mainID]
+            try? await logStore?.append(
+                category: .signing, level: sameTeam && sameID ? .info : .warning,
+                message: "证书覆盖签名核对，团队一致=\(sameTeam)，主应用签名标识一致=\(sameID)。",
+                code: "SEAL-CERT-OTA"
+            )
         }
         let output = root.appending(path: "imported-certificate.ipa")
         try await Task.detached(priority: .userInitiated) {
@@ -3669,7 +3714,7 @@ actor SigningCoordinator {
         app.pendingSignedSnapshot?.installedPluginPaths = plugins
         SignedArtifactSnapshot.stageCertificateIPA(in: &app, sha256: hash, originalState: originalState)
         try await appStore.save(app)
-        identity.rememberPackage(for: appID, sha256: hash)
+        identity.rememberPackage(for: appID, sha256: hash, bundleID: mainID, appGroupChoices: appGroupChoices)
         try Task.checkCancellation()
         return try await installSignedArtifact(
             appID: appID, expectedArtifactSHA256: hash,
@@ -3687,23 +3732,6 @@ actor SigningCoordinator {
         return entries.compactMap {
             guard case .string(let identifier) = $0 else { return nil }
             return identifier
-        }
-    }
-
-    private static func authorizedAppGroupCount(
-        requested: [String],
-        profile: ProvisioningProfileBinding,
-        entitlementKey: String
-    ) -> Int {
-        guard requested.isEmpty == false,
-              case .array(let authorizedValues)? = profile.entitlements[entitlementKey]
-        else { return 0 }
-
-        return requested.reduce(into: 0) { count, groupIdentifier in
-            let requestedValue = ProvisioningEntitlementValue.string(groupIdentifier)
-            if authorizedValues.contains(where: { $0.permits(requestedValue) }) {
-                count += 1
-            }
         }
     }
 
@@ -3814,6 +3842,35 @@ actor SigningCoordinator {
         return try await selfReplacement.reconcileAtLaunch() != .none
     }
 
+    /// Use only a live connection to this same paired device. No VPN launch, pairing
+    /// prompt or network change. iOS still validates the signed package in either route.
+    private func pairedCertificateOverwriteDevice(
+        _ app: AppRecord, candidate: AppRecord, bundleID: String, publicOTA: Bool,
+        signedIPA: URL, expiry: Date?
+    ) async throws -> String? {
+        guard SignedArtifactSnapshot.canUsePairedCertificateOverwrite(app, publicOTA: publicOTA),
+              let expiry, expiry > Date(), installRecoveryJournal != nil,
+              let connection = await installChannel.verifiedConnectionSnapshot(), !connection.needsRecheck,
+              let device = await installChannel.verifiedDeviceIdentifier(), !device.isEmpty,
+              PairingDeviceIdentity.matches(connection.deviceIdentifier, device),
+              !candidate.signingTargets.isEmpty,
+              PreInstallValidation.validate(app: candidate, bundleIdentifier: bundleID, deviceIdentifier: device,
+                  accountTeamID: candidate.signingTeamID, certificateSerialNumber: candidate.certificateSerialNumber) == .ok,
+              let info = SignedArtifactBundleIDReader.mainInfoDictionary(at: signedIPA),
+              info["CFBundleIdentifier"] as? String == bundleID,
+              SealInstalledAppMarker.artifactIdentifier(in: info) != nil,
+              await installChannel.isReady() else { return nil }
+        try Task.checkCancellation()
+        guard let checked = try? await installChannel.checkExistingConnection(
+            prefersCellularLoopback: connection.usedCellularRoute
+        ), PairingDeviceIdentity.matches(checked, device) else {
+            try Task.checkCancellation()
+            return nil
+        }
+        try Task.checkCancellation()
+        return checked
+    }
+
     func installSignedArtifact(
         appID: UUID,
         showsConnectionStage: Bool = true,
@@ -3876,9 +3933,9 @@ actor SigningCoordinator {
                 code: "SEAL-INSTALL-711"
             )
         }
-        let usesOTA = validationApp.usesImportedSigningCertificate
+        let certificatePackage = validationApp.usesImportedSigningCertificate
         if usePublicOTA {
-            guard usesOTA, expectedArtifactSHA256 == expectedSHA256 else {
+            guard certificatePackage, expectedArtifactSHA256 == expectedSHA256 else {
                 throw SealPublicOTAInstaller.failure("签名包已变化，请重新选择要安装的应用。")
             }
             guard app.signedArtifactStatus != .awaitingVerification,
@@ -3890,7 +3947,7 @@ actor SigningCoordinator {
         }
         // The local server's in-memory handoff disappears on relaunch. The
         // persisted pending state still requires an independent installation check.
-        if usesOTA, SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) {
+        if certificatePackage, SignedArtifactSnapshot.shouldWaitForSubmittedOTA(app) {
             await progress(.init(stage: .verifying, app: app,
                                  detail: SigningStageUpdate.waitingForInstallConfirmation))
             return app
@@ -3900,7 +3957,7 @@ actor SigningCoordinator {
         // mapped bytes for validation and its existing installation API.
         let cachedData: Data?
         let actualSHA256: String
-        if usesOTA {
+        if certificatePackage {
             cachedData = nil
             let digest = Task.detached(priority: .utility) { try AppFileStore.streamingSHA256(url: ipaURL) }
             actualSHA256 = try await withTaskCancellationHandler {
@@ -3934,13 +3991,32 @@ actor SigningCoordinator {
         }
 
         try await bindInstalledOverwrite(&app, bundleIdentifier: bundleIdentifier)
-        if usesOTA {
+        var pairedDevice: String?
+        if certificatePackage {
+            if !app.isSeal, app.replacesInstalledAppID != nil || app.belongsInInstalledList {
+                let inFlight = try await installRecoveryJournal?.entries().contains {
+                    $0.phase == .awaitingDeviceConfirmation && $0.appRecordID != app.id
+                        && $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+                        && Date().timeIntervalSince($0.verificationRequestedAt ?? $0.startedAt)
+                            < ($0.pendingSnapshot?.usesPublicOTA == true ? 3600 : InstallRecoveryJournalEntry.confirmationGrace)
+                }
+                guard inFlight != true, await !SealLocalOTAInstaller.shared.isSupplyingInstallation(for: bundleIdentifier) else {
+                    throw SealLocalOTAInstaller.failure("上一次安装仍在进行中，请稍后检查安装结果。")
+                }
+            }
             validationApp.signingTargets = SignedArtifactProfileReader.restoringUniversalAuthorization(
                 for: validationApp.signingTargets, at: ipaURL
             )
             if app.pendingSignedSnapshot != nil {
                 app.pendingSignedSnapshot?.signingTargets = validationApp.signingTargets
             }
+            pairedDevice = try await pairedCertificateOverwriteDevice(
+                app, candidate: validationApp, bundleID: bundleIdentifier, publicOTA: usePublicOTA,
+                signedIPA: ipaURL, expiry: recordedExpirationDate
+            )
+            try Task.checkCancellation()
+        }
+        if certificatePackage, pairedDevice == nil {
             let targets = validationApp.signingTargets
             guard let archive = try? Archive(url: ipaURL, accessMode: .read) else {
                 throw ImportFailure(title: "安装前验证失败", reason: "签名包不是有效的 IPA。",
@@ -4035,6 +4111,7 @@ actor SigningCoordinator {
             app.lastInstallFailureReason = nil
             SignedArtifactSnapshot.ensureInstallSnapshot(in: &app)
             app.pendingSignedSnapshot?.installAttemptID = attemptID
+            app.pendingSignedSnapshot?.pairedCertificateInstall = nil
             app.pendingSignedSnapshot?.otaSubmittedAt = Date()
             app.pendingSignedSnapshot?.usesPublicOTA = usePublicOTA
             app.pendingSignedSnapshot?.wasInstalledBeforeAttempt = baseline != nil
@@ -4123,7 +4200,21 @@ actor SigningCoordinator {
         if showsConnectionStage {
             await progress(SigningStageUpdate(stage: .waitingForChannel, app: app, detail: SigningStageUpdate.preparingInstallation))
         }
-        let currentDeviceIdentifier = if let pauseCellularForInstallation {
+        var nativeData = cachedData
+        if pairedDevice != nil {
+            // The file may have been replaced while the device was being checked.
+            let bytes = try await fileStore.read(relativePath: signedPath)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard digest.caseInsensitiveCompare(expectedSHA256) == .orderedSame else {
+                throw Self.failure(reason: "本机签名包的 SHA-256 校验不一致。", recovery: "重新签名", code: "SEAL-INSTALL-712")
+            }
+            nativeData = bytes
+            try? await logStore?.append(category: .installation, level: .info,
+                message: "证书覆盖安装使用已连接的配对设备，等待系统安装回执。", code: "SEAL-OTA-ROUTE")
+        }
+        let currentDeviceIdentifier = if let pairedDevice {
+            pairedDevice
+        } else if let pauseCellularForInstallation {
             try await startCellularInstallationChannel(pauseCellularForInstallation)
         } else if let resumingAttempt {
             try await startNativeRecoveryChannel(resumingAttempt)
@@ -4162,7 +4253,7 @@ actor SigningCoordinator {
                 // 「重新安装」永远等不到「该回主屏了」，自替换会在 installd 阶段
                 // 一直等旧进程让位（与批量续签同一条规则，见 `InstallStageBridge`）。
                 broadcastsInstallStage: true,
-                preloadedData: cachedData,
+                preloadedData: nativeData,
                 resumingAttempt: resumingAttempt
             )
         } catch is CancellationError {
@@ -4706,8 +4797,9 @@ actor SigningCoordinator {
     }
 
     private static func mayHavePendingNativeInstall(_ app: AppRecord) -> Bool {
-        guard !app.isSeal, !app.signedArtifactUsesImportedCertificate else {
-            return false
+        guard !app.isSeal else { return false }
+        if app.signedArtifactUsesImportedCertificate {
+            return SignedArtifactSnapshot.pendingPairedCertificateInstall(app)
         }
         if app.pendingSignedSnapshot?.installAttemptID != nil { return true }
         guard app.signedArtifactStatus == .installFailed, let code = app.lastInstallFailureCode else {
@@ -4737,7 +4829,7 @@ actor SigningCoordinator {
         var available = app
         available.pendingSignedSnapshot?.installAttemptID = nil
         available.pendingSignedSnapshot?.wasInstalledBeforeAttempt = false
-        available.state = pending.wasInstalledBeforeAttempt ? .installed : .signed
+        available.state = SignedArtifactSnapshot.unconfirmedState(for: app, wasInstalled: pending.wasInstalledBeforeAttempt)
         available.signedArtifactStatus = .available
         available.lastInstallFailureCode = nil
         available.lastInstallFailureReason = nil
@@ -4747,6 +4839,15 @@ actor SigningCoordinator {
     }
 
     private func startNativeRecoveryChannel(_ entry: InstallRecoveryJournalEntry) async throws -> String {
+        if entry.pendingSnapshot?.pairedCertificateInstall == true {
+            guard let link = await installChannel.verifiedConnectionSnapshot(), !link.needsRecheck,
+                  await installChannel.isReady(),
+                  let device = await installChannel.verifiedDeviceIdentifier(),
+                  PairingDeviceIdentity.matches(link.deviceIdentifier, device) else {
+                throw MinimuxerInstallChannel.installReplyUnavailableFailure
+            }
+            return device
+        }
         if entry.pendingSnapshot?.networkRoute == .cellular, !(await DeviceTunnelLink.hasUsableWiFi()) {
             return try await installChannel.startForCellularInstallation(briefly: false)
         }
@@ -4902,7 +5003,7 @@ actor SigningCoordinator {
               entry.artifactMarker.map({ !SealInstalledAppMarker.isArtifactDeclared($0) }) ?? true,
               let current = try await appStore.fetchAll().first(where: { $0.id == app.id }),
               current.pendingSignedSnapshot?.installAttemptID == attemptID else { throw pending }
-        if mayResubmit, entry.canResubmitAutomatically {
+        if mayResubmit, entry.canResubmitAutomatically, !app.signedArtifactUsesImportedCertificate {
             try Task.checkCancellation()
             return try await installSignedArtifact(
                 appID: app.id, resumingAttempt: entry,
@@ -4981,6 +5082,9 @@ actor SigningCoordinator {
         // 签名或缓存包校验结束后已连接设备，这里处理传输前连接丢失的情况，避免
         // isReady() 为假直接抛 channelNotReady。
         if try await !installChannel.isReady() {
+            if app.signedArtifactUsesImportedCertificate {
+                throw MinimuxerInstallChannel.readinessFailure(for: nil)
+            }
             if let resumingAttempt {
                 _ = try await startNativeRecoveryChannel(resumingAttempt)
             } else {
@@ -5207,6 +5311,9 @@ actor SigningCoordinator {
         SignedArtifactSnapshot.ensureInstallSnapshot(in: &updated)
         updated.pendingSignedSnapshot?.installedPluginPaths = installedPluginPaths
         updated.pendingSignedSnapshot?.installAttemptID = installAttemptID
+        if signedCandidate.usesImportedSigningCertificate {
+            updated.pendingSignedSnapshot?.pairedCertificateInstall = true
+        }
         updated.pendingSignedSnapshot?.wasInstalledBeforeAttempt = priorPresence == .installed
         let installedBundleIdentifiers = [effectiveBundleID]
             + signedCandidate.extensions.compactMap(\.mappedBundleIdentifier)
@@ -5436,8 +5543,9 @@ actor SigningCoordinator {
                 if var current = try? await appStore.fetchAll().first(where: { $0.id == app.id }),
                    current.pendingSignedSnapshot?.installAttemptID == installAttemptID {
                     let beforeVerification = current
-                    current.state = current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
-                        ? .installed : .signed
+                    current.state = SignedArtifactSnapshot.unconfirmedState(
+                        for: current, wasInstalled: current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
+                    )
                     current.signedArtifactStatus = .awaitingVerification
                     if let failure = error as? ImportFailure {
                         current.lastInstallFailureCode = failure.code
@@ -5469,7 +5577,7 @@ actor SigningCoordinator {
                 updated.pendingSignedSnapshot?.wasInstalledBeforeAttempt = false
                 if resumingAttempt != nil {
                     let failure = error as? ImportFailure
-                    updated.state = priorPresence == .installed ? .installed : .signed
+                    updated.state = SignedArtifactSnapshot.unconfirmedState(for: updated, wasInstalled: priorPresence == .installed)
                     updated.signedArtifactStatus = .installFailed
                     updated.lastInstallFailureCode = failure?.code
                     updated.lastInstallFailureReason = failure?.reason
@@ -5494,12 +5602,20 @@ actor SigningCoordinator {
             if error is CancellationError { throw CancellationError() }
             // Preserve the original rejection instead of replacing it with a connection error.
             if let importFailure = error as? ImportFailure {
-                let conflictsWithInstalledOriginal = importFailure.code == "SEAL-INSTALL-702c"
-                    && priorPresence == .installed
-                    && app.usesImportedSigningCertificate
-                    && effectiveBundleID.caseInsensitiveCompare(app.originalBundleIdentifier) == .orderedSame
-                let failure = conflictsWithInstalledOriginal
-                    ? MinimuxerInstallChannel.installedBundleIDConflict : importFailure
+                let failure: ImportFailure
+                if importFailure.code == "SEAL-INSTALL-702i", knownOverwrite,
+                   signedCandidate.usesImportedSigningCertificate {
+                    failure = ImportFailure(
+                        title: "无法覆盖安装",
+                        reason: "请保留原应用，选择与原应用签名标识匹配的证书和描述文件。",
+                        recovery: "知道了", code: importFailure.code, condition: importFailure.condition,
+                        action: importFailure.action, route: importFailure.route,
+                        retryDisposition: importFailure.retryDisposition, operation: importFailure.operation,
+                        origin: importFailure.origin, diagnosticID: importFailure.diagnosticID
+                    )
+                } else {
+                    failure = importFailure
+                }
                 throw await installDiagnosticsAppended(failure, signedPath: signedPath)
             }
             let base = ImportFailure(
@@ -5759,8 +5875,9 @@ actor SigningCoordinator {
                       active.attemptIndex == submissionIndex else { return }
             }
             if needsDeviceVerification && deviceVerified == false {
-                current.state = current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
-                    ? .installed : .signed
+                current.state = SignedArtifactSnapshot.unconfirmedState(
+                    for: current, wasInstalled: current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
+                )
                 current.signedArtifactStatus = .awaitingVerification
                 try? await appStore.save(current)
                 try? await installRecoveryJournal?.markAwaitingVerification(attemptID: attemptID)
@@ -5777,8 +5894,9 @@ actor SigningCoordinator {
                 // The device is authoritative. If local commit failed, preserve the pending
                 // snapshot and sidecar so launch recovery can retry instead of turning a proven
                 // installation into a terminal failure.
-                current.state = current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
-                    ? .installed : .signed
+                current.state = SignedArtifactSnapshot.unconfirmedState(
+                    for: current, wasInstalled: current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
+                )
                 current.signedArtifactStatus = .awaitingVerification
                 try? await appStore.save(current)
                 NotificationCenter.default.post(name: .sealInstalledRecordRecoveryRequested, object: nil)
@@ -5792,7 +5910,7 @@ actor SigningCoordinator {
                 return
             }
             let wasInstalled = current.pendingSignedSnapshot?.wasInstalledBeforeAttempt == true
-            current.state = wasInstalled ? .installed : .signed
+            current.state = SignedArtifactSnapshot.unconfirmedState(for: current, wasInstalled: wasInstalled)
             current.signedArtifactStatus = .installFailed
             current.lastInstallFailureCode = (error as? ImportFailure)?.code ?? "SEAL-INSTALL-707b"
             current.lastInstallFailureReason = (error as? ImportFailure)?.reason
@@ -6136,6 +6254,14 @@ actor SigningCoordinator {
         guard !app.belongsInInstalledList else { return }
         let records = try await appStore.fetchAll()
         let target = BundleIDPolicy.installedOverwriteTarget(for: bundleIdentifier, app: app, in: records)
+        if app.signedArtifactUsesImportedCertificate, !app.isStandaloneSealCopy,
+           let requested = app.replacesInstalledAppID, target?.id != requested {
+            throw ImportFailure(
+                title: "覆盖目标已变化", reason: "请刷新已安装列表，重新选择要覆盖的应用。",
+                recovery: "重新导入 IPA", code: "SEAL-IPA-217", action: .reimportIPA,
+                retryDisposition: .manual, operation: .install, origin: .installer
+            )
+        }
         guard target?.id != app.replacesInstalledAppID else { return }
         app.replacesInstalledAppID = target?.id
         if target != nil { app.mappedBundleIdentifier = bundleIdentifier }

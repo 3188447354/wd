@@ -1172,7 +1172,7 @@ final class AppsViewModel: ObservableObject {
         guard isApplicationForeground != isForeground else { return }
         isApplicationForeground = isForeground
         if isForeground && (signingSession?.otaSubmittedAt != nil || apps.contains(where: {
-            $0.signedArtifactUsesImportedCertificate && $0.signedArtifactStatus == .awaitingVerification
+            SignedArtifactSnapshot.shouldWaitForSubmittedOTA($0)
         })) {
             recheckLocalOTAInstallations()
         }
@@ -1214,7 +1214,7 @@ final class AppsViewModel: ObservableObject {
             guard let records = try? await appStore.fetchAll(), self.isApplicationForeground,
                   !self.hasActiveBackgroundKeepAliveWork,
                   !records.contains(where: {
-                      $0.signedArtifactUsesImportedCertificate && $0.signedArtifactStatus == .awaitingVerification
+                      SignedArtifactSnapshot.shouldWaitForSubmittedOTA($0)
                   }) else { return }
             self.hasRecoveredCertificateInstallIdentity = false
             let candidates = records.filter(self.isDeferredCertificateInstall)
@@ -2209,7 +2209,7 @@ final class AppsViewModel: ObservableObject {
     func resumeInterruptedInstallations() {
         guard pendingNativeInstallRecoveryTask == nil, let signingCoordinator else { return }
         let pending = apps.filter {
-            !$0.isSeal && !$0.usesImportedSigningCertificate
+            !$0.isSeal && (!$0.signedArtifactUsesImportedCertificate || SignedArtifactSnapshot.pendingPairedCertificateInstall($0))
                 && ($0.pendingSignedSnapshot?.installAttemptID != nil
                     || $0.lastInstallFailureCode == "SEAL-INSTALL-702p"
                     || $0.lastInstallFailureCode == "SEAL-INSTALL-702t")
@@ -2316,23 +2316,27 @@ final class AppsViewModel: ObservableObject {
             }), entry.phase == .awaitingDeviceConfirmation,
                entry.selfOTASubmitter != InstallRecoveryJournalEntry.processToken else { return }
             let scanner = InstalledAppScanner()
-            guard let snapshot = await scanner.installedIdentifiers(),
-                  let control = Bundle.main.bundleIdentifier, snapshot.contains(control.lowercased()) else { return }
+            let copy = await scanner.installedCopy(for: bundle)
             var missing = false
-            var installedMarker: String?
-            if snapshot.contains(bundle.lowercased()) {
-                installedMarker = await scanner.installedArtifactMarker(for: bundle, requireInstalledCopy: true)
-            } else {
+            // A complete inventory is necessary to infer absence, never to read a known copy.
+            if copy == nil {
+                guard let snapshot = await scanner.installedIdentifiers(),
+                      let control = Bundle.main.bundleIdentifier, snapshot.contains(control.lowercased()),
+                      !snapshot.contains(bundle.lowercased()) else { return }
                 missing = await scanner.confirmedMissingApplications([bundle], firstSnapshot: snapshot).contains(bundle)
             }
-            guard let latest = try await appStore.fetchAll().first(where: { $0.id == expected.id }),
+            let records = try await appStore.fetchAll()
+            let previous = records.first { $0.id == (entry.replacesInstalledRecordID ?? expected.id) }
+            guard let latest = records.first(where: { $0.id == expected.id }),
                   let ready = SignedArtifactSnapshot.afterUnconfirmedOTACheck(
                     latest, expected: expected, entry: entry, confirmedMissing: missing,
-                    installedMarker: installedMarker, now: Date()
+                    installedMarker: nil, now: Date(), installedCopy: copy, previous: previous
                   ), canInspect(),
                   entry.artifactMarker.map({ !SealInstalledAppMarker.isArtifactDeclared($0) }) ?? true,
                   try await appStore.saveReconciled(ready, ifCurrent: latest) else { return }
             _ = try await installRecoveryJournal.removeUnconfirmedOrphan(entry)
+            try? await logStore?.append(category: .installation, level: .info,
+                message: missing ? "未检测到目标应用，已保留签名包。" : "核对到其他安装版本，已保留原应用和本次签名包。")
         } catch {
             try? await logStore?.append(category: .installation, level: .warning,
                                         message: "核对待安装记录失败，稍后重新检查。")
@@ -2361,7 +2365,7 @@ final class AppsViewModel: ObservableObject {
                 }
                 if await self.finishConfirmedCertificateInstallIfNeeded() { continue }
                 let hasPending = self.apps.contains {
-                    $0.signedArtifactUsesImportedCertificate && $0.signedArtifactStatus == .awaitingVerification
+                    SignedArtifactSnapshot.shouldWaitForSubmittedOTA($0)
                         && $0.pendingSignedSnapshot?.installAttemptID != nil
                 }
                 guard hasPending || self.signingSession?.otaSubmittedAt != nil else { return }
@@ -3344,7 +3348,14 @@ final class AppsViewModel: ObservableObject {
             )
             return
         }
-        if record.belongsInInstalledList {
+        if record.replacesInstalledAppID == requested.id {
+            try? await logStore?.append(
+                category: .installation, level: .info,
+                message: "已导入覆盖安装包，\(record.displayName) v\(requested.version) (\(requested.buildNumber))"
+                    + " → v\(record.version) (\(record.buildNumber))，安装确认前保留旧版。",
+                code: "SEAL-IPA-212"
+            )
+        } else if record.belongsInInstalledList {
             try? await logStore?.append(
                 category: .installation,
                 level: .info,
@@ -5696,8 +5707,15 @@ final class AppsViewModel: ObservableObject {
         return receipt.certificateName
     }
 
+    func previewAppGroups(for app: AppRecord, identity: ImportedSigningCertificate,
+                          bundleID: String) async throws -> [CertificateAppGroups] {
+        guard let signingCoordinator else { throw CocoaError(.fileNoSuchFile) }
+        return try await signingCoordinator.previewAppGroups(for: app, identity: identity, bundleID: bundleID)
+    }
+
     func startSigningWithImportedCertificate(
-        _ app: AppRecord, identity: ImportedSigningCertificate, displayName: String, requestedBundleID: String?
+        _ app: AppRecord, identity: ImportedSigningCertificate, displayName: String, requestedBundleID: String?,
+        appGroupChoices: CertificateAppGroups.Choices = [:]
     ) {
         guard let signingCoordinator, signingTask == nil else {
             alertFailure = operationConflictFailure(requested: .installing)
@@ -5705,7 +5723,7 @@ final class AppsViewModel: ObservableObject {
         }
         let session = SigningSession(
             app: app, importedCertificateID: identity.id, importedCertificateName: displayName,
-            requestedBundleIdentifier: requestedBundleID,
+            appGroupChoices: appGroupChoices, requestedBundleIdentifier: requestedBundleID,
             selectedCertificateSerialNumber: identity.serial, status: .running(.preparingBundle)
         )
         signingSession = session
@@ -5728,7 +5746,8 @@ final class AppsViewModel: ObservableObject {
             }
             do {
                 let completed = try await signingCoordinator.signWithImportedCertificate(
-                    appID: app.id, identity: identity, requestedBundleID: requestedBundleID,
+                    source: app, identity: identity, requestedBundleID: requestedBundleID,
+                    appGroupChoices: appGroupChoices,
                     onInstallProgress: { [weak self] progress in
                         await self?.updateImportedInstallProgress(progress, sessionID: session.id)
                     }
@@ -8465,7 +8484,7 @@ final class AppsViewModel: ObservableObject {
             }
             startSigningWithImportedCertificate(
                 session.app, identity: identity, displayName: identity.displayName(in: certificates),
-                requestedBundleID: session.requestedBundleIdentifier
+                requestedBundleID: session.requestedBundleIdentifier, appGroupChoices: session.appGroupChoices
             )
             return
         }

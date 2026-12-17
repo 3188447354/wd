@@ -96,6 +96,7 @@ enum SideSignAppSigner {
         additionalAppGroupsByTarget: [String: [String]] = [:],
         additionalKeychainGroupsByTarget: [String: [String]] = [:],
         mappedGroups: [String: [String]] = [:],
+        preferredAppGroups: CertificateAppGroups.Choices = [:],
         packetTunnelTargets: Set<String> = [],
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws {
@@ -164,7 +165,8 @@ enum SideSignAppSigner {
                             removedClip: main && removeAppClipAssociation,
                             importedKeychain: useExplicitTargetProfiles || (main && mainAppKeychainAccessGroups != nil)
                                 ? requestedKeychain : nil,
-                            additionalKeychain: additionalKeychainGroupsByTarget[id] ?? []
+                            additionalKeychain: additionalKeychainGroupsByTarget[id] ?? [],
+                            preferredGroup: preferredAppGroups[id]
                         )
                         let actual = SigningCompatibility.snapshot(plan.values)
                         let profile = SigningCompatibility.snapshot(authorized)

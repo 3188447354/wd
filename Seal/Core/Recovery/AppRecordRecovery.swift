@@ -217,6 +217,22 @@ actor AppRecordRecovery {
             awaitingConfirmationEntries[index].artifactMarker = marker
             awaitingConfirmationEntries[index].canReconcileFromInventory = true
         }
+        // Count attempts before any async lookups. A version/build shared by
+        // different pending packages cannot identify the package that iOS installed.
+        struct PendingBuild: Hashable {
+            let bundle: String
+            let version: String
+            let build: String
+
+            init(_ entry: InstallRecoveryJournalEntry) {
+                bundle = entry.bundleIdentifier.lowercased()
+                version = entry.expectedVersion
+                build = entry.expectedBuildNumber
+            }
+        }
+        let counts = awaitingConfirmationEntries.reduce(into: [PendingBuild: Int]()) {
+            $0[PendingBuild($1), default: 0] += 1
+        }
         func confirmation(for entry: InstallRecoveryJournalEntry) async -> DeviceInstalledApplicationSummary? {
             let bundleID = InstalledRecordRecoveryPolicy.normalizedBundleIdentifier(entry.bundleIdentifier)
             let application = applicationsByBundleIdentifier[bundleID]
@@ -235,11 +251,18 @@ actor AppRecordRecovery {
                     teamIdentifier: identity.mainTarget?.teamIdentifier, sealManagedMarkerVersion: entry.markerVersion
                 )
             }
+            let certificateAttempt = entry.pendingSnapshot?.otaSubmittedAt != nil
+                || entry.pendingSnapshot?.pairedCertificateInstall == true
             if let marker = entry.artifactMarker, SealInstalledAppMarker.isArtifactIdentifier(marker) {
                 // 系统类型注册可能滞后。快速核验只读取目标包，必须匹配本次签名生成的随机标记。
+                let replacement = entry.wasInstalledBeforeAttempt && certificateAttempt
                 var matchesArtifact = SealInstalledAppMarker.isArtifactDeclared(marker)
-                if !matchesArtifact && installationsOnly {
-                    matchesArtifact = await InstalledAppScanner().installedArtifactMarker(for: entry.bundleIdentifier) == marker
+                if replacement || (!matchesArtifact && installationsOnly) {
+                    if let current = await InstalledAppScanner().installedArtifactMarker(for: entry.bundleIdentifier) {
+                        // A previous package can have exactly the requested version and build.
+                        guard current == marker else { return nil }
+                        matchesArtifact = true
+                    }
                 }
                 if matchesArtifact {
                     // The marker is randomly generated before signing and is only declared
@@ -253,6 +276,7 @@ actor AppRecordRecovery {
                     )
                 }
             }
+            if certificateAttempt, counts[PendingBuild(entry)] != 1 { return nil }
             let canConfirmVersion = entry.canConfirmVersionFromInventory
                 ?? !entry.wasInstalledBeforeAttempt
             guard canConfirmVersion,

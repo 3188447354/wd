@@ -100,23 +100,45 @@ final class InstalledAppScanner: Sendable {
         }
     }
 
-    func installedArtifactMarker(for bundleIdentifier: String, requireInstalledCopy: Bool = false) async -> String? {
+    func installedArtifactMarker(for bundleIdentifier: String) async -> String? {
+        await installedCopy(for: bundleIdentifier, requireInstalledCopy: false)?.marker
+    }
+
+    func installedCopy(
+        for bundleIdentifier: String, requireInstalledCopy: Bool = true
+    ) async -> SignedArtifactSnapshot.InstalledCopy? {
         #if targetEnvironment(simulator)
         return nil
         #else
-        return await Task.detached(priority: .utility) {
+        return await Task.detached(priority: .utility) { () -> SignedArtifactSnapshot.InstalledCopy? in
             guard let proxy = Self.applicationProxy(for: bundleIdentifier) else { return nil }
-            if requireInstalledCopy {
-                guard Self.booleanValue("isInstalled", on: proxy) == true,
-                      Self.booleanValue("isPlaceholder", on: proxy) == false else { return nil }
+            let installed = Self.booleanValue("isInstalled", on: proxy)
+            let placeholder = Self.booleanValue("isPlaceholder", on: proxy)
+            guard installed != false, placeholder != true else { return nil }
+            if requireInstalledCopy, installed != true || placeholder != false { return nil }
+            // Read the installed plist directly. Bundle(url:) may still carry the
+            // previous Info.plist when the original path was reused.
+            var info: [String: Any]?
+            if let url = Self.readableBundleURL(from: proxy),
+               let data = try? Data(contentsOf: url.appending(path: "Info.plist"), options: .mappedIfSafe) {
+                info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
             }
-            guard let url = Self.readableBundleURL(from: proxy),
-                  let info = Bundle(url: url)?.infoDictionary else { return nil }
-            if requireInstalledCopy,
-               (info["CFBundleIdentifier"] as? String)?.caseInsensitiveCompare(bundleIdentifier) != .orderedSame {
-                return nil
-            }
-            return SealInstalledAppMarker.artifactIdentifier(in: info)
+            let proxyID = Self.stringValue("bundleIdentifier", on: proxy)
+            let complete = info?["CFBundleIdentifier"] as? String == bundleIdentifier
+                && (info?["UTExportedTypeDeclarations"] == nil || info?["UTExportedTypeDeclarations"] is [[String: Any]])
+            if info == nil { info = Self.infoDictionary(on: proxy) }
+            guard let id = (info?["CFBundleIdentifier"] as? String) ?? proxyID,
+                  id.caseInsensitiveCompare(bundleIdentifier) == .orderedSame,
+                  proxyID == nil || proxyID == id else { return nil }
+            let marker = info.flatMap { SealInstalledAppMarker.artifactIdentifier(in: $0) }
+            return .init(
+                bundleID: id,
+                version: info?["CFBundleShortVersionString"] as? String
+                    ?? Self.stringValue("bundleShortVersionString", on: proxy) ?? "",
+                build: info?["CFBundleVersion"] as? String ?? Self.stringValue("bundleVersion", on: proxy) ?? "",
+                team: Self.stringValue("teamID", on: proxy),
+                marker: marker, verifiedMarkerAbsence: complete && marker == nil
+            )
         }.value
         #endif
     }

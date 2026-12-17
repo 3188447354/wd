@@ -17,6 +17,8 @@ struct PendingSignedSnapshot: Codable, Equatable, Sendable {
     var customizationChanged: Bool? = nil
     var otaSubmittedAt: Date? = nil
     var usesPublicOTA: Bool? = nil
+    // Only present during a paired certificate overwrite. Legacy certificate attempts are OTA.
+    var pairedCertificateInstall: Bool? = nil
     var networkRoute: OperationNetworkRoute? = nil
     var identity: SigningIdentity? = nil
     var renewalRoundID: UUID? = nil
@@ -76,6 +78,7 @@ extension PendingSignedSnapshot {
         case customizationChanged
         case otaSubmittedAt
         case usesPublicOTA
+        case pairedCertificateInstall
         case networkRoute
         case identity
         case renewalRoundID
@@ -98,6 +101,7 @@ extension PendingSignedSnapshot {
         customizationChanged = try container.decodeIfPresent(Bool.self, forKey: .customizationChanged)
         otaSubmittedAt = try container.decodeIfPresent(Date.self, forKey: .otaSubmittedAt)
         usesPublicOTA = try container.decodeIfPresent(Bool.self, forKey: .usesPublicOTA)
+        pairedCertificateInstall = try container.decodeIfPresent(Bool.self, forKey: .pairedCertificateInstall)
         networkRoute = try container.decodeIfPresent(OperationNetworkRoute.self, forKey: .networkRoute)
         identity = try container.decodeIfPresent(SigningIdentity.self, forKey: .identity)
         renewalRoundID = try container.decodeIfPresent(UUID.self, forKey: .renewalRoundID)

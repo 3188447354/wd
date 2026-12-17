@@ -666,21 +666,8 @@ actor ImportWorkflow {
         )
     }
 
-    /// 覆盖更新：用新导入的 IPA 替换一条**已安装**记录。
-    ///
-    /// 与「替换待签名记录」的关键差别是**保留签名身份**：`mappedBundleIdentifier` /
-    /// 账号 / 证书 / 描述文件字段全部沿用，这样 `BundleIDPolicy.targetBundleIdentifier`
-    /// 算出来的目标 ID 不变 ⇒ installd 覆盖设备上同一个 App，而不是并存第二个。
-    /// 同时它让 `belongsInInstalledList` 保持为真 ⇒ `AppsViewModel.runSigning` 里
-    /// `forceResign: forceResign || isRenewal` 为真 ⇒ 走完整重签并**免掉免费账号 3-app 预检**
-    ///（`SigningCoordinator.isInstalledRenewal`）。
-    ///
-    /// 🔴 必须清空 `signedIPARelativePath` / `signedIPASHA256` / `signedArtifactStatus`：
-    /// 它们描述的是**旧版本**的签名产物，留着会让「复用已签名包直接安装」那条路径
-    /// 把旧版本装回设备（用户会以为「更新没生效」）。
-    /// 覆盖更新：新 IPA 作为一条**待签名**记录（`.imported`）进入待签名列表，
-    /// 不再复用已安装记录。用户在待签名页签名，成功后替换旧记录。
-    /// 2026-10-09 重设计：与 Seal 自更新走同一套流程。
+    /// 升级、同版覆盖、降级共用独立待安装记录。锁定旧版实际安装的 Bundle ID，
+    /// 不继承旧签名包。系统确认新包后才替换已安装记录。
     private static func makeInstalledUpdateRecord(
         draft: ImportDraft,
         files: StoredAppFiles,
@@ -695,7 +682,8 @@ actor ImportWorkflow {
             originalBundleIdentifier: existing.needsIPAImport
                 ? parsed.bundleIdentifier
                 : existing.originalBundleIdentifier,
-            mappedBundleIdentifier: existing.mappedBundleIdentifier,
+            mappedBundleIdentifier: existing.mappedBundleIdentifier
+                ?? (existing.usesImportedSigningCertificate ? existing.originalBundleIdentifier : nil),
             name: parsed.name,
             version: parsed.version,
             buildNumber: parsed.buildNumber,

@@ -215,9 +215,9 @@ private struct PaidCertificatePageContent: View {
     }
 
     private func menuTitle(_ item: ImportedSigningCertificate) -> String {
+        let name = item.displayName(in: certificates)
         let state = status(item)
-        let detail = state == .valid ? "有效期至 " + SealSettingsDateFormatter.string(from: item.expires) : state.label
-        return item.displayName(in: certificates) + " · " + detail
+        return state == .valid ? name : name + " · " + state.label
     }
 
     var body: some View {

@@ -33,7 +33,7 @@ struct InstalledAppActionSheet: View {
                 signingSummaryCard
                 if isSealBootstrap {
                     Text(viewModel.hasUsableRenewalAccount(for: app)
-                         ? "可在「我的」→「签名证书」导入对应的开发证书，或续签 Seal。"
+                         ? AppSigningPresentationHelpers.firstSealRenewalNote
                          : "请先添加签名 Seal 的 Apple ID，再续签 Seal 一次。")
                         .font(.footnote)
                         .foregroundStyle(Color.sealTextSecondary)
@@ -186,7 +186,7 @@ struct InstalledAppActionSheet: View {
                 ImportedCertificateNameRow(app: app) { name in
                     if let name {
                         metadataRow("证书名称", name)
-                    } else if let serial = app.certificateSerialNumber, !serial.isEmpty {
+                    } else if !isRunningSeal, let serial = app.certificateSerialNumber, !serial.isEmpty {
                         metadataRow("证书序列号", serial, usesMiddleTruncation: true)
                     } else {
                         metadataRow("证书名称", "未找回")
@@ -196,11 +196,6 @@ struct InstalledAppActionSheet: View {
             } else {
                 metadataRow("签名账户", accountSummary)
                 Divider().padding(.leading, 14)
-                if isRunningSeal, let serial = settingsViewModel.sealActualSignerSerialNumber {
-                    metadataRow("证书序列号", serial, usesMiddleTruncation: true)
-                        .sealCopyableIdentifier(serial)
-                    Divider().padding(.leading, 14)
-                }
                 metadataRow("本机私钥", certificateStatus, valueColor: certificateStatusColor)
                 Divider().padding(.leading, 14)
             }
@@ -263,7 +258,7 @@ struct InstalledAppActionSheet: View {
 
     private var certificateStatus: String {
         if isRunningSeal, let saved = settingsViewModel.sealSignerHasKey {
-            return saved ? "已保存" : "未导入"
+            return saved ? "已保存" : "未保存"
         }
         return switch viewModel.localCertificateAvailability(for: app) {
         case .ready: "可用"

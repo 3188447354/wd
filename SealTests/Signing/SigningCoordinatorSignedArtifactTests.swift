@@ -662,7 +662,9 @@ private actor RecordingSelfReplacement: SelfReplacing {
 
     func requireRecovery(reason: String) async throws {}
 
-    func finishCleanup(_ summary: ProfileCleanupSummary) async throws {}
+    func confirmInstalled(transactionID: UUID, cleanupRequestedAt: Date?) async throws {}
+    func pendingProfileCleanup() async throws -> SelfReplacementTransaction? { nil }
+    func recordProfileCleanup(transactionID: UUID, summary: String, retry: Bool) async throws {}
 }
 
 private actor SignedArtifactInstallChannel: InstallChannel {

@@ -498,6 +498,35 @@ struct CertificateInstalledAppsDanglingBindingTests {
 }
 
 struct SealCertificateListTests {
+    @Test func refreshKeepsResultButDisablesRevocation() {
+        typealias Verification = SealCertificateListPolicy.Verification
+        let now = Date(timeIntervalSince1970: 100)
+        let tomorrow = now.addingTimeInterval(86400)
+        let refresh = Verification(hasSnapshot: true, refreshing: true, failed: false)
+        #expect(refresh.status(listed: true, expiry: tomorrow, now: now) == .valid)
+        #expect(refresh.status(listed: true, expiry: now, now: now) == .expired)
+        #expect(refresh.status(listed: false, expiry: tomorrow, now: now) == .missing)
+        #expect(refresh.status(listed: true, expiry: nil, now: now) == .unknown)
+        #expect(!refresh.canAct)
+        let updated = Verification(hasSnapshot: true, refreshing: false, failed: false)
+        #expect(updated.status(listed: false, expiry: tomorrow, now: now) == .missing)
+        #expect(updated.canAct)
+    }
+
+    @Test func uncheckedOrFailedInventoryDoesNotCertifyLocalKey() {
+        typealias Verification = SealCertificateListPolicy.Verification
+        for state in [
+            Verification(hasSnapshot: false, refreshing: true, failed: false),
+            Verification(hasSnapshot: false, refreshing: false, failed: false),
+            Verification(hasSnapshot: true, refreshing: false, failed: true)
+        ] {
+            #expect(state.status(listed: true, expiry: .distantFuture) == .unknown)
+            #expect(state.status(listed: false, expiry: .distantFuture) == .unknown)
+            #expect(state.status(listed: true, expiry: .distantPast) == .expired)
+            #expect(!state.canAct)
+        }
+    }
+
     @Test func differentLocalSelectionsDoNotChangeAppleList() {
         let original = SealCertificateListPolicy.orderedSerials(
             portal: ["05678", "1234", "001234"], selected: "9999", signer: "1234", team: "A", signerTeam: "A")

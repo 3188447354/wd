@@ -35,7 +35,9 @@ protocol SelfReplacing: Actor {
     func settle() async throws -> SettledSelfReplacement
     func closeAsNotInstalled() async throws
     func requireRecovery(reason: String) async throws
-    func finishCleanup(_ summary: ProfileCleanupSummary) async throws
+    func confirmInstalled(transactionID: UUID, cleanupRequestedAt: Date?) async throws
+    func pendingProfileCleanup() async throws -> SelfReplacementTransaction?
+    func recordProfileCleanup(transactionID: UUID, summary: String, retry: Bool) async throws
 }
 
 extension SelfReplacing {
@@ -455,14 +457,21 @@ actor SelfReplacementCoordinator: SelfReplacing {
         )
     }
 
-    /// 记录推进与旧 profile 清理都已完成：把清理摘要写入事务审计并终态确认。
-    func finishCleanup(_ summary: ProfileCleanupSummary) async throws {
-        guard let transaction = try await store.loadPending() else { return }
+    /// 本地安装记录提交后立即关闭原事务。设备暂不可达不影响本次更新的结果。
+    func confirmInstalled(transactionID: UUID, cleanupRequestedAt: Date?) async throws {
         try await store.close(
-            transactionID: transaction.id,
+            transactionID: transactionID,
             phase: .confirmed,
-            cleanupSummary: summary.logMessage
+            profileCleanupRequestedAt: cleanupRequestedAt
         )
+    }
+
+    func pendingProfileCleanup() async throws -> SelfReplacementTransaction? {
+        try await store.pendingProfileCleanup()
+    }
+
+    func recordProfileCleanup(transactionID: UUID, summary: String, retry: Bool) async throws {
+        try await store.recordProfileCleanup(transactionID: transactionID, summary: summary, retry: retry)
     }
 }
 

@@ -50,19 +50,52 @@ schemes:
       targets: [LayoutTests]
 YAML
 xcodegen generate
-xcrun simctl list devices available -j | python3 -c '
-import json,sys
-devices=[d for r,ds in json.load(sys.stdin)["devices"].items() if ".iOS-27-" in r for d in ds if d["isAvailable"]]
-prefixes={"duo":"iPhone Duo","iphone":"iPhone ","ipad":"iPad mini"}
-for prefix in [prefixes[sys.argv[1]]]:
-    match=next((d for d in devices if d["name"].startswith(prefix) and not (prefix=="iPhone " and "Duo" in d["name"])), None)
-    if not match: sys.exit("No simulator for "+prefix)
-    print(match["udid"],match["name"])
-' "$1" >destinations
-while read -r id model; do
-  echo "Testing $model"
-  xcrun simctl bootstatus "$id" -b </dev/null
-  xcodebuild test -project Layouts.xcodeproj -scheme Layouts -destination "platform=iOS Simulator,id=$id" \
-    -parallel-testing-enabled NO -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO </dev/null 2>&1 | tee -a "$log"
-  xcrun simctl shutdown "$id" || true
-done <destinations
+python3 -u - "$1" <<'PYTHON' 2>&1 | tee -a "$log"
+import json, subprocess, sys, time
+
+family = sys.argv[1]
+prefixes = {"duo": ("iPhone Duo",), "iphone": ("iPhone ",),
+            "ipad": ("iPad Air 11", "iPad mini", "iPad Pro", "iPad")}
+simctl = ["xcrun", "simctl"]
+inventory = json.loads(subprocess.check_output(simctl + ["list", "devices", "available", "-j"], timeout=60))
+destinations = []
+for runtime, devices in inventory["devices"].items():
+    if ".iOS-27-" not in runtime:
+        continue
+    for device in devices:
+        name = device["name"]
+        if not device["isAvailable"] or (family == "iphone" and "Duo" in name):
+            continue
+        for rank, prefix in enumerate(prefixes[family]):
+            if name.startswith(prefix):
+                destinations.append((rank, runtime, name, device["udid"]))
+                break
+if not destinations:
+    sys.exit("Missing simulator for " + family)
+
+# Retry only simulator startup, never an assertion or a failed build.
+for _, runtime, name, udid in sorted(destinations)[:2]:
+    started = time.monotonic()
+    print("Starting", name, runtime, udid)
+    try:
+        try:
+            subprocess.run(simctl + ["bootstatus", udid, "-b"], timeout=420, check=True)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            print("Simulator startup failed:", error)
+            continue
+        print("Booted", name, "in", round(time.monotonic() - started), "seconds. Running tests.")
+        subprocess.run(["xcodebuild", "test", "-project", "Layouts.xcodeproj", "-scheme", "Layouts",
+                        "-destination", "platform=iOS Simulator,id=" + udid, "-destination-timeout", "120",
+                        "-parallel-testing-enabled", "NO", "-derivedDataPath", "DerivedData",
+                        "CODE_SIGNING_ALLOWED=NO"], timeout=1080, check=True)
+        break
+    finally:
+        try:
+            subprocess.run(simctl + ["shutdown", udid], timeout=30)
+        except subprocess.TimeoutExpired:
+            print("Simulator shutdown timed out")
+else:
+    sys.exit("No simulator booted for " + family)
+PYTHON
+grep -Eq 'Test iPadWindowResizingAndRotation\(\) passed' "$log"
+grep -Eq 'Test run with [1-9][0-9]* tests in [1-9][0-9]* suites passed' "$log"

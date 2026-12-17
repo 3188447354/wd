@@ -78,7 +78,7 @@ enum SealLayoutMetrics {
         }
         guard size.width >= (map ? 620 : 760), size.width >= 2 * minimum,
               !map || size.width > size.height || size.width >= 900 else { return single }
-        let left = map ? size.width - min(440, floor(size.width * 0.49))
+        let left = map ? size.width - max(minimum, min(440, floor(size.width * 0.49)))
                        : max(minimum, min(500, floor(size.width * 0.46)))
         let parts = bounds.divided(atDistance: left, from: .minXEdge)
         return Panes(primary: parts.slice, secondary: parts.remainder)

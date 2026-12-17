@@ -109,19 +109,20 @@ private struct PaidCertificatePresentation {
 
     let name: String
     let teamID: String
+    let serial: String
+    let current: Bool
     let expiration: String
     let profileStatus: String
-    let keyStatus: String
-    let installedAppCount: Int
+    let hasPrivateKey: Bool
     let apps: [App]
 
     static let preview = PaidCertificatePresentation(
         name: "付费开发者证书 A",
         teamID: "ABC123XYZ",
+        serial: "1234567890ABCDEF", current: true,
         expiration: "2026-12-31 15:00:00",
         profileStatus: "已匹配",
-        keyStatus: "可用",
-        installedAppCount: 4,
+        hasPrivateKey: true,
         apps: [
             .init(id: "seal", name: "Seal 测试版", bundleIdentifier: "com.mjorb.seal.abc123xyz"),
             .init(id: "livecontainer", name: "LiveContainer", bundleIdentifier: "com.kdt.livecontainer.abc123xyz"),
@@ -165,6 +166,90 @@ private struct CertificatePurchaseLink: View {
     }
 }
 
+private extension SealCertificateListPolicy.Verification.Status {
+    var color: Color {
+        switch self {
+        case .valid: .sealSuccess
+        case .expired, .missing: .sealDanger
+        case .unknown: .sealTextSecondary
+        }
+    }
+}
+
+private struct CertificateFieldRow: View {
+    let title: String
+    let value: String
+    var color: Color = .primary
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).foregroundStyle(Color.sealTextSecondary).singleLine()
+            Spacer(minLength: 12)
+            Text(value).foregroundStyle(color).multilineTextAlignment(.trailing)
+        }
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title)，\(value)")
+    }
+}
+
+private struct CertificateTeamRow: View {
+    let team: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text("团队 ID")
+            Spacer(minLength: 12)
+            Text(team).foregroundStyle(Color.sealTextSecondary).singleLine()
+        }
+        .padding(.vertical, 15)
+    }
+}
+
+private struct CertificateMenuLabel: View {
+    var body: some View {
+        Image(systemName: "ellipsis")
+            .foregroundStyle(Color.sealAccent)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct CertificateInUseBadge: View {
+    var body: some View {
+        Text("使用中").font(.caption.weight(.medium)).foregroundStyle(Color.sealAccent)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(Color.sealAccent.opacity(0.1), in: Capsule())
+    }
+}
+
+private func fullSerialText(_ serialNumber: String) -> String { "序列号 \(serialNumber)" }
+
+private struct CertificateSerialRow: View {
+    let serial: String
+
+    var body: some View {
+        Text(fullSerialText(serial))
+            .font(.system(.caption, design: .monospaced))
+            .foregroundStyle(Color.sealTextSecondary).singleLine()
+            .sealCopyableIdentifier(serial)
+    }
+}
+
+private struct CertificateAppCountRow: View {
+    let title: String
+    let count: Int
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.caption.weight(.semibold)).singleLine()
+            Spacer(minLength: 8)
+            Text("\(count) 个").font(.caption).singleLine()
+        }
+        .foregroundStyle(Color.sealTextSecondary)
+    }
+}
+
 private struct PaidCertificateStatusRow: View {
     let status: PaidCertificateCheck.Status
     let purchaseURL: URL?
@@ -181,14 +266,7 @@ private struct PaidCertificateStatusRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text("证书状态").foregroundStyle(Color.sealTextSecondary)
-            Spacer(minLength: 12)
-            Text(label).foregroundStyle(resultColor)
-        }
-        .padding(.vertical, 12)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("证书状态，\(label)")
+        CertificateFieldRow(title: "证书状态", value: label, color: resultColor)
         if let purchaseURL, status == .expired || status == .revoked {
             CertificatePurchaseLink(url: purchaseURL, authorize: authorize)
         }
@@ -197,6 +275,7 @@ private struct PaidCertificateStatusRow: View {
 
 private struct PaidCertificatePageContent: View {
     let certificate: PaidCertificatePresentation?
+    @Binding var checks: [String: PaidCertificateCheck]
     var authorize: () async -> Bool = { false }
     var onViewPermissions: () -> Void = {}
     var onRename: () -> Void = {}
@@ -208,10 +287,10 @@ private struct PaidCertificatePageContent: View {
     var onSelect: (String) -> Void = { _ in }
     @State private var purchaseURL: URL?
 
-    @State private var checks: [String: PaidCertificateCheck]?
+    @State private var checking = true
 
     private func status(_ item: ImportedSigningCertificate) -> PaidCertificateCheck.Status {
-        checks?[item.id]?.status() ?? (checks == nil ? .checking : .unknown)
+        checks[item.id]?.status() ?? (checking ? .checking : .unknown)
     }
 
     private func menuTitle(_ item: ImportedSigningCertificate) -> String {
@@ -229,10 +308,15 @@ private struct PaidCertificatePageContent: View {
             }
         }
         .task(id: certificates.map(\.id)) {
-            checks = nil
-            let results = await PaidCertificateCheck.evaluate(certificates)
+            // 仅在本页复用完全相同的证书和描述文件组合，不影响签名时的检查。
+            checking = true
+            let results = await PaidCertificateCheck.evaluate(certificates) { batch in
+                guard !Task.isCancelled else { return }
+                checks.merge(batch) { _, new in new }
+            }
             guard !Task.isCancelled else { return }
             checks = results
+            checking = false
         }
         .task {
             purchaseURL = nil
@@ -282,24 +366,17 @@ private struct PaidCertificatePageContent: View {
                 }
                 .buttonStyle(.plain)
                 Divider()
-                HStack {
-                    Text("团队 ID").foregroundStyle(.primary)
-                    Spacer()
-                    Text(certificate.teamID).foregroundStyle(Color.sealTextSecondary).singleLine()
-                }
-                .padding(.vertical, 15)
+                CertificateTeamRow(team: certificate.teamID)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .sealContentCard(.prominent)
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
+                HStack(spacing: 8) {
                     Text(certificate.name)
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.88)
-                    Spacer(minLength: 12)
+                        .font(.headline).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    if certificate.current { CertificateInUseBadge() }
                     Menu {
                         Button("查看全部权限", systemImage: "list.bullet.rectangle", action: onViewPermissions)
                         Button("重命名证书", systemImage: "pencil", action: onRename)
@@ -308,74 +385,42 @@ private struct PaidCertificatePageContent: View {
                             Label("删除本机证书", systemImage: "trash")
                         }
                     } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(Color.sealTextSecondary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                        CertificateMenuLabel()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("更多证书操作")
+                    .tint(Color.sealAccent)
+                    .accessibilityLabel("证书操作")
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 12)
-                Divider()
-
-                paidDetailRow("证书有效期至", value: certificate.expiration)
-                Divider()
-                paidDetailRow("描述文件", value: certificate.profileStatus, valid: certificate.profileStatus == "已匹配")
-                Divider()
-                paidDetailRow("本机证书密钥", value: certificate.keyStatus, valid: certificate.keyStatus == "可用")
-                Divider()
+                CertificateSerialRow(serial: certificate.serial)
+                Divider().padding(.top, 12)
                 if let certificateToCheck {
                     PaidCertificateStatusRow(
                         status: status(certificateToCheck),
                         purchaseURL: purchaseURL, authorize: authorize
                     )
-                    .id(certificateToCheck.certificate)
-                    Divider()
+                } else {
+                    CertificateFieldRow(title: "证书状态", value: "待核对", color: .sealTextSecondary)
                 }
+                Divider()
+                CertificateFieldRow(title: "有效期至", value: certificate.expiration)
+                Divider()
+                CertificateFieldRow(title: "本机私钥", value: certificate.hasPrivateKey ? "已保存" : "未导入",
+                                    color: certificate.hasPrivateKey ? .sealSuccess : .sealWarning)
+                Divider()
+                CertificateFieldRow(title: "描述文件", value: certificate.profileStatus,
+                                    color: certificate.profileStatus == "已匹配" ? .sealSuccess : .sealWarning)
+                Divider()
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("本机已安装 App")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.sealTextSecondary)
-                            .singleLine()
-                        Spacer(minLength: 8)
-                        Text("\(certificate.installedAppCount) 个")
-                            .font(.caption)
-                            .foregroundStyle(Color.sealTextSecondary)
-                            .singleLine()
-                    }
-                    if certificate.apps.isEmpty {
-                        ContentUnavailableView {
-                            Label("暂无", systemImage: "tray")
-                        }
-                    } else {
-                        ForEach(certificate.apps) { app in
-                            paidAppRow(app)
-                        }
+                    CertificateAppCountRow(title: "本机已安装 App", count: certificate.apps.count)
+                    ForEach(certificate.apps) { app in
+                        paidAppRow(app)
                     }
                 }
                 .padding(.vertical, 12)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(18)
+            .padding(16)
             .sealContentCard(.prominent)
         }
-    }
-
-    private func paidDetailRow(_ title: String, value: String, valid: Bool? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title).foregroundStyle(Color.sealTextSecondary).singleLine()
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(valid.map { $0 ? Color.sealSuccess : .sealWarning } ?? .primary)
-                .multilineTextAlignment(.trailing)
-        }
-        .padding(.vertical, 12)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title)，\(value)")
     }
 
     private func paidAppRow(_ app: PaidCertificatePresentation.App) -> some View {
@@ -589,7 +634,7 @@ private struct PaidCertificatePageContentPreview: PreviewProvider {
     static var previews: some View {
         ScrollView {
             PaidCertificatePageContent(
-                certificate: .preview
+                certificate: .preview, checks: .constant([:])
             )
             .padding(20)
         }
@@ -619,6 +664,7 @@ struct SigningCertificateSettingsView: View {
     @State private var certificateExportSucceeded = false
     @State private var selectedCertificateTab: SigningCertificateTab = .free
     @State private var importedCertificates: [ImportedSigningCertificate] = []
+    @State private var paidChecks: [String: PaidCertificateCheck] = [:]
     @State private var selectedPaidCertificateID: String?
     @State private var showsPaidCertificatePermissions = false
     @State private var certificatePermissionsTarget: DevelopmentCertificateTarget?
@@ -711,6 +757,8 @@ struct SigningCertificateSettingsView: View {
     private func reloadPaidCertificates(selecting id: String? = nil) {
         do {
             importedCertificates = try ImportedSigningCertificate.loadAll()
+            let ids = Set(importedCertificates.map(\.id))
+            paidChecks = paidChecks.filter { ids.contains($0.key) }
             inventoryWarning = importedCertificates.isEmpty && ImportedSigningCertificate.previouslyHadCertificates
                 ? "请用原签名团队、应用标识和钥匙串访问组覆盖安装 Seal，或点右上角重新导入证书。" : nil
             if let id {
@@ -738,12 +786,18 @@ struct SigningCertificateSettingsView: View {
         }
         return PaidCertificatePresentation(
             name: certificate.displayName(in: importedCertificates), teamID: certificate.team,
+            serial: certificate.serial,
+            current: viewModel.sealActualSignerTeam == certificate.team
+                && CertificateRevocationImpact.isActualSealSigner(
+                    serialNumber: certificate.serial, actualSealSignerSerialNumber: viewModel.sealActualSignerSerialNumber
+                ) && installed.contains {
+                    SelfAppRecordSelection.matchesSealBundleIdentifier(Bundle.main.bundleIdentifier ?? "", record: $0)
+                },
             expiration: SealSettingsDateFormatter.string(from: certificate.expires),
             profileStatus: certificate.profiles.contains {
                 ((try? ProvisioningProfileReader().binding(from: $0))?.expirationDate ?? .distantPast) > Date()
             } ? "已匹配" : (certificate.profiles.isEmpty ? "未导入" : "已过期"),
-            keyStatus: certificate.expires > Date() ? "可用" : "证书已过期",
-            installedAppCount: installed.count,
+            hasPrivateKey: !certificate.privateKey.isEmpty,
             apps: installed.map {
                 .init(id: $0.id.uuidString, name: $0.displayName,
                       bundleIdentifier: $0.mappedBundleIdentifier ?? $0.originalBundleIdentifier,
@@ -820,6 +874,7 @@ struct SigningCertificateSettingsView: View {
                 } else {
                     PaidCertificatePageContent(
                         certificate: paidCertificatePresentation,
+                        checks: $paidChecks,
                         authorize: { await viewModel.purchaseDeviceIdentifier() != nil },
                         onViewPermissions: { showsPaidCertificatePermissions = true },
                         onRename: {
@@ -1145,7 +1200,7 @@ struct SigningCertificateSettingsView: View {
 
                 if let account = activeAccount {
                     Divider()
-                    detailRow("团队 ID", account.certificatePageTeamID)
+                    CertificateTeamRow(team: account.certificatePageTeamID)
                 }
             }
         }
@@ -1276,7 +1331,7 @@ struct SigningCertificateSettingsView: View {
     @ViewBuilder
     private func unifiedCertificateCard(account: AppleAccountRecord) -> some View {
         let inventory = viewModel.certificateInventory(for: account.id)
-        let portal = inventory?.teamID == account.teamID ? inventory?.certificates : nil
+        let portal = inventory?.accountID == account.id && inventory?.teamID == account.teamID ? inventory?.certificates : nil
         let selected = effectiveCertificateSerialNumber(for: account)
         let normalize = SigningCertificateSelectionPolicy.normalizedSerialNumber
         let order = SealCertificateListPolicy.orderedSerials(
@@ -1284,10 +1339,12 @@ struct SigningCertificateSettingsView: View {
             signer: ProvisioningProfileReader.runningSealDistribution == nil ? viewModel.sealActualSignerSerialNumber : nil, team: account.teamID,
             signerTeam: viewModel.sealActualSignerTeam
         )
-        let synced = portal != nil && inventory?.certificatesFetchedAt != nil
-            && !viewModel.isCertificateInventoryLoading(accountID: account.id)
-            && viewModel.certificateInventoryFailure(for: account.id) == nil
-        if order.rows.isEmpty && synced {
+        let verification = SealCertificateListPolicy.Verification(
+            hasSnapshot: portal != nil && inventory?.certificatesFetchedAt != nil,
+            refreshing: viewModel.isCertificateInventoryLoading(accountID: account.id),
+            failed: viewModel.certificateInventoryFailure(for: account.id) != nil
+        )
+        if order.rows.isEmpty && verification.hasResult {
             missingCertificateHeader.padding(18).sealContentCard(.prominent)
         }
         ForEach(order.rows, id: \.self) { key in
@@ -1298,7 +1355,7 @@ struct SigningCertificateSettingsView: View {
             let matching = health.map { normalize($0.serialNumber) == key } == true ? health : nil
             let expanded = current || order.rows.count == 1 || expandedSerial == key
             certificateCard(account: account, serial: serial, remote: remote, health: matching,
-                            current: current, synced: synced, expanded: expanded,
+                            current: current, verification: verification, expanded: expanded,
                             toggle: order.rows.count > 1 && !current ? {
                                 expandedSerial = expanded ? nil : key
                             } : nil)
@@ -1307,21 +1364,19 @@ struct SigningCertificateSettingsView: View {
 
     private func certificateCard(account: AppleAccountRecord, serial: String,
                                  remote: ApplePortalCertificateSnapshot?, health: CertificateHealthStatus?,
-                                 current: Bool, synced: Bool, expanded: Bool, toggle: (() -> Void)?) -> some View {
+                                 current: Bool, verification: SealCertificateListPolicy.Verification,
+                                 expanded: Bool, toggle: (() -> Void)?) -> some View {
         let expiry = remote?.expirationDate ?? health?.expirationDate
-        let expired = expiry.map { $0 <= Date() } == true
-        let missing = synced && remote == nil
+        let status = verification.status(listed: remote != nil, expiry: expiry)
         let key = SealCertificateListPolicy.savedKey(
             current: current, actual: viewModel.sealSignerHasKey,
             selected: health.flatMap { $0.localPrivateKey == .unknown ? nil : $0.localPrivateKey == .valid },
             cached: remote?.hasLocalPrivateKey
         )
         let canImport = remote != nil && SealCertificateListPolicy.canImport(saved: key, expiry: expiry)
-        let status = missing ? "已撤销或不存在" : expired ? "已过期" : synced && expiry != nil ? "有效" : "待核对"
-        let statusState: CertificateHealthStatus.CheckState = missing || expired ? .invalid : status == "有效" ? .valid : .unknown
         let revocable = remote.map { certificate in
             let labels = roleLabels(for: certificate)
-            return synced && !current && !labels.contains(.currentSealSigner) && !labels.contains(.associationUnknown)
+            return verification.canAct && !current && !labels.contains(.currentSealSigner) && !labels.contains(.associationUnknown)
                 && !CertificateRevocationImpact.isLocalCertificate(serialNumber: serial, account: account)
                 && SigningCertificateSelectionPolicy.normalizedSerialNumber(effectiveCertificateSerialNumber(for: account))
                     != SigningCertificateSelectionPolicy.normalizedSerialNumber(serial)
@@ -1335,7 +1390,7 @@ struct SigningCertificateSettingsView: View {
                         HStack {
                             title
                             if !expanded {
-                                Text(status).font(.subheadline).foregroundStyle(stateColor(statusState))
+                                Text(status.rawValue).font(.subheadline).foregroundStyle(status.color)
                             }
                             Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                 .font(.caption).foregroundStyle(Color.sealTextSecondary)
@@ -1343,9 +1398,7 @@ struct SigningCertificateSettingsView: View {
                     }.buttonStyle(.plain)
                 } else { title }
                 if current {
-                    Text("使用中").font(.caption.weight(.medium)).foregroundStyle(Color.sealAccent)
-                        .padding(.horizontal, 9).padding(.vertical, 4)
-                        .background(Color.sealAccent.opacity(0.1), in: Capsule())
+                    CertificateInUseBadge()
                 }
                 if expanded {
                     Menu {
@@ -1357,32 +1410,31 @@ struct SigningCertificateSettingsView: View {
                             Button("撤销证书", role: .destructive) { certificatePendingRevocation = remote }
                         }
                     } label: {
-                        Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.accessibilityLabel("证书操作")
+                        CertificateMenuLabel()
+                    }
+                    .tint(Color.sealAccent)
+                    .accessibilityLabel("证书操作")
                 }
             }
-            Text(fullSerialText(serial))
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(Color.sealTextSecondary).singleLine()
-                .sealCopyableIdentifier(serial)
+            CertificateSerialRow(serial: serial)
             if expanded {
                 Divider().padding(.top, 12)
-                certificateHealthRow("证书状态", value: status, state: statusState, showsStateIcon: false)
-                if !missing, let expiry {
+                CertificateFieldRow(title: "证书状态", value: status.rawValue, color: status.color)
+                if status != .missing, let expiry {
                     Divider()
-                    certificateHealthRow("有效期至", value: SealSettingsDateFormatter.string(from: expiry), state: nil)
+                    CertificateFieldRow(title: "有效期至", value: SealSettingsDateFormatter.string(from: expiry))
                 }
                 Divider()
-                certificateHealthRow("本机私钥", value: key == true ? "已保存" : key == nil ? "待核对" :
+                CertificateFieldRow(title: "本机私钥", value: key == true ? "已保存" : key == nil ? "待核对" :
                     health?.p12Readable == .invalid && health?.hasLocalCertificateMaterial == true ? "损坏" : "未导入",
-                    state: key == true ? .valid : nil, showsStateIcon: false, missingKey: key == false)
+                    color: key == true ? .sealSuccess : key == false ? .sealWarning : .primary)
                 if canImport {
                     Divider()
                     importButton(account, serial: serial)
-                } else if key == false, !expired, let expiry, expiry.timeIntervalSinceNow <= SigningCertificateMaterialPolicy.minimumRemainingLifetime {
+                } else if key == false, status != .expired, status != .missing, let expiry, expiry.timeIntervalSinceNow <= SigningCertificateMaterialPolicy.minimumRemainingLifetime {
                     Text("剩余有效期不超过 7 天，无法用于本轮续签。")
                         .font(.footnote).foregroundStyle(Color.sealTextSecondary)
-                } else if synced, let health, let issue = CertificateHealthIssue.resolve(
+                } else if verification.canAct, let health, let issue = CertificateHealthIssue.resolve(
                     health: health, accountRequiresReaddition: !AccountAvailabilityPolicy.isSelectable(account),
                     isSealSigner: viewModel.sealActualSignerSerialNumber == nil ? nil : current
                 ), issue != .unconfirmed {
@@ -1470,53 +1522,6 @@ struct SigningCertificateSettingsView: View {
         )
     }
 
-    private func certificateHealthRow(
-        _ title: String,
-        value: String,
-        state: CertificateHealthStatus.CheckState?,
-        showsStateIcon: Bool = true, missingKey: Bool = false
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title)
-                .foregroundStyle(Color.sealTextSecondary)
-                .singleLine()
-            Spacer(minLength: 12)
-            HStack(spacing: 7) {
-                if showsStateIcon, let state {
-                    Image(systemName: stateIcon(state))
-                        .foregroundStyle(stateColor(state))
-                        .accessibilityHidden(true)
-                }
-                Text(value)
-                    .foregroundStyle(missingKey ? Color.sealWarning : (state.map { stateColor($0) } ?? Color.primary))
-                    .multilineTextAlignment(.trailing)
-            }
-        }
-        .padding(.vertical, 12)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title)，\(value)")
-    }
-
-    private func stateIcon(_ state: CertificateHealthStatus.CheckState) -> String {
-        switch state {
-        case .valid: "checkmark.circle.fill"
-        case .invalid: "exclamationmark.triangle.fill"
-        case .unknown: "questionmark.circle"
-        }
-    }
-
-    private func stateColor(_ state: CertificateHealthStatus.CheckState) -> Color {
-        switch state {
-        case .valid: Color.sealSuccess
-        case .invalid: Color.sealDanger
-        case .unknown: Color.sealTextSecondary
-        }
-    }
-
-    private func fullSerialText(_ serialNumber: String) -> String {
-        "序列号 \(serialNumber)"
-    }
-
     @ViewBuilder
     private func installedAppsSection(serial effectiveSerial: String) -> some View {
         let runningID = Bundle.main.bundleIdentifier?.lowercased()
@@ -1587,17 +1592,11 @@ struct SigningCertificateSettingsView: View {
             return nil
         }()
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(display == .localApps || installedBundleIdentifiers != nil && recordApps == installedApps ? "本机已安装 App" : "签名记录")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .singleLine()
-                Spacer(minLength: 8)
-                Text("\(displayedAppCount) 个")
-                    .font(.caption)
-                    .foregroundStyle(Color.sealTextSecondary)
-                    .singleLine()
-            }
+            CertificateAppCountRow(
+                title: display == .localApps || installedBundleIdentifiers != nil && recordApps == installedApps
+                    ? "本机已安装 App" : "签名记录",
+                count: displayedAppCount
+            )
             if display == .localApps {
                 localInstalledAppRows(locallyVisibleApps)
             } else if let recordApps {
@@ -1695,18 +1694,6 @@ struct SigningCertificateSettingsView: View {
         .sealContentCard(.prominent)
     }
 
-    private func detailRow(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
-            Text(title)
-                .foregroundStyle(.primary)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(Color.sealTextSecondary)
-                .multilineTextAlignment(.trailing)
-                .singleLine()
-        }
-        .padding(.vertical, 15)
-    }
 }
 
 private struct CertificateCardAppIcon: View {
@@ -2197,6 +2184,30 @@ private struct PaidCertificateBackupDocument: FileDocument {
 
 /// The portal owns membership. Local key selection never changes which portal rows are shown.
 enum SealCertificateListPolicy {
+    /// 刷新同一个账号时保留上次核验的显示结果，撤销操作仍需等同步完成。
+    struct Verification {
+        let hasSnapshot: Bool
+        let refreshing: Bool
+        let failed: Bool
+
+        var hasResult: Bool { hasSnapshot && !failed }
+        var canAct: Bool { hasResult && !refreshing }
+
+        enum Status: String {
+            case valid = "有效"
+            case expired = "已过期"
+            case missing = "已撤销或不存在"
+            case unknown = "待核对"
+        }
+
+        func status(listed: Bool, expiry: Date?, now: Date = Date()) -> Status {
+            if hasResult && !listed { return .missing }
+            guard let expiry else { return .unknown }
+            if expiry <= now { return .expired }
+            return hasResult ? .valid : .unknown
+        }
+    }
+
     static func orderedSerials(portal: [String]?, selected: String, signer: String?,
                                team: String, signerTeam: String?) -> (rows: [String], current: String?) {
         let normalize = SigningCertificateSelectionPolicy.normalizedSerialNumber

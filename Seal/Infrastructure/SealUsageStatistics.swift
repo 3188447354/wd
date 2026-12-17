@@ -4,7 +4,7 @@ enum SealUsageConsent: String {
     case undecided, allowed, declined
 
     static let key = "seal.usage.consent.v1"
-    static let title = "共享 Seal 分析"
+    static let title = "共享分析"
     static let invitation = "通过共享分析数据，帮助我们持续改进 Seal 的功能与体验。"
     static let detailLink = "关于分析与隐私…"
     static let detailTitle = "关于 Seal 分析与隐私"

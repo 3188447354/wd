@@ -75,26 +75,51 @@ struct SelfReplacementCoordinatorTests {
     }
 
     @Test
-    func finishCleanupConfirmsTransactionWithAuditSummary() async throws {
+    func confirmationPrecedesCleanupAndRetainsAuditSummary() async throws {
         let running = InstalledIdentity.fixtureMain()
         let fixture = try await CoordinatorFixture.make(
             channel: CountingInstallChannel(),
             running: running,
             candidate: .matching(running, transactionID: UUID())
         )
-        _ = try await fixture.coordinator.settle()
-
+        let settled = try await fixture.coordinator.settle()
+        try await fixture.coordinator.confirmInstalled(
+            transactionID: settled.transactionID, cleanupRequestedAt: settled.installedIdentityReadAt
+        )
+        #expect(try await fixture.store.loadPending() == nil)
+        #expect(try await fixture.coordinator.pendingProfileCleanup()?.id == settled.transactionID)
         var summary = ProfileCleanupSummary()
         summary.scanned = 3
         summary.matched = 2
         summary.removed = 1
-        try await fixture.coordinator.finishCleanup(summary)
+        try await fixture.coordinator.recordProfileCleanup(
+            transactionID: settled.transactionID, summary: summary.logMessage, retry: false
+        )
+        #expect(try await fixture.coordinator.pendingProfileCleanup() == nil)
 
         #expect(try await fixture.store.loadPending() == nil)
         let persisted = try #require(try await fixture.store.loadAny())
         #expect(persisted.phase == .confirmed)
         #expect(persisted.settledAt != nil)
         #expect(persisted.cleanupSummary == summary.logMessage)
+    }
+
+    @Test
+    func lateCleanupCannotChangeANewerTransaction() async throws {
+        let running = InstalledIdentity.fixtureMain()
+        let fixture = try await CoordinatorFixture.make(
+            channel: CountingInstallChannel(), running: running, candidate: .matching(running, transactionID: UUID())
+        )
+        let first = fixture.transaction
+        _ = try await fixture.coordinator.settle()
+        try await fixture.coordinator.confirmInstalled(transactionID: first.id, cleanupRequestedAt: Date())
+        let next = SelfReplacementTransaction.make(
+            id: UUID(), accountID: nil, preparedProcessID: UUID(), installedBefore: first.installedBefore,
+            candidate: first.candidate, signedIPARelativePath: "Apps/Seal/Next.ipa"
+        )
+        _ = try await fixture.store.create(next)
+        try await fixture.coordinator.recordProfileCleanup(transactionID: first.id, summary: "late", retry: false)
+        #expect(try await fixture.store.loadPending() == next)
     }
 
     @Test

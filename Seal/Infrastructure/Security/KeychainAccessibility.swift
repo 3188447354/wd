@@ -116,7 +116,10 @@ struct KeychainPasswordItems {
     }
 
     /// 仅补齐同一个应用从电脑签名模板切换到固定组时缺少的条目，不更新或删除已有数据。
-    func preserve(service: String, template: String, target: SignedAppAccessIdentity) throws {
+    func preserve(
+        service: String, template: String, target: SignedAppAccessIdentity,
+        opaqueConflict: SelfAccessMismatch.KeychainStep = .conflict
+    ) throws {
         // 后台续签和撤销预检都不能弹出认证框，也不能静默跳过受保护条目。
         let context = LAContext()
         context.interactionNotAllowed = true
@@ -165,43 +168,53 @@ struct KeychainPasswordItems {
             if copy == bytes { continue }
             guard status == errSecDuplicateItem else { throw SelfAccessMismatch.keychain(.verify) }
             // 仅既有副本可能已经回填，新增条目必须逐字节回读一致。
-            guard preservesOriginal(bytes, copy, service: service, account: account) else {
-                throw SelfAccessMismatch.keychain(.conflict)
-            }
+            try verifyExistingCopy(bytes, copy, service: service, account: account, opaqueConflict: opaqueConflict)
         }
     }
 
-    private func preservesOriginal(_ source: Data, _ copy: Data, service: String, account: String) -> Bool {
-        // 这两种存储回填时会重新编码 JSON，导致键顺序或缺省字段变化。
-        // 不把解码成功或账号相同视为等价，必须同时核对全部字段，包含历史私钥。
-        func matches<T: Decodable & Equatable>(_ type: T.Type) -> Bool {
-            guard let original = try? JSONDecoder().decode(type, from: source),
-                  let current = try? JSONDecoder().decode(type, from: copy) else { return false }
-            return original == current
+    private func verifyExistingCopy(
+        _ source: Data, _ copy: Data, service: String, account: String,
+        opaqueConflict: SelfAccessMismatch.KeychainStep
+    ) throws {
+        // Codable 会忽略未知字段。遇到不能核对的新版材料时，不推断两项等价。
+        func decode<T: Decodable>(_ type: T.Type, _ data: Data, known: (String) -> Bool) -> T? {
+            guard let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  fields.keys.allSatisfy(known) else { return nil }
+            return try? JSONDecoder().decode(type, from: data)
         }
         if service == SealKeychainServices.accountVault {
-            guard var original = try? JSONDecoder().decode(AccountSecret.self, from: source),
-                  let current = try? JSONDecoder().decode(AccountSecret.self, from: copy) else { return false }
-            if original == current { return true }
-            // 电脑安装后首次签发会先将新私钥存入固定组，然后再核验安装包。
-            // 在内存中重放这一次新增。不得替换旧身份、改写历史私钥或放宽账号字段比较。
-            guard original.certificateP12 == nil, original.certificateSerialNumber == nil,
-                  original.certificateMachineIdentifier == nil,
-                  let serial = current.certificateSerialNumber,
-                  !serial.isEmpty, serial.allSatisfy(\.isHexDigit), serial.contains(where: { $0 != "0" }),
-                  let p12 = current.certificateP12, !p12.isEmpty,
-                  original.p12(for: serial) == nil, original.machineIdentifier(for: serial) == nil else {
-                return false
+            func known(_ key: String) -> Bool { AccountSecret.CodingKeys(stringValue: key) != nil }
+            guard let original = decode(AccountSecret.self, source, known: known),
+                  let current = decode(AccountSecret.self, copy, known: known) else {
+                throw SelfAccessMismatch.keychain(.accountFormat)
             }
-            original.storeCertificateMaterial(p12: p12, serialNumber: serial,
-                                              machineIdentifier: current.certificateMachineIdentifier)
-            return original == current
+            if original == current { return }
+            let login = LoginIDNormalizer.vaultKey(forLoginID: current.loginID)
+            guard !login.isEmpty, login == LoginIDNormalizer.vaultKey(forLoginID: original.loginID),
+                  original.accountIdentifier == current.accountIdentifier,
+                  original.dsid == current.dsid,
+                  [current.accountIdentifier, current.dsid].allSatisfy({
+                      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  }) else { throw SelfAccessMismatch.keychain(.accountIdentity) }
+            // 重新登录只会更新固定组。旧模板中的 token 会过时，不能把它写回去。
+            guard original.password == current.password || (original.password == nil && current.password?.isEmpty == false),
+                  !current.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw SelfAccessMismatch.keychain(.accountSession)
+            }
+            guard current.preservesSigningMaterial(from: original) else {
+                throw SelfAccessMismatch.keychain(.certificateHistory)
+            }
+            return
         }
-        if account == "provisioning",
-           service == SealKeychainServices.anisetteProvisioning || service == SealKeychainServices.remoteAnisetteProvisioning {
-            return matches(AnisetteProvisioningState.self)
+        if service == SealKeychainServices.anisetteProvisioning || service == SealKeychainServices.remoteAnisetteProvisioning {
+            guard account == "provisioning" else { throw SelfAccessMismatch.keychain(.provisioningState) }
+            func known(_ key: String) -> Bool { ["identifier", "adiPB", "clientInfo"].contains(key) }
+            guard let original = decode(AnisetteProvisioningState.self, source, known: known),
+                  let current = decode(AnisetteProvisioningState.self, copy, known: known),
+                  original == current else { throw SelfAccessMismatch.keychain(.provisioningState) }
+            return
         }
-        return false
+        throw SelfAccessMismatch.keychain(opaqueConflict)
     }
 
     private func checked<T>(_ step: SelfAccessMismatch.KeychainStep, _ operation: () throws -> T) throws -> T {
@@ -232,13 +245,19 @@ enum SealKeychainAccessGroup {
         guard let target = source.desktopTemplateReplacement else { return source }
         guard source == signedIdentity, let template = source.orderedGroups.first,
               accessGroup == target.applicationIdentifier else { throw SelfAccessMismatch.running }
-        let services = SealKeychainServices.all + [
-            CredentialVaultKeyStore.service, ImportedSigningCertificate.keychainService,
-            "com.mjorb.seal.installed-certificate-recovery", "com.mjorb.seal.github-source"
-        ]
         let items = KeychainPasswordItems()
-        for service in services {
+        for service in SealKeychainServices.all {
             try items.preserve(service: service, template: template, target: target)
+        }
+        // 这些条目仍只接受逐字节相同的副本，诊断只保留类别。
+        let opaque: [(String, SelfAccessMismatch.KeychainStep)] = [
+            (CredentialVaultKeyStore.service, .vaultKey),
+            (ImportedSigningCertificate.keychainService, .importedCertificate),
+            ("com.mjorb.seal.installed-certificate-recovery", .recoveryMaterial),
+            ("com.mjorb.seal.github-source", .sourceCredential)
+        ]
+        for (service, category) in opaque {
+            try items.preserve(service: service, template: template, target: target, opaqueConflict: category)
         }
         return target
     }

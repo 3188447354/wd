@@ -675,20 +675,21 @@ struct SigningProgressView: View {
     }
 
     private func signingRuntimeCard(_ session: SigningSession) -> some View {
-        VStack(spacing: 0) {
+        let isSelfRenewal = isRenewal && SelfAppRecordSelection.matchesSealBundleIdentifier(
+            Bundle.main.bundleIdentifier ?? "", record: session.app
+        )
+        return VStack(spacing: 0) {
             if let name = session.importedCertificateName {
                 runtimeRow("付费证书", name)
             } else if let account = session.account {
                 runtimeRow("签名账户", viewModel.fullEmail(for: account))
             }
-            Divider().padding(.leading, 14)
-            runtimeSerialRow("证书序列号", certificateDisplayName(session))
-            // 私钥缺失只作状态提示；是否需要完整重签由 Apple 对现有证书的实际响应决定。
-            // 放在这里是为了让本机证书状态对用户可见 ——
-            // 用户 2026-09-26 的要求：文案必须与真实操作对齐，没做的事不写。
-            // 用**紧凑版**文案：这一段正在跑、卡片窄，一行说明本机私钥状态即可
-            //（完整版留给详情页 / 操作抽屉，见 `AppSigningPresentationHelpers` 的分工说明）。
-            if !session.isInstallationOnly, session.importedCertificateID == nil,
+            if !isSelfRenewal {
+                Divider().padding(.leading, 14)
+                runtimeSerialRow("证书序列号", certificateDisplayName(session))
+            }
+            // 首次接管时旧安装包和本次选用的证书可能不同，不能把旧私钥状态标到新证书上。
+            if !isSelfRenewal, !session.isInstallationOnly, session.importedCertificateID == nil,
                let note = AppSigningPresentationHelpers.localCertificateCompactNote(
                 for: viewModel.localCertificateAvailability(for: session.app)
             ) {
@@ -745,7 +746,7 @@ struct SigningProgressView: View {
         .padding(.vertical, 2)
     }
 
-    /// 「证书序列号」行下面的说明：本机私钥状态只作提示；续签路径按 Apple 对现有证书的实际响应决定。
+    /// 本机私钥状态只作提示，续签路径按 Apple 对现有证书的实际响应决定。
     /// 与详情页 / 操作抽屉共用同一份文案真源
     ///（`AppSigningPresentationHelpers.localCertificateRebuildDetail`）。
     private func signingNoteRow(_ note: String) -> some View {

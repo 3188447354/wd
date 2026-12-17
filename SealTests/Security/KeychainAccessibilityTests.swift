@@ -382,13 +382,19 @@ struct SelfUpdateKeychainTests {
         store.original = Data(#"{"identifier":"test","adiPB":"fixture"}"#.utf8)
         store.destination = Data(#"{"adiPB":"fixture","identifier":"test"}"#.utf8)
         try store.run()
+        let original = store.original
+        store.original = Data(#"{"identifier":"other","adiPB":"fixture"}"#.utf8)
+        #expect(throws: SelfAccessMismatch.keychain(.provisioningState)) { try store.run() }
+        store.original = Data(#"{"identifier":"test","adiPB":"fixture","extra":"value"}"#.utf8)
+        #expect(throws: SelfAccessMismatch.keychain(.provisioningState)) { try store.run() }
+        store.original = original
         store.service = "test.opaque-key"
         store.rows = [store.row(store.template)]
         #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
     }
 
     @Test
-    func allowsOnlyOneFirstIssuanceBetweenPreflightAndInstall() throws {
+    func acceptsAdditionalIssuancesOnlyWithIntactHistory() throws {
         let store = Store()
         store.rows = [store.row(store.template)]
         let source = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
@@ -411,16 +417,228 @@ struct SelfUpdateKeychainTests {
         replaced.storeCertificateMaterial(p12: Data([9]), serialNumber: "01", machineIdentifier: "new")
         var extra = issued
         extra.storeCertificateMaterial(p12: Data([7]), serialNumber: "03", machineIdentifier: nil)
-        var newSession = AccountSecret(email: source.email, accountIdentifier: source.accountIdentifier,
-                                       dsid: source.dsid, authToken: "changed", password: source.password,
-                                       certificateP12BySerial: source.certificateP12BySerial,
-                                       certificateMachineIdentifierBySerial: source.certificateMachineIdentifierBySerial)
-        newSession.storeCertificateMaterial(p12: Data([5]), serialNumber: "02", machineIdentifier: "new")
-        for conflict in [changed, incomplete, replaced, extra, newSession] {
+        let refreshed = try JSONEncoder().encode(issued.withNewSession(dsid: source.dsid, authToken: "changed"))
+        store.destination = refreshed
+        try store.run()
+        #expect(store.destination == refreshed)
+        let expanded = try JSONEncoder().encode(extra)
+        store.destination = expanded
+        try store.run()
+        #expect(store.destination == expanded)
+        var invalidSerial = issued
+        invalidSerial.storeCertificateMaterial(p12: Data([6]), serialNumber: "000", machineIdentifier: nil)
+        var empty = issued
+        empty.storeCertificateMaterial(p12: Data(), serialNumber: "04", machineIdentifier: nil)
+        for conflict in [changed, incomplete, replaced, invalidSerial, empty] {
             let existing = try JSONEncoder().encode(conflict)
             store.destination = existing
-            #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
+            #expect(throws: SelfAccessMismatch.keychain(.certificateHistory)) { try store.run() }
             #expect(store.destination == existing)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func firstRenewalCanTakeOverWithAnotherLocalSignerAndThenUseProfileRenewal(alreadyHeld: Bool) throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        var source = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                   authToken: "old", password: nil, certificateSerialNumber: "A")
+        if alreadyHeld {
+            source.certificateP12BySerial["0B"] = Data([1])
+        }
+        store.original = try JSONEncoder().encode(source)
+        var local = source.withNewSession(dsid: source.dsid, authToken: "new")
+        if alreadyHeld {
+            local = try #require(local.activated(for: "B", machineIdentifier: "local"))
+        } else {
+            local.storeCertificateMaterial(p12: Data([1]), serialNumber: "0B", machineIdentifier: "local")
+        }
+        let saved = try JSONEncoder().encode(local)
+        store.destination = saved
+        func installed(_ serial: String, access: SignedAppAccessIdentity) -> InstalledIdentity {
+            InstalledIdentity(
+                bundleURL: URL(fileURLWithPath: "/Example.app"), version: "1", buildNumber: "1",
+                targets: [SignedTargetIdentity(
+                    kind: .mainApp, bundleIdentifier: "com.example.seal", teamIdentifier: "TEAM000001",
+                    applicationIdentifier: access.applicationIdentifier, profileUUID: "test-profile",
+                    profileExpirationDate: .distantFuture, signerSerialNumber: serial,
+                    signerCertificateSHA256: "test-" + serial, status: .complete, signedAccessIdentity: access
+                )], readErrors: []
+            )
+        }
+        func state(_ installed: InstalledIdentity, secret: AccountSecret) -> SelfManagementState {
+            let signer = installed.mainTarget?.signerSerialNumber ?? ""
+            let hasKey = LocalSigningCertificateLookup.hasMatchingPrivateKey(serialNumber: signer, in: [secret]) {
+                $0.p12(for: $1) == Data([1])
+            }
+            return SelfManagementStateResolver.resolve(
+                identity: installed, pendingTransaction: nil, signerHasLocalPrivateKey: hasKey
+            )
+        }
+        let running = installed("A", access: SignedAppAccessIdentity(
+            applicationIdentifier: store.target.applicationIdentifier, keychainAccessGroups: [store.template, "TEAM000001.shared"]
+        ))
+        let replaced = installed("B", access: store.target)
+        let id = UUID()
+        let candidate = CandidateIdentity.matching(replaced, transactionID: id)
+        #expect(state(running, secret: local) == .externalBootstrap)
+        for _ in 0..<2 {
+            let mismatch = candidate.mainAppAccessMismatch(from: running, verifyTemplate: { access in
+                try store.run()
+                return try #require(access.desktopTemplateReplacement)
+            })
+            #expect(mismatch == nil)
+        }
+        #expect(store.reads == 2)
+        #expect(store.destination == saved)
+        var transaction = SelfReplacementTransaction.make(
+            id: id, accountID: UUID(), preparedProcessID: UUID(), installedBefore: running,
+            candidate: candidate, signedIPARelativePath: "Apps/Seal/Signed.ipa"
+        )
+        transaction.phase = .awaitingReplacementConfirmation
+        #expect(SelfReplacementPolicy.reconcile(
+            transaction: transaction, running: replaced, currentProcessID: UUID(),
+            preparedProcessID: transaction.preparedProcessID
+        ) == .settle)
+        let reloaded = try JSONDecoder().decode(AccountSecret.self, from: #require(store.destination))
+        #expect(state(replaced, secret: reloaded) == .selfManaged)
+        #expect(reloaded.p12(for: "A") == nil)
+        #expect(!SelfSigningBootstrapPolicy.requiresFullResign(
+            isSeal: true, signerSerialNumber: "B", signerHasLocalPrivateKey: reloaded.p12(for: "B") == Data([1])
+        ))
+    }
+
+    @Test
+    func equivalentLoginAndSerialSpellingsSurviveRefreshButConflictingAliasesDoNot() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        let source = AccountSecret(email: "User@example.invalid", accountIdentifier: "test", dsid: "0",
+                                   authToken: "old", password: nil, certificateP12BySerial: ["00ab": Data([4])],
+                                   certificateMachineIdentifierBySerial: ["00ab": "machine"])
+        #expect(source.p12(for: "AB") == Data([4]))
+        #expect(source.machineIdentifier(for: "AB") == "machine")
+        var removed = source
+        removed.removeStoredCertificateMaterial(serialNumber: "AB")
+        #expect(removed.p12(for: "00ab") == nil)
+        #expect(removed.machineIdentifier(for: "00ab") == nil)
+        store.original = try JSONEncoder().encode(source)
+        var newer = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                  authToken: "refreshed", password: "fixture")
+        newer.storeCertificateMaterial(p12: Data([4]), serialNumber: "AB", machineIdentifier: "machine")
+        let saved = try JSONEncoder().encode(newer)
+        store.destination = saved
+        try store.run()
+        #expect(store.destination == saved)
+        newer.certificateP12BySerial["0ab"] = Data([7])
+        store.destination = try JSONEncoder().encode(newer)
+        #expect(throws: SelfAccessMismatch.keychain(.certificateHistory)) { try store.run() }
+    }
+
+    @Test
+    func repeatedPreflightKeepsRefreshedSessionAndReusedCertificate() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        var source = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                   authToken: "first", password: "fixture")
+        source.storeCertificateMaterial(p12: Data([1]), serialNumber: "01", machineIdentifier: "old")
+        source.storeCertificateMaterial(p12: Data([2]), serialNumber: "0B", machineIdentifier: "second")
+        store.original = try JSONEncoder().encode(source)
+        try store.run()
+        let session = source.withNewSession(dsid: source.dsid, authToken: "next", usesCompatibleMacIdentity: true)
+        let switched = try #require(source.activated(for: "1", machineIdentifier: nil))
+        let both = try #require(session.activated(for: "1", machineIdentifier: nil))
+        for newer in [session, switched, both] {
+            let saved = try JSONEncoder().encode(newer)
+            store.destination = saved
+            try store.run()
+            try store.run()
+            #expect(store.destination == saved)
+        }
+        var changedKey = both
+        changedKey.storeCertificateMaterial(p12: Data([7]), serialNumber: "001", machineIdentifier: "old")
+        var changedMachine = both
+        changedMachine.storeCertificateMaterial(p12: Data([1]), serialNumber: "1", machineIdentifier: "different")
+        var dropped = both
+        dropped.removeStoredCertificateMaterial(serialNumber: "B")
+        var inconsistent = both
+        inconsistent.certificateP12BySerial["1"] = Data([9])
+        for conflict in [changedKey, changedMachine, dropped, inconsistent] {
+            let saved = try JSONEncoder().encode(conflict)
+            store.destination = saved
+            #expect(throws: SelfAccessMismatch.keychain(.certificateHistory)) { try store.run() }
+            #expect(store.destination == saved)
+        }
+    }
+
+    @Test
+    func requiresArchivingLegacyCurrentKeyWhenChangingCertificates() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        let source = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                   authToken: "fixture", password: nil, certificateP12: Data([4]),
+                                   certificateSerialNumber: "0a", certificateMachineIdentifier: "old",
+                                   certificateP12BySerial: ["2": Data([5])])
+        store.original = try JSONEncoder().encode(source)
+        let activated = try #require(source.activated(for: "2", machineIdentifier: nil))
+        #expect(activated.p12(for: "A") == Data([4]))
+        #expect(activated.machineIdentifier(for: "A") == "old")
+        store.destination = try JSONEncoder().encode(activated)
+        try store.run()
+        var lost = activated
+        lost.removeStoredCertificateMaterial(serialNumber: "A")
+        store.destination = try JSONEncoder().encode(lost)
+        #expect(throws: SelfAccessMismatch.keychain(.certificateHistory)) { try store.run() }
+        var inconsistent = source
+        inconsistent.certificateP12BySerial["A"] = Data([8])
+        #expect(inconsistent.activated(for: "2", machineIdentifier: nil) == nil)
+        var saved = source
+        saved.storeCertificateMaterial(p12: Data([5]), serialNumber: "02", machineIdentifier: "new")
+        store.destination = try JSONEncoder().encode(saved)
+        try store.run()
+        #expect(saved.p12(for: "A") == Data([4]))
+        #expect(saved.machineIdentifier(for: "A") == "old")
+        saved.certificateMachineIdentifierBySerial.removeValue(forKey: "A")
+        store.destination = try JSONEncoder().encode(saved)
+        #expect(throws: SelfAccessMismatch.keychain(.certificateHistory)) { try store.run() }
+    }
+
+    @Test
+    func rejectsIdentityChangesLostLoginAndUnknownAccountData() throws {
+        let store = Store()
+        store.rows = [store.row(store.template)]
+        let source = AccountSecret(email: "user@example.invalid", accountIdentifier: "test", dsid: "0",
+                                   authToken: "first", password: "fixture")
+        store.original = try JSONEncoder().encode(source)
+        let original = try #require(JSONSerialization.jsonObject(with: store.original) as? [String: Any])
+        let cases: [(String, String?, SelfAccessMismatch.KeychainStep)] = [
+            ("email", "other@example.invalid", .accountIdentity), ("dsid", "1", .accountIdentity),
+            ("accountIdentifier", "other", .accountIdentity), ("password", nil, .accountSession),
+            ("password", "different", .accountSession), ("authToken", " ", .accountSession),
+            ("futureField", "other", .accountFormat), ("dsid", nil, .accountFormat)
+        ]
+        for (key, value, step) in cases {
+            var changed = original
+            changed["authToken"] = "refreshed"
+            changed[key] = value
+            let saved = try JSONSerialization.data(withJSONObject: changed)
+            store.destination = saved
+            #expect(throws: SelfAccessMismatch.keychain(step)) { try store.run() }
+            #expect(store.destination == saved)
+        }
+    }
+
+    @Test
+    func conflictsOnlyExposeCategoriesAndKeepManualRecovery() {
+        let categories: [SelfAccessMismatch.KeychainStep] = [
+            .accountFormat, .accountIdentity, .accountSession, .certificateHistory, .provisioningState,
+            .vaultKey, .importedCertificate, .recoveryMaterial, .sourceCredential, .conflict
+        ]
+        for step in categories {
+            let mismatch = SelfAccessMismatch.keychain(step)
+            #expect(mismatch.diagnostic == "本机凭据核验失败（\(step.rawValue)）")
+            #expect(mismatch.failure.code == "SEAL-SELF-132")
+            #expect(mismatch.failure.recovery.contains("请勿卸载"))
+            #expect(mismatch.failure.retryDisposition == .manual)
         }
     }
 
@@ -439,7 +657,7 @@ struct SelfUpdateKeychainTests {
         account.certificateP12BySerial["01"] = Data([5])
         let newer = try encoder.encode(account)
         store.destination = newer
-        #expect(throws: SelfAccessMismatch.keychain(.conflict)) { try store.run() }
+        #expect(throws: SelfAccessMismatch.keychain(.certificateHistory)) { try store.run() }
         #expect(store.destination == newer)
     }
 }

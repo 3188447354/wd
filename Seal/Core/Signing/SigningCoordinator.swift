@@ -1737,7 +1737,7 @@ actor SigningCoordinator {
                 try? await logStore?.append(
                     category: .renewal,
                     level: .info,
-                    message: "首次本机接管：当前 Seal 签名者没有本机私钥，本次完整重签以生成本机证书。"
+                    message: "首次本机接管：本机未保存原安装包的签名私钥，本次将完整重签 Seal。"
                 )
             }
             // The channel was verified above; injection still handles connection

@@ -1952,6 +1952,20 @@ actor ApplePortalSigningService {
         persistSigningMaterial: @escaping @Sendable (AccountSecret, String) async throws -> Void,
         persistRevokedSigningMaterial: @escaping @Sendable (AccountSecret, [String]) async throws -> Void
     ) async throws -> SigningIdentity {
+        // 选中的证书与实际传给签名器的 P12 必须属于同一身份。切换失败不能退回旧私钥。
+        func reuse(_ certificate: ALTCertificate, serial: String) throws -> SigningIdentity {
+            guard let activated = secret.activated(for: serial, machineIdentifier: certificate.machineIdentifier) else {
+                throw ImportFailure(
+                    title: "请保留当前签名证书",
+                    reason: "暂时无法核对本机保存的证书和私钥。",
+                    recovery: "请导出诊断日志联系作者，请勿撤销证书。",
+                    code: "SEAL-CERT-242",
+                    retryDisposition: .manual
+                )
+            }
+            return SigningIdentity(certificate: certificate, secret: activated)
+        }
+
         // 快速路径：本地证书可读时先做"本地 + 可选校验"——能拉到 Apple 证书列表就比对，
         // 证书仍有效才复用本地证书；拉不到（大陆 IP 时限流很慢）则退回本地证书保持提速。
         // 否则本地证书已失效，落回慢速路径重新申请，避免旧证书配新描述文件触发 Rork 报
@@ -2005,22 +2019,10 @@ actor ApplePortalSigningService {
             switch decision {
             case .reuseFromActiveList:
                 await diagnostic("证书决策：复用 Apple 生效列表中的本机证书 …\(SigningCertificateSelectionPolicy.normalizedSerialNumber(serial).suffix(8))，剩余有效期已通过完整 7 天校验")
-                return SigningIdentity(
-                    certificate: local,
-                    secret: secret.activated(
-                        for: serial,
-                        machineIdentifier: local.machineIdentifier
-                    ) ?? secret
-                )
+                return try reuse(local, serial: serial)
             case .reuseLocalWithoutList:
                 await diagnostic("证书决策：Apple 证书列表暂不可用，复用本机证书 …\(SigningCertificateSelectionPolicy.normalizedSerialNumber(serial).suffix(8))；本地有效期已通过完整 7 天校验")
-                return SigningIdentity(
-                    certificate: local,
-                    secret: secret.activated(
-                        for: serial,
-                        machineIdentifier: local.machineIdentifier
-                    ) ?? secret
-                )
+                return try reuse(local, serial: serial)
             case .fallThroughToSlowPath:
                 break
             }
@@ -2056,13 +2058,7 @@ actor ApplePortalSigningService {
            let local = SigningCertificateMaterialPolicy.availableCertificate(secret: secret, serialNumber: selectedCertificateSerialNumber),
            Self.certificateReusable(local) {
             local.machineIdentifier = remote.machineIdentifier
-            return SigningIdentity(
-                certificate: local,
-                secret: secret.activated(
-                    for: selectedCertificateSerialNumber,
-                    machineIdentifier: remote.machineIdentifier
-                ) ?? secret
-            )
+            return try reuse(local, serial: selectedCertificateSerialNumber)
         }
 
         if let serial = secret.certificateSerialNumber,
@@ -2072,13 +2068,7 @@ actor ApplePortalSigningService {
            let local = SigningCertificateMaterialPolicy.availableCertificate(secret: secret, serialNumber: serial),
            Self.certificateReusable(local) {
             local.machineIdentifier = remote.machineIdentifier
-            return SigningIdentity(
-                certificate: local,
-                secret: secret.activated(
-                    for: serial,
-                    machineIdentifier: remote.machineIdentifier
-                ) ?? secret
-            )
+            return try reuse(local, serial: serial)
         }
 
         // 根治「创建新证书覆盖旧 P12」的问题：新版本会按 serial 保留每一张
@@ -2088,13 +2078,7 @@ actor ApplePortalSigningService {
             guard let local = SigningCertificateMaterialPolicy.availableCertificate(secret: secret, serialNumber: remote.serialNumber),
                   Self.certificateReusable(local) else { continue }
             local.machineIdentifier = remote.machineIdentifier
-            return SigningIdentity(
-                certificate: local,
-                secret: secret.activated(
-                    for: remote.serialNumber,
-                    machineIdentifier: remote.machineIdentifier
-                ) ?? secret
-            )
+            return try reuse(local, serial: remote.serialNumber)
         }
 
         // 运行包证书只用于安排轮换顺序：当前 Seal 的证书最后撤销，尽量缩短失效窗口。

@@ -1160,6 +1160,9 @@ final class AppsViewModel: ObservableObject {
                         self.pendingWiFiVerification = true
                     }
                 }
+                if routeChanged && onWiFi {
+                    await self.retryConfirmedProfileCleanupIfReady()
+                }
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.mjorb.seal.device-channel-path"))
@@ -1277,17 +1280,33 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
-    /// 加载应用列表。**只读**：不写 DB、不动文件。
-    ///
-    /// 记录恢复 / Seal 自注册 / 孤儿文件清理曾经挂在这里，会让「看列表」这种纯读取动作
-    /// 顺手改数据，并与用户正在进行的签名 / 安装交错。它们现在归 `runMaintenanceIfIdle()`，
-    /// 由启动流程在空闲时单独执行。
+    private var firstListLoad: Task<Void, Never>?
+
+    /// 首屏的多个入口共用一次本机对账和读取。写入后的强制刷新仍需再读，避免丢掉新记录。
     func load(force: Bool = false, settleOTAOnLoad: Bool = false) async {
-        guard force || hasLoaded == false, let appStore else { return }
+        guard force || !hasLoaded else { return }
+        if hasLoaded {
+            await readAppList(settleOTAOnLoad: settleOTAOnLoad)
+            return
+        }
+        if let firstListLoad {
+            await firstListLoad.value
+            guard force || settleOTAOnLoad else { return }
+            await readAppList(settleOTAOnLoad: settleOTAOnLoad)
+            return
+        }
+        let task = Task {
+            await self.readAppList(settleOTAOnLoad: settleOTAOnLoad)
+            self.firstListLoad = nil
+        }
+        firstListLoad = task
+        await task.value
+    }
+
+    private func readAppList(settleOTAOnLoad: Bool) async {
+        guard let appStore else { return }
         let beforeSync = ProcessInfo.processInfo.systemUptime
-        await synchronizeBeforeFirstSnapshot()
         let isInitialListLoad = hasLoaded == false
-        let loadStartedAt = ProcessInfo.processInfo.systemUptime
         if isInitialListLoad {
             appListLoadState = .loading
             if let logStore {
@@ -1295,11 +1314,13 @@ final class AppsViewModel: ObservableObject {
                     try? await logStore.append(
                         category: .system,
                         level: .info,
-                        message: "应用列表首屏读取开始：先读取 Seal 本机保存的应用记录"
+                        message: "应用列表首屏读取开始：核对当前 Seal 并读取本机记录"
                     )
                 }
             }
         }
+        await synchronizeBeforeFirstSnapshot()
+        let loadStartedAt = ProcessInfo.processInfo.systemUptime
         loadGeneration &+= 1
         let generation = loadGeneration
 
@@ -1437,6 +1458,10 @@ final class AppsViewModel: ObservableObject {
     /// 自替换后的通知不能走渐进式 `load()`：记录先发布、钥匙串派生状态后发布时，
     /// 用户可在两者之间打开抽屉并看到过期的“需重新签名”。
     func reloadSelfRecordSnapshot() async {
+        if !hasLoaded {
+            await load()
+            guard hasLoaded else { return }
+        }
         await synchronizeBeforeFirstSnapshot()
         guard let appStore else { return }
         loadGeneration += 1
@@ -1654,11 +1679,29 @@ final class AppsViewModel: ObservableObject {
         return isApplicationForeground && !hasActiveBackgroundKeepAliveWork && !isLaunchingRenewalShortcut
     }
 
+    private var canCleanDeviceProfiles: Bool {
+        hasLoaded && signingChannelStatus == .ready && isApplicationForeground &&
+            !hasActiveBackgroundKeepAliveWork && !isLaunchingRenewalShortcut &&
+            installedAppRefreshInProgressCount == 0
+    }
+
+    @discardableResult
+    func retryConfirmedProfileCleanupIfReady() async -> ProfileCleanupSummary? {
+        guard hasLoaded, let maintenanceJob else { return nil }
+        if let channelPrewarmTask { _ = await channelPrewarmTask.value }
+        guard canCleanDeviceProfiles, await permitsAutomaticDeviceMaintenance() else { return nil }
+        return await maintenanceJob.cleanConfirmedProfilesIfIdle { [weak self] in
+            self?.canCleanDeviceProfiles == true
+        }
+    }
+
     func runDeferredMaintenanceIfIdle() async {
         guard let maintenanceJob else { return }
+        let cleanup = await retryConfirmedProfileCleanupIfReady()
         // A profile dump is also device work. Keep local housekeeping independent
         // of a cellular switch, including when the app returns from Shortcuts.
-        guard await permitsAutomaticDeviceMaintenance() else {
+        guard canCleanDeviceProfiles, await permitsAutomaticDeviceMaintenance(),
+              cleanup == nil || cleanup?.stage == "done" || cleanup?.stage == "skipped-identity-changed" else {
             _ = await maintenanceJob.sweepLocalStorageIfIdle()
             return
         }

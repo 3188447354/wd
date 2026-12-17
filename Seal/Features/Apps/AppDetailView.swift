@@ -184,7 +184,10 @@ struct AppDetailView: View {
                     Divider()
                     serialDetailRow("证书序列号", certificateName(app))
                     if let note = AppSigningPresentationHelpers.localCertificateNote(
-                        for: viewModel.localCertificateAvailability(for: app)
+                        for: viewModel.localCertificateAvailability(for: app),
+                        isRunningSeal: SelfAppRecordSelection.matchesSealBundleIdentifier(
+                            Bundle.main.bundleIdentifier ?? "", record: app
+                        )
                     ) {
                         Divider()
                         signingNoteRow(note)

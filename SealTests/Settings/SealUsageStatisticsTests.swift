@@ -38,6 +38,7 @@ struct SealUsageStatisticsTests {
     }
 
     @Test func privacyDetailsExplainTheReportBeforeAndAfterConsent() {
+        #expect(SealUsageConsent.title == "共享分析")
         let notice = SealUsageConsent.details
         for field in ["使用日期", "Seal 版本", "iOS 主版本", "签名方式", "安装标识", "180 天", SealUsageConsent.title] {
             #expect(notice.contains(field))

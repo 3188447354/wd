@@ -95,18 +95,18 @@ struct AppsRootView: View {
 
             let isInitialLoad = !hasStartedInitialAppLoad
             hasStartedInitialAppLoad = true
-            // Reconcile the running Seal before publishing its stored predecessor.
-            await viewModel.syncSelfRecordOnLaunch(postNotification: false)
+            // Cold loads reconcile inside load(), including callers that beat this task.
+            if !isInitialLoad { await viewModel.syncSelfRecordOnLaunch(postNotification: false) }
             guard !Task.isCancelled else { return }
-            await viewModel.load(force: true)
+            await viewModel.load(force: !isInitialLoad)
             openSigningWidgetApp()
             guard !Task.isCancelled else { return }
             viewModel.scheduleAutomaticStorageCleanup()
 
             // The local list is already visible. Reconcile startup state once,
-            // then publish a fresh snapshot if recovery or self-registration changed it.
+            // then publish a fresh snapshot only when recovery changed it.
             let restoredApps = await viewModel.runEssentialMaintenanceIfIdle()
-            if isInitialLoad || restoredApps {
+            if restoredApps {
                 await viewModel.reloadSelfRecordSnapshot()
             }
             openSigningWidgetApp()
@@ -114,9 +114,9 @@ struct AppsRootView: View {
             await settingsViewModel.load()
             // ── 非关键路径（后台，不阻塞首屏）──
             Task {
-                await viewModel.runDeferredMaintenanceIfIdle()
                 await viewModel.refreshInstalledApps(userInitiated: false)
                 viewModel.resumeInterruptedInstallations()
+                await viewModel.runDeferredMaintenanceIfIdle()
             }
         }
         .onChange(of: isActiveTab ? firstRunFocus?.step : nil, initial: true) { _, step in
@@ -136,7 +136,7 @@ struct AppsRootView: View {
             guard phase == .active else { return }
             _ = consumeDeferredInstalledIPAImport()
             requestSettledBackgroundBatchResultPresentation()
-            guard hasStartedInitialAppLoad else { return }
+            guard hasStartedInitialAppLoad, viewModel.appListLoadState != .loading else { return }
             viewModel.recheckLocalOTAInstallations()
             viewModel.scheduleAutomaticStorageCleanup()
             Task {
@@ -151,6 +151,7 @@ struct AppsRootView: View {
                 if mode == .unsigned {
                     await viewModel.refreshUnsignedApps()
                 }
+                await viewModel.retryConfirmedProfileCleanupIfReady()
             }
         }
     }

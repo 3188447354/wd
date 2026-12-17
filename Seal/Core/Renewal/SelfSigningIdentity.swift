@@ -101,6 +101,25 @@ enum SelfAccessMismatch: Error, Equatable, Sendable {
         case add = "写入新组"
         case verify = "回读新组"
         case conflict = "同名凭据不一致"
+        case accountFormat = "账号凭据格式无法确认"
+        case accountIdentity = "账号身份不一致"
+        case accountSession = "登录凭据不一致"
+        case certificateHistory = "证书私钥或历史记录不一致"
+        case provisioningState = "Anisette 注册信息不一致"
+        case vaultKey = "凭据库密钥不一致"
+        case importedCertificate = "导入证书材料不一致"
+        case recoveryMaterial = "安装恢复材料不一致"
+        case sourceCredential = "软件源凭据不一致"
+
+        var requiresDiagnostics: Bool {
+            switch self {
+            case .conflict, .accountFormat, .accountIdentity, .accountSession, .certificateHistory,
+                 .provisioningState, .vaultKey, .importedCertificate, .recoveryMaterial, .sourceCredential,
+                 .missingAccount, .missingProtection, .protectedItem, .destinationProtectionChanged:
+                true
+            default: false
+            }
+        }
     }
 
     var diagnostic: String {
@@ -125,8 +144,7 @@ enum SelfAccessMismatch: Error, Equatable, Sendable {
             return ImportFailure(
                 title: "请保留当前 Seal",
                 reason: "暂时无法确认更新后能否继续使用本机凭据。",
-                recovery: step == .conflict || step == .missingAccount || step == .missingProtection
-                    || step == .protectedItem || step == .destinationProtectionChanged
+                recovery: step.requiresDiagnostics
                     ? "请导出诊断日志联系作者，请勿卸载 Seal。"
                     : "请重新打开 Seal 后重试。若仍失败，请导出诊断日志联系作者。",
                 code: "SEAL-SELF-132",
@@ -417,7 +435,7 @@ enum SelfManagementState: String, Codable, Sendable {
     case recoveryRequired
 }
 
-/// 首次接管时，Seal 必须完整重签一次，才能把当前签名证书的私钥保存到本机。
+/// 首次接管时，Seal 用本机持有私钥的证书完整重签一次，不需要外部工具的原私钥。
 /// 之后运行身份与本机私钥匹配，普通 profile-only 续签继续可用。
 enum SelfSigningBootstrapPolicy {
     static func matchesPreparedSigner(current: String, prepared: String) -> Bool {

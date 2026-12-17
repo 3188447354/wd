@@ -74,8 +74,6 @@ actor SelfAppRegistrar {
         if try await reconcileSelfReplacement(
             existing: existing,
             accounts: accounts,
-            // 传全部记录（不只是 Seal 那条）：结算清理的保留集合只有 Seal 自己一个条目，
-            // 宽松受保护集合必须由**全部**记录算出来，否则其它 App 的扩展会被当孤儿删掉。
             allRecords: records
         ) {
             records = try await appStore.fetchAll()
@@ -495,6 +493,11 @@ actor SelfAppRegistrar {
             // A confirmed runtime identity is not a completed user operation until its
             // durable AppStore row has also been committed.
             await settlePendingBatchSealResult(to: .completed)
+            // 先持久化本轮确认与清理意图，再发布成功。首屏不在这里访问设备。
+            try await selfReplacement.confirmInstalled(
+                transactionID: settled.transactionID,
+                cleanupRequestedAt: profileCleaner == nil ? nil : settled.installedIdentityReadAt
+            )
             if let main = settled.installedIdentity.mainTarget {
                 let expiry = SealLogTextFormatter.diagnosticTimestamp(main.profileExpirationDate)
                 let measuredDuration: TimeInterval?
@@ -524,33 +527,62 @@ actor SelfAppRegistrar {
                     operationSummary: summary
                 )
             }
-            // 先推进记录，再精准清理：清理发生时记录必须已指向候选身份，
-            // 清理失败只进事务审计，不回滚已确认的安装身份。
-            //
-            // `protectedBundleIDs` 是这条路径**唯一**能保护其它 App 扩展的东西 ——
-            // 它的保留集合只有 Seal 自己一个条目，别的 ID 全是候选，而扩展的设备端核验
-            // 恒为「没装」⇒ 不保护就会被删。见 `ProfileCleanupRequest` 的说明。
-            let request = ProfileCleanupRequest(
-                transactionID: settled.transactionID,
-                bundleIdentifier: settled.mainBundleIdentifier,
-                keepingProfileUUID: settled.mainProfileUUID,
-                installedIdentityReadAt: settled.installedIdentityReadAt,
-                protectedBundleIDs: ProfileReclaimPolicy.protectedBundleIDs(records: allRecords)
+            return true
+        }
+    }
+
+    private var cleaningProfiles = false
+
+    /// 只由首屏后的空闲维护调用。未完成的清理保存在已确认事务内，不占用下次安装。
+    func cleanConfirmedProfilesIfNeeded(
+        canStart: @MainActor @Sendable () -> Bool
+    ) async -> ProfileCleanupSummary? {
+        guard !cleaningProfiles, registrationTask == nil, let selfReplacement, let profileCleaner else { return nil }
+        cleaningProfiles = true
+        defer { cleaningProfiles = false }
+        do {
+            guard let transaction = try await selfReplacement.pendingProfileCleanup(),
+                  let readAt = transaction.profileCleanupRequestedAt,
+                  let main = transaction.candidate.targets.first(where: { $0.kind == .mainApp }) else { return nil }
+            let allRecords = try await appStore.fetchAll()
+            // 仅更新描述文件时，运行包的 UUID 仍可能是旧的。记录、真实签名与确认结果必须全部一致。
+            let installed = SelfAppRecordSelection.preferredExistingSealRecord(
+                in: allRecords, currentBundleIdentifier: main.bundleIdentifier
             )
-            let cleanup = await profileCleaner?.removeStaleProfiles(request)
-                ?? ProfileCleanupSummary(stage: "skipped-no-cleaner")
-            // 自替换结算清理是**唯一**会回收 Seal 自己那份堆积的路径 —— Seal 的自更新
-            // 不走 `installSignedIPA`，所以「安装后旧描述文件清理」那条根本轮不到它。
-            // 而它原先只把摘要写进事务审计、**不写日志**：真机上 Seal 堆了 16 份旧 profile，
-            // 日志里却完全查不出这条清理到底跑没跑、是不是被判成了身份已变化。
-            // 事务审计只在 App 内部可读，排障时拿到的只有日志 —— 所以必须同时落日志。
+            guard let identity = metadata.installedIdentity, identity.isComplete,
+                  let installed, installed.belongsInInstalledList else { return nil }
+            let cleanup: ProfileCleanupSummary
+            if !transaction.candidate.matches(identity)
+                || installed.provisioningProfileUUID?.caseInsensitiveCompare(main.profileUUID) != .orderedSame {
+                cleanup = ProfileCleanupSummary(stage: "skipped-identity-changed")
+            } else {
+                guard installed.pendingSignedSnapshot == nil, registrationTask == nil, !Task.isCancelled,
+                      try await selfReplacement.pendingProfileCleanup()?.id == transaction.id,
+                      await canStart() else { return nil }
+                let request = ProfileCleanupRequest(
+                    transactionID: transaction.id,
+                    bundleIdentifier: main.bundleIdentifier,
+                    keepingProfileUUID: main.profileUUID,
+                    installedIdentityReadAt: readAt,
+                    protectedBundleIDs: ProfileReclaimPolicy.protectedBundleIDs(records: allRecords)
+                )
+                cleanup = await profileCleaner.removeStaleProfiles(request)
+            }
             try? await logStore?.append(
                 category: .installation,
                 message: "自替换结算清理：\(cleanup.logMessage)",
                 code: "SEAL-PROFILE-322"
             )
-            try await selfReplacement.finishCleanup(cleanup)
-            return true
+            let retry = cleanup.stage != "skipped-identity-changed" &&
+                (cleanup.stage != "done" || cleanup.removeFailed > 0 || cleanup.staleProtectionSkipped > 0)
+            try await selfReplacement.recordProfileCleanup(
+                transactionID: transaction.id, summary: cleanup.logMessage, retry: retry
+            )
+            return cleanup
+        } catch {
+            try? await logStore?.append(category: .installation, level: .warning,
+                message: "未能读写自更新清理记录，稍后再试。", code: "SEAL-PROFILE-322")
+            return nil
         }
     }
 

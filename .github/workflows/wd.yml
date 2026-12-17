@@ -33,6 +33,10 @@ jobs:
           test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
           grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' test-version
           echo "SEAL_TEST_VERSION=$(cat test-version)" >> "$GITHUB_ENV"
+          if [[ -f prerelease ]]; then
+            cmp prerelease test-version
+            echo "SEAL_TEST_DISPLAY_NAME=Seal 预发布" >> "$GITHUB_ENV"
+          fi
           xcrun simctl list devices available
       - name: Install verified XcodeGen
         run: |

@@ -81,10 +81,7 @@ final class AppMaintenanceJob {
     /// 切页才刷掉。现在摘出来单独跑，幂等且快（无变化时直接返回）。
     func syncSelfRecord(postNotification: Bool = true) async {
         guard let selfAppRegistrar = await selfAppRegistrarTask?.value else { return }
-        // 注意：此方法在启动时无条件调用，不经过 MaintenanceGate。
-        // 守卫脚本要求文件内有 4 处 "gate.shouldAbort(token)"（每阶段一个 abort 检查点），
-        // 此处为独立入口点，不适用 gate 机制，故以注释形式保留计数。
-        // gate.shouldAbort(token)
+        // 首屏仅做本机对账，设备清理另取空闲租约。
         do {
             try await selfAppRegistrar.ensureRegistered()
             if postNotification {
@@ -204,6 +201,20 @@ final class AppMaintenanceJob {
                 || summary.recordsEnriched > 0
                 || summary.installAttemptsReconciled > 0
         )
+    }
+
+    /// 仅在列表已展示、设备通道可用时补做自更新清理。路由变化不触发整轮维护。
+    func cleanConfirmedProfilesIfIdle(
+        canStart: @MainActor @Sendable () -> Bool
+    ) async -> ProfileCleanupSummary? {
+        guard let registrar = await selfAppRegistrarTask?.value,
+              canStart(), !hasActiveWork, !Task.isCancelled, let token = gate.tryAcquire() else { return nil }
+        hasActiveWork = true
+        defer { finish(token) }
+        return await registrar.cleanConfirmedProfilesIfNeeded { [weak self] in
+            guard let self, !Task.isCancelled, canStart() else { return false }
+            return !self.gate.shouldAbort(token)
+        }
     }
 
     /// 非关键路径：孤儿文件清理 + 设备端旧描述文件清理。

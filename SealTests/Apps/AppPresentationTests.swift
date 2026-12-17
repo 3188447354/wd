@@ -259,6 +259,12 @@ struct AppPresentationTests {
             AppSigningPresentationHelpers.localCertificateCompactNote(for: .missingPrivateKey)
                 == AppSigningPresentationHelpers.localCertificateRebuildNote
         )
+        #expect(
+            AppSigningPresentationHelpers.localCertificateNote(for: .missingPrivateKey, isRunningSeal: true)
+                == AppSigningPresentationHelpers.firstSealRenewalNote
+        )
+        #expect(AppSigningPresentationHelpers.localCertificateNote(for: .ready, isRunningSeal: true) == nil)
+        #expect(AppSigningPresentationHelpers.localCertificateNote(for: .undetermined, isRunningSeal: true) == nil)
         // 正常状态（本机有可复用私钥）与**读不到账号密钥**都不说话 ——
         // 后者尤其重要：把「读不到」说成「你没有证书」，会把用户送去重签一次
         // 本来不需要重签的续签。

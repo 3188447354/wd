@@ -2479,10 +2479,6 @@ final class SettingsViewModel: ObservableObject {
         return values
     }
 
-    func requestInitialPermissionsIfNeeded() async {
-        // 通知权限只在用户主动开启“到期前 24 小时提醒”时请求。
-    }
-
     func resetSigningEnvironment() async {
         try? await logStore?.append(category: .system, level: .info, message: "[SEAL-OP] 重置签名环境")
         guard let anisetteEnvironment else { return }
@@ -3882,23 +3878,32 @@ final class SettingsViewModel: ObservableObject {
         diagnosticState = .ready(deviceIdentifier: deviceIdentifier)
     }
 
-    func requestWelcomeNotifications() async {
-        guard let notificationScheduler,
-              await notificationScheduler.authorizationStatus() == .notDetermined,
-              (try? await notificationScheduler.requestAuthorization()) == true else {
+    func requestWelcomeNotifications(canPresent: () -> Bool) async -> Bool {
+        guard let notificationScheduler else { return true }
+        guard await notificationScheduler.authorizationStatus() == .notDetermined else {
             await refreshNotificationStatus()
-            return
+            return true
         }
-        await setNotificationsEnabled(true)
+        guard canPresent() else { return false }
+        if (try? await notificationScheduler.requestAuthorization()) == true {
+            await applyNotificationPreference(true, alreadyAuthorized: true)
+        } else {
+            await refreshNotificationStatus()
+        }
+        return true
     }
 
     func setNotificationsEnabled(_ enabled: Bool) async {
+        await applyNotificationPreference(enabled, alreadyAuthorized: false)
+    }
+
+    private func applyNotificationPreference(_ enabled: Bool, alreadyAuthorized: Bool) async {
         try? await logStore?.append(category: .system, level: .info, message: "[SEAL-OP] 设置通知开关: \(enabled)")
         guard let notificationScheduler,
               let notificationPreferences,
               let appStore else { return }
         do {
-            if enabled {
+            if enabled && !alreadyAuthorized {
                 let authorization = await notificationScheduler.authorizationStatus()
                 let granted = authorization == .notDetermined
                     ? try await notificationScheduler.requestAuthorization() : authorization != .denied

@@ -92,3 +92,30 @@ struct SealUsageStatisticsTests {
         #expect(await sink.calls.count == 1)
     }
 }
+
+struct SealLaunchPromptTests {
+    @Test func launchOrderAndInterruptions() {
+        func next(_ finished: Bool = false, mandatory: Bool = false, incoming: Bool = false,
+                  network: Bool = false, vpn: Bool = false, notifications: Bool = false,
+                  welcome: Bool = false, guiding: Bool = false, resume: Bool = false,
+                  integrity: Bool = false, update: Bool = false, announcement: Bool = false) -> SealLaunchPrompt? {
+            SealLaunchPrompt.next(mandatory: mandatory, incoming: incoming, finished: finished,
+                                  network: network, vpn: vpn, notifications: notifications,
+                                  welcome: welcome, guiding: guiding, resume: resume,
+                                  integrity: integrity, update: update, announcement: announcement)
+        }
+        #expect(next(mandatory: true, incoming: true, network: true) == .update)
+        #expect(next(incoming: true, vpn: true) == nil)
+        #expect(next(network: true, vpn: true, notifications: true) == .network)
+        #expect(next(vpn: true, notifications: true) == .vpn)
+        #expect(next(notifications: true, welcome: true) == .notifications)
+        #expect(next() == .finish)
+        #expect(next(true, welcome: true, integrity: true) == .welcome)
+        #expect(next(true, guiding: true, resume: true, update: true) == .guide)
+        #expect(next(true, guiding: true, announcement: true) == nil)
+        #expect(next(true, integrity: true, update: true) == .integrity)
+        #expect(next(true, update: true, announcement: true) == .update)
+        #expect(next(true, announcement: true) == .announcement)
+        #expect(next(true) == nil)
+    }
+}

@@ -385,17 +385,15 @@ final class SealPacketTunnelController: ObservableObject {
         UserDefaults.standard.set(allowed, forKey: SealVPNRoutePolicy.builtInVPNPreferenceKey)
     }
 
-    func skipSetup() { allowAutomaticUse(false) }
-
     func setAutomaticUse(_ allowed: Bool) {
         guard isConfigured, !isBusy, !isEnabled else { return }
         connectionMessage = nil
         allowAutomaticUse(allowed)
     }
 
-    /// Only explicit UI actions are allowed to create or repair a system VPN profile.
+    /// Only save the profile here. The system asks for consent; connecting remains on demand.
     func configureForAutomaticUse() async {
-        guard SealVPNRoutePolicy.supportsBuiltInTunnel, !isBusy else { return }
+        guard managerWasLoaded, shouldOfferSetup, !isBusy, !deviceBusy else { return }
         changingConfiguration = true
         defer { changingConfiguration = false }
         do {

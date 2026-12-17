@@ -51,6 +51,51 @@ struct SigningGuideCatalogTests {
     }
 
     @Test
+    func shortcutSetupStaysInShortcutsAfterAdding() {
+        let steps = SigningGuideCatalog.shortcut.steps
+        #expect(steps.first?.contains(SigningGuideCatalog.addShortcutTitle) == true)
+        #expect(steps.first?.contains("分享菜单") == true)
+        #expect(steps.contains { $0.contains("所有快捷指令") && $0.contains("卡片上的「…」") })
+        #expect(steps.contains { $0.contains("连接") && $0.contains("断开") && $0.contains("同一个回环 VPN") })
+        #expect(steps.last?.contains("允许访问「设置」") == true)
+        #expect(!steps.contains { $0.contains("回到本页") || $0.contains("编辑指令") })
+    }
+
+    @Test
+    func certificateInstructionsDistinguishDeveloperKeysFromPaidBackups() throws {
+        let groups = SigningGuideCatalog.groups(phonePairing: true, builtInTunnel: false)
+        let certificates = try #require(groups.first { $0.title == "签名证书" })
+        let index = SigningGuideSearchIndex(groups)
+        for (query, action, file) in [
+            ("导出开发证书", "导出证书", "P12"), ("导入开发证书", "导入开发证书", "P12"),
+            ("导入付费证书", "选择证书 ZIP", "描述文件"), ("导出付费证书", "备份证书与描述文件", "ZIP")
+        ] {
+            let result = try #require(index.results(for: query).first?.articles.first)
+            #expect(certificates.articles.contains { $0.id == result.id })
+            let steps = result.steps.joined()
+            #expect(steps.contains(action) && steps.contains(file), "query \(query)")
+            if file == "P12" {
+                #expect(steps.contains("序列号") && steps.contains("本机私钥"))
+            }
+        }
+    }
+
+    @Test
+    func storeCopyInstructionsKeepEmojiSpecificToPaidSigning() throws {
+        let groups = SigningGuideCatalog.groups(phonePairing: false, builtInTunnel: true)
+        let index = SigningGuideSearchIndex(groups)
+        let article = try #require(groups.flatMap(\.articles).first { $0.title == "应用多开" })
+        for query in ["商店版", "表情包", "emoji", "biaoqingbao"] {
+            #expect(index.results(for: query).first?.articles.first?.id == article.id)
+        }
+        let steps = article.steps.joined()
+        #expect(steps.contains("Apple ID 签名不能加表情") && steps.contains(".copy"))
+        #expect(steps.contains("付费证书签名可以加表情") && steps.contains("App Store"))
+        #expect(steps.contains("com.example.app🎉") && steps.contains("签名并安装"))
+        #expect(article.answers.contains { $0.text.contains(".copy2") && $0.text.contains("描述文件") })
+    }
+
+    @Test
     func findsDownloadCenterByNameAndCommonActions() throws {
         let groups = SigningGuideCatalog.groups(phonePairing: true, builtInTunnel: false)
         let index = SigningGuideSearchIndex(groups)
@@ -103,7 +148,7 @@ struct SigningGuideCatalogTests {
         #expect(first("tjzdxqkjzl") == "添加快捷指令")
         #expect(first("xndw") == "虚拟定位")
         #expect(first("daoru IPA") == "导入 IPA")
-        #expect(first("drqmzs") == "导入签名证书")
+        #expect(first("drqmzs") == "导入付费证书")
         #expect(first("meitian zidong xuqian") == "每天自动续签")
         #expect(first("lianjiehuihuanvpn") == "连接回环 VPN")
         #expect(first("yingyongduokai") == "应用多开")

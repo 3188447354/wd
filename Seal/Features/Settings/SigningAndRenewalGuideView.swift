@@ -43,7 +43,7 @@ enum SealFirstRunStep: String, CaseIterable {
         case .install:
             "在「待安装」中点击高亮的应用，在签名面板底部点「签名并安装」，等待安装完成。"
         case .guide:
-            "添加指令后，在两处选好回环 VPN，再手动运行一次。"
+            "添加后，在「快捷指令」App 里选好回环 VPN，再手动运行一次。"
         }
     }
 }
@@ -178,15 +178,19 @@ struct SigningGuideGroup: Identifiable, Sendable {
 }
 
 enum SigningGuideCatalog {
+    static let addShortcutTitle = "添加快捷指令续签"
+    private static let editShortcut = "打开「快捷指令」App，在「所有快捷指令」里点「Seal 自动续签」卡片上的「…」。"
+
     static let shortcut = SigningGuideArticle("添加快捷指令", [
-        "点「添加自动续签快捷指令」，选择「快捷指令」，确认添加「Seal 自动续签」。",
-        "已有旧版时选「替换」。如果名称末尾多了数字，请将新版改名为「Seal 自动续签」。",
-        "回到本页，点「编辑指令」，在「连接」和「断开」两处选同一个回环 VPN。",
-        "解锁手机，运行一次，按提示允许访问「设置」。"
+        "点「\(addShortcutTitle)」，在分享菜单选「快捷指令」，确认添加。已有旧版时选「替换」。",
+        editShortcut,
+        "在「连接」和「断开」两处选同一个回环 VPN，保存修改。",
+        "点「Seal 自动续签」卡片运行一次，按提示允许访问「设置」。"
     ], answers: [
+        .init("指令名末尾多了数字？", "只保留一份新版，名称改为「Seal 自动续签」。"),
         .init("签名或续签后想保留 VPN？", "关掉指令顶部的「签名或续签成功后自动断开 VPN」。默认开启，确认安装成功或全部续签成功后才会断开。"),
         .init("只有蜂窝网络？", "指令会暂时关闭蜂窝数据。中途停止后，记得检查蜂窝数据是否已恢复。")
-    ], keywords: "捷径 自动断开VPN 回环工具", addsShortcut: true)
+    ], keywords: "添加自动续签快捷指令 编辑快捷指令 捷径 自动断开VPN 回环工具", addsShortcut: true)
 
     static let loopbackConfigurations = [
         SigningGuideArticle.LoopbackConfiguration(
@@ -259,19 +263,40 @@ enum SigningGuideCatalog {
                     .init("iOS 27 以下，没有电脑或配对文件怎么办？", "用付费证书签名，按上面的步骤操作即可。"),
                     .init("设备页已经有 UDID？", "长按即可复制。证书限制设备时，请确认描述文件已包含本机 UDID。"),
                     .init("绑定后还要配对吗？", "用付费证书常规安装无需配对。用 Apple ID 签名或续签，仍需配对。")
-                ], keywords: "绑定设备 免配对 证书签名 UDID 没电脑 没配对文件 低版本"),
-                .init("共用 Apple ID 开发证书", [
-                    "在原 Seal 打开「我的」→「签名证书」→「Apple ID」，点证书右侧「···」→「导出证书」，设置密码并保存。",
-                    "在另一份 Seal 登录同一 Apple ID，打开「签名证书」→「Apple ID」，找到对应证书，点「导入证书」。",
-                    "选择 P12，输入导出密码，点「导入」。看到「本机私钥 已保存」就可以签名。"
+                ], keywords: "绑定设备 免配对 证书签名 UDID 没电脑 没配对文件 低版本")
+            ]),
+            .init("签名证书", [
+                .init("导出 Apple ID 开发证书", [
+                    "在原 Seal 打开「我的」→「签名证书」→「Apple ID」，选好账号。",
+                    "找到要共用的证书，记下序列号。确认「本机私钥」显示「已保存」。",
+                    "点证书右侧「…」→「导出证书」。默认密码是 1，建议改成自己的密码。",
+                    "点「导出」，把 P12 文件存到「文件」App。"
                 ], answers: [
-                    .init("会自动同步吗？", "仅导入这一次。换证后需重新导入。撤销共用证书会影响两份 Seal，请妥善保管 P12 和密码。")
-                ], keywords: "导入私钥 开发证书 P12 复用 名额已满"),
-                .init("导入签名证书", [
+                    .init("另一份 Seal 怎么用？", "按「导入 Apple ID 开发证书」操作。P12 包含签名私钥，请勿把文件或密码发给他人。")
+                ], keywords: "共用 Apple ID 开发证书 导出证书 导出开发证书 导出私钥 P12"),
+                .init("导入 Apple ID 开发证书", [
+                    "在另一份 Seal 添加同一个 Apple ID，打开「我的」→「签名证书」→「Apple ID」。",
+                    "选好账号，确认团队 ID 一致。点开序列号相同的证书，点「导入开发证书」。",
+                    "点「P12 证书」，选择原 Seal 导出的文件，输入导出密码，点「导入」。",
+                    "确认「本机私钥」显示「已保存」。"
+                ], answers: [
+                    .init("没有导入按钮？", "私钥已保存时无需再导入。证书已撤销或剩余有效期不超过 7 天时，请换用有效证书。"),
+                    .init("换证后会同步吗？", "换证后需要重新导出和导入。撤销共用证书会影响两份 Seal。")
+                ], keywords: "共用 Apple ID 开发证书 导入开发证书 导入证书 导入私钥 P12 复用 名额已满"),
+                .init("导入付费证书", [
                     "打开「我的」→「签名证书」→「付费证书」，点右上角「＋」。",
-                    "点「选择证书 ZIP」。如果是分开的文件，分别选 P12 和描述文件。",
+                    "有压缩包就点「选择证书 ZIP」。如果文件是分开的，分别选 P12 证书和描述文件。",
                     "有密码就输入证书密码，点「导入证书」。"
-                ], keywords: "导入证书 mobileprovision 压缩包")
+                ], answers: [
+                    .init("如何恢复 Seal 的备份？", "选择之前导出的 ZIP，输入导出时设置的备份密码。")
+                ], keywords: "导入签名证书 导入证书 mobileprovision 压缩包 恢复备份"),
+                .init("导出付费证书", [
+                    "打开「我的」→「签名证书」→「付费证书」，选好要备份的证书。",
+                    "点证书名右侧「…」→「备份证书与描述文件」。",
+                    "设置备份密码，点「导出」，把 ZIP 存到「文件」App。"
+                ], answers: [
+                    .init("怎么重新导入？", "按「导入付费证书」操作。请妥善保管 ZIP 和备份密码。")
+                ], keywords: "导出签名证书 导出证书 备份证书与描述文件 ZIP")
             ]),
             .init("签名与安装", [
                 .init("导入 IPA", [
@@ -314,15 +339,16 @@ enum SigningGuideCatalog {
                     "点「签名并安装」。"
                 ], keywords: "换图标 修改图标"),
                 .init("应用多开", [
-                    "打开「应用」，点右上角「＋」，再次导入同一应用的 IPA。",
+                    "打开「应用」，点右上角「＋」→「从文件导入」，选中应用的 IPA。",
                     "提示「该版本已安装」时，选「作为新应用导入」。如果出现覆盖更新或降级提示，点「多开」。",
-                    "在「待安装」点开新导入的应用，选好签名账号或证书。",
-                    "点「Bundle ID」，在末尾加上 .copy，点「保存」。",
-                    "把「App 名称」改成容易区分的名字，点「签名并安装」。"
+                    "在「待安装」点开应用，先选签名方式，再点「Bundle ID」。",
+                    "Apple ID 签名不能加表情，可在末尾加 .copy。\n付费证书签名可以加表情。已装 App Store 版却装不上副本时，试试在原 ID 末尾加 🎉，例如 com.example.app🎉。",
+                    "点「保存」，把「App 名称」改成容易区分的名字，再点「签名并安装」。"
                 ], answers: [
-                    .init("还想再装一份？", "每个副本都需要不同的 Bundle ID。下一份可以改用 .copy2。"),
-                    .init("能装几个副本？", "免费签名时，每个副本都占一个安装名额。用证书签名时，描述文件要允许新的 Bundle ID。")
-                ], keywords: "双开 分身 克隆"),
+                    .init("Bundle ID 改不了？", "重新导入原始 IPA，选「作为新应用导入」或「多开」，再修改。"),
+                    .init("加了表情还是装不上？", "把表情换成 .copy2 再试。请确认付费证书的描述文件允许新的 Bundle ID。"),
+                    .init("还想再装一份？", "每个副本都要用不同的 Bundle ID。免费签名时，每个副本都占一个安装名额。")
+                ], keywords: "双开 分身 克隆 商店版 已有商店版 无法安装 表情包 emoji 包名冲突"),
                 .init("添加或移除插件", [
                     "在「待安装」点开应用，点「插件」。",
                     "添加时，点「添加插件」或「添加」，选择插件文件。",
@@ -416,7 +442,7 @@ enum SigningGuideCatalog {
                     .init("怎么又出现在「待安装」？", "这里保留的是安装包。以后想重装可以直接用。")
                 ], keywords: "桌面卸载 桌面删除 删除应用 删除后还在 已安装不消失 卸载不消失 卸载后还在 已安装列表没更新 没开回环 下拉刷新"),
                 .init("签名或续签失败", answers: [
-                    .init("提示 Bundle ID 冲突", "要多开就换一个 Bundle ID。要更新原应用就选覆盖安装。"),
+                    .init("提示 Bundle ID 冲突", "想保留商店版或多装一份，按「应用多开」修改 Bundle ID。要更新原应用就选覆盖安装。"),
                     .init("应用没有参加「续签全部」", "普通应用只有安装记录时，请先导入对应 IPA。付费证书签的应用请单独重新签名。"),
                     .init("付费证书已过期", "在「我的」→「签名证书」导入有效证书，再点开应用重新签名。")
                 ], keywords: "签名失败 续签失败 包名冲突"),
@@ -428,7 +454,7 @@ enum SigningGuideCatalog {
                 .init("快捷指令无法运行", answers: [
                     .init("找不到指令", "在使用指南里重新添加「Seal 自动续签」，保留原名。已有旧版时选「替换」。"),
                     .init("分享菜单里没有「快捷指令」", "选「存储到文件」，再到「文件」里打开保存的指令。"),
-                    .init("没有自动连接 VPN", "编辑指令，确认两处都选了同一个回环 VPN。解锁手机，手动运行一次并按提示授权。")
+                    .init("没有自动连接 VPN", editShortcut + "确认「连接」和「断开」选了同一个回环 VPN，再解锁手机运行一次，并按提示授权。")
                 ], keywords: "捷径 权限 未连接")
             ])
         ]
@@ -596,7 +622,7 @@ private struct GuideShortcutButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button("添加自动续签快捷指令", action: action)
+        Button(SigningGuideCatalog.addShortcutTitle, action: action)
             .sealPrimaryAction(cornerRadius: 14)
             .sealFirstRunHighlight(firstRun, step: .guide)
             .listRowInsets(EdgeInsets())
@@ -620,9 +646,6 @@ private struct SigningGuideDetail: View {
                     GuideShortcutButton(firstRun: firstRun) {
                         addingShortcut = true
                         onAdd?()
-                    }
-                    if let url = AutomaticRenewalShortcut.editorURL {
-                        Link("编辑指令", destination: url)
                     }
                 } header: {
                     if firstRun { Text("首次设置 · 最后一步") }

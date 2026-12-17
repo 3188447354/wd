@@ -61,8 +61,8 @@ final class CertificateExportHandler {
               let p12 = secret.p12(for: serialNumber), !p12.isEmpty else {
             throw ImportFailure(title: "无法导出证书", reason: "本机没有这张证书对应的私钥。", recovery: "请先使用本机证书完成签名", code: "SEAL-CERT-EXPORT-101")
         }
-        guard password.count >= 8, !password.utf8.contains(0) else {
-            throw ImportFailure(title: "无法导出证书", reason: "请设置至少 8 位的导出密码。", recovery: "重试", code: "SEAL-CERT-EXPORT-102")
+        guard !password.isEmpty, !password.utf8.contains(0) else {
+            throw ImportFailure(title: "无法导出证书", reason: "请输入有效的导出密码。", recovery: "重试", code: "SEAL-CERT-EXPORT-102")
         }
         do {
             return try await Task.detached(priority: .userInitiated) {

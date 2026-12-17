@@ -217,6 +217,8 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var hasResolvedSelfManagement = false
     /// 当前运行 Seal 的真实 CMS 签名者；读不出来时为 nil（证书行据此打标签）。
     @Published private(set) var sealActualSignerSerialNumber: String?
+    @Published private(set) var sealActualSignerTeam: String?
+    @Published private(set) var sealSignerHasKey: Bool?
     /// 「凭据待恢复」一次性提示的节流集合（进程内）：同一账号只提示一次，
     /// 根治 `SEAL-INVENTORY-100b` 每次进证书页成对刷错误日志（见 `CredentialRecoveryPolicy`）。
     private var credentialRecoveryNotifiedAccountIDs: Set<UUID> = []
@@ -1004,6 +1006,7 @@ final class SettingsViewModel: ObservableObject {
             certificateHealthStatuses[accountID] = await makeCertificateHealthStatus(
                 account: updated, secret: imported.secret, inventory: inventory
             )
+            await refreshSelfManagementState()
             await SealAppEnvironment.container?.appsViewModel.didImportDevelopmentCertificate(updated, secret: imported.secret)
             try? await logStore?.append(category: .account, message: "开发证书已导入并通过本机回读校验")
             return updated
@@ -2132,6 +2135,8 @@ final class SettingsViewModel: ObservableObject {
         let signer = (identity?.canSafelyIdentifySigners == true)
             ? identity?.mainTarget?.signerSerialNumber
             : nil
+        sealActualSignerTeam = signer == nil ? nil : identity?.mainTarget?.teamIdentifier
+        if sealActualSignerSerialNumber != signer { sealSignerHasKey = nil }
         sealActualSignerSerialNumber = signer
         // 事务文件读不出来按「无事务」处理；身份不可读已由 resolver 兜到恢复态。
         let transaction = try? await selfReplacementStore?.loadPending()
@@ -2160,6 +2165,7 @@ final class SettingsViewModel: ObservableObject {
             }.value
         }
         guard selfManagementRefreshGeneration.accepts(generation) else { return }
+        sealSignerHasKey = signer == nil ? nil : signerIsLocal
         let resolvedState = SelfManagementStateResolver.resolve(
             identity: identity,
             pendingTransaction: transaction,

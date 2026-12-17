@@ -46,7 +46,7 @@ final class RootNavigationUITests: XCTestCase {
         let add = app.buttons["guide-add-renewal-shortcut"]
         XCTAssertTrue(add.waitForExistence(timeout: 5))
         XCTAssertTrue(add.isHittable)
-        XCTAssertEqual(add.label, "添加快捷指令")
+        XCTAssertEqual(add.label, "添加快捷指令续签")
     }
 
     @MainActor

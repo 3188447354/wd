@@ -33,7 +33,7 @@ struct InstalledAppActionSheet: View {
                 signingSummaryCard
                 if isSealBootstrap {
                     Text(viewModel.hasUsableRenewalAccount(for: app)
-                         ? "首次使用，请先续签 Seal 一次，完成本机签名准备。"
+                         ? "可在「我的」→「签名证书」导入对应的开发证书，或续签 Seal。"
                          : "请先添加签名 Seal 的 Apple ID，再续签 Seal 一次。")
                         .font(.footnote)
                         .foregroundStyle(Color.sealTextSecondary)
@@ -67,8 +67,7 @@ struct InstalledAppActionSheet: View {
                 }
             }
             .task {
-                guard app.isSeal, !isDistributionSignedSeal,
-                      settingsViewModel.isSelfManagementLoading || !settingsViewModel.hasResolvedSelfManagement else { return }
+                guard isRunningSeal, !isDistributionSignedSeal else { return }
                 await settingsViewModel.refreshSelfManagementState()
             }
             .padding(.bottom, 12)
@@ -145,8 +144,12 @@ struct InstalledAppActionSheet: View {
         app.isSeal && !app.usesImportedSigningCertificate && ProvisioningProfileReader.runningSealDistribution != nil
     }
 
+    private var isRunningSeal: Bool {
+        SelfAppRecordSelection.matchesSealBundleIdentifier(Bundle.main.bundleIdentifier ?? "", record: app)
+    }
+
     private var isSealBootstrap: Bool {
-        app.isSeal && !app.usesImportedSigningCertificate && !isDistributionSignedSeal && !app.needsIPAImport &&
+        isRunningSeal && !app.usesImportedSigningCertificate && !isDistributionSignedSeal && !app.needsIPAImport &&
             settingsViewModel.hasResolvedSelfManagement && !settingsViewModel.isSelfManagementLoading &&
             settingsViewModel.selfManagement.state == .externalBootstrap
     }
@@ -193,6 +196,11 @@ struct InstalledAppActionSheet: View {
             } else {
                 metadataRow("签名账户", accountSummary)
                 Divider().padding(.leading, 14)
+                if isRunningSeal, let serial = settingsViewModel.sealActualSignerSerialNumber {
+                    metadataRow("证书序列号", serial, usesMiddleTruncation: true)
+                        .sealCopyableIdentifier(serial)
+                    Divider().padding(.leading, 14)
+                }
                 metadataRow("本机私钥", certificateStatus, valueColor: certificateStatusColor)
                 Divider().padding(.leading, 14)
             }
@@ -254,7 +262,10 @@ struct InstalledAppActionSheet: View {
     }
 
     private var certificateStatus: String {
-        switch viewModel.localCertificateAvailability(for: app) {
+        if isRunningSeal, let saved = settingsViewModel.sealSignerHasKey {
+            return saved ? "已保存" : "未导入"
+        }
+        return switch viewModel.localCertificateAvailability(for: app) {
         case .ready: "可用"
         case .missingPrivateKey: "未保存"
         case .undetermined: "未知"
@@ -262,7 +273,10 @@ struct InstalledAppActionSheet: View {
     }
 
     private var certificateStatusColor: Color {
-        switch viewModel.localCertificateAvailability(for: app) {
+        if isRunningSeal, let saved = settingsViewModel.sealSignerHasKey {
+            return saved ? .sealSuccess : .sealWarning
+        }
+        return switch viewModel.localCertificateAvailability(for: app) {
         case .ready: .sealSuccess
         case .missingPrivateKey: .sealWarning
         case .undetermined: .sealTextSecondary

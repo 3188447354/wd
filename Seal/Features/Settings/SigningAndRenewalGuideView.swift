@@ -390,7 +390,7 @@ enum SigningGuideCatalog {
                     .init("提示「请修改 Bundle ID 或更换证书」？", "比如「阅读」要求用 com.example.reader，就选这个 ID。找不到对应的 ID，请换用匹配的证书和描述文件。"),
                     .init("没看到填入按钮？", "先选付费证书。Apple ID 自签、包名已匹配，或描述文件只提供通配符（如 com.example.*）时，不会显示这个按钮。"),
                     .init("怎么换回原来的 ID？", "填入证书的 ID 后，按钮会显示应用名。以「阅读」为例，点「使用阅读的 Bundle ID 签名」→「保存」。"),
-                    .init("改完还提示缺少 App Group？", "Bundle ID 和共享组是两项设置。选择付费证书后，保留「App Group」的「自动匹配」。如果出现推荐组，确认应用可信后点「确认并签名」。有指定组名时，点「App Group」选中对应的组，点「保存」再签名。"),
+                    .init("改完还提示缺少 App Group？", "选择付费证书后，「App Group」右侧会显示自动匹配的组名。确认应用可信后，点「签名并安装」。要换组，点「App Group」→ 选择组名 →「保存」。同组应用可共享数据。"),
                     .init("覆盖更新要改吗？", "不用。沿用原签名团队和 Bundle ID。换了 ID 就无法覆盖原应用。")
                 ], keywords: "使用证书BundleID 证书包名 固定包名 指定包名 应用标识 修改BundleID BundleID不匹配 一键填入 恢复原包名 缺少AppGroup 自动匹配 手动选组"),
                 .init("更新或降级应用", [

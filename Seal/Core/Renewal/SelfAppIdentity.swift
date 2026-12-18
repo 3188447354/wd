@@ -156,6 +156,17 @@ enum SelfAppRecordSelection {
 /// 都在 `commitInstalledReplacement` 前把替换链接与待更新指纹一并清掉，
 /// 因此链接还在 = 更新尚未结算，必须保留；链接已清 = 可以按普通重复记录清理。
 enum SelfAppPendingUpdateProtection {
+    /// 用户选定的待安装包可以覆盖任意版本。只有续签当前安装时才检查是否误用了旧包。
+    static func validateRenewalSource(_ record: AppRecord, packageVersion: String? = nil,
+                                      runningVersion: String = Version.current) throws {
+        guard record.isSeal, !record.isStandaloneSealCopy, record.belongsInInstalledList,
+              !record.isSealUpdateCandidate,
+              Version.compareIfValid(packageVersion ?? record.version, runningVersion) == .orderedAscending
+        else { return }
+        throw ImportFailure(title: "请重新选择当前版本", reason: "请返回已安装列表，选择当前版本的 Seal 续签。",
+                            recovery: "返回应用列表", code: "SEAL-SELF-123")
+    }
+
     static func isPendingUpdateSource(_ record: AppRecord) -> Bool {
         record.isSeal && record.replacesInstalledAppID != nil
     }

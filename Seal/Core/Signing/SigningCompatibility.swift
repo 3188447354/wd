@@ -225,33 +225,78 @@ extension CertificateAppGroups {
         return !selection.isEmpty && selection == saved
     }
 
+    // Only manual overrides and explicit opt-outs belong to the editor.
+    // An automatic recommendation must not turn into a manual choice on Save.
+    struct Selection: Equatable, Sendable {
+        var manual: Choices = [:]
+        var skipped: Set<String> = []
+
+        mutating func select(_ group: String?, for id: String) {
+            skipped.remove(id)
+            manual[id] = group
+        }
+
+        mutating func skip(_ id: String) {
+            manual[id] = nil
+            skipped.insert(id)
+        }
+    }
+
+    struct Preview: Equatable, Sendable {
+        let mainID: String
+        let targets: [CertificateAppGroups]
+        let previous: Choices
+        let occupied: Set<String>
+        let saved: Choices
+
+        var initial: Selection {
+            var selection = Selection()
+            for target in targets {
+                if let group = saved[target.bundleID], target.options.contains(group) {
+                    selection.select(group, for: target.bundleID)
+                }
+            }
+            return selection
+        }
+
+        func resolve(_ selection: Selection) -> Resolution {
+            var choices = selection.manual
+            let available = targets.filter { !selection.skipped.contains($0.bundleID) }
+            let review = CertificateAppGroups.review(available, mainID: mainID, explicit: choices,
+                                                     previous: previous, occupied: occupied)
+            let automatic = review?.suggestions ?? [:]
+            choices.merge(automatic) { manual, _ in manual }
+            let replacements = choices.filter { saved[$0.key] != $0.value }
+            let missing = targets.contains { $0.needsReplacement && choices[$0.bundleID] == nil }
+            let retained = Set(targets.flatMap(\.retained))
+            let names = Set(choices.values).union(retained).sorted()
+            return Resolution(choices: choices, automatic: automatic, names: names,
+                              newGroups: Set(replacements.values), hasUnmatched: missing,
+                              usesOccupied: !occupied.isDisjoint(with: replacements.values))
+        }
+    }
+
+    struct Resolution: Equatable, Sendable {
+        let choices: Choices
+        let automatic: Choices
+        let names: [String]
+        let newGroups: Set<String>
+        let hasUnmatched: Bool
+        let usesOccupied: Bool
+    }
+
     struct Review: Equatable, Sendable {
         struct Item: Equatable, Sendable {
             let target: CertificateAppGroups
             let suggested: String?
         }
 
-        let mainID: String
         let items: [Item]
-        let occupied: Set<String>
 
         var suggestions: Choices {
             var result: Choices = [:]
             for item in items { result[item.target.bundleID] = item.suggested }
             return result
-        }
-
-        // Keep untouched extension suggestions in sync with the main app.
-        // Explicit choices made in the editor never enter this review.
-        func select(_ group: String?, for id: String, choices: inout Choices, edited: inout Set<String>) {
-            guard let target = items.first(where: { $0.target.bundleID == id })?.target,
-                  group.map(target.options.contains) ?? true else { return }
-            edited.insert(id)
-            choices[id] = group
-            guard id == mainID, target.original.count == 1 else { return }
-            for item in items where item.target.original == target.original && !edited.contains(item.target.bundleID) {
-                choices[item.target.bundleID] = group.flatMap { item.target.options.contains($0) ? $0 : nil }
-            }
         }
 
         func accepts(_ choices: Choices) -> Bool {
@@ -313,10 +358,10 @@ extension CertificateAppGroups {
             _ = assign(index, visited: &visited)
         }
         for (group, index) in assigned { replacements[candidates[index].original] = group }
-        let items = missing.map { target -> Review.Item in
+        let items = missing.sorted { $0.bundleID == mainID && $1.bundleID != mainID }.map { target -> Review.Item in
             let suggestion = target.original.count == 1 ? replacements[target.original[0]] : nil
             return .init(target: target, suggested: suggestion.flatMap { target.options.contains($0) ? $0 : nil })
         }
-        return Review(mainID: mainID, items: items, occupied: occupied)
+        return Review(items: items)
     }
 }

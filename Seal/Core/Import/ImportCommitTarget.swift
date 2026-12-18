@@ -40,8 +40,8 @@ extension VersionCheckResult {
     func offersSealCopy(explicitUpdate: Bool, hasRunningTarget: Bool) -> Bool {
         guard hasRunningTarget, !explicitUpdate else { return false }
         switch self {
-        case .upgrade, .downgrade, .buildUpgrade, .buildDowngrade: return true
-        case .newApp, .alreadyLatest, .sameVersionRecovery, .missingInstalledVersion, .unreadableVersion:
+        case .upgrade, .downgrade, .buildUpgrade, .buildDowngrade, .unreadableVersion: return true
+        case .newApp, .alreadyLatest, .sameVersionRecovery, .missingInstalledVersion:
             return false
         }
     }

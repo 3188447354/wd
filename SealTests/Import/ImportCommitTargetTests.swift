@@ -8,7 +8,8 @@ struct ImportCommitTargetTests {
             .upgrade(oldVersion: "1", newVersion: "2"),
             .downgrade(oldVersion: "2", newVersion: "1"),
             .buildUpgrade(oldBuild: "1", newBuild: "2", version: "1"),
-            .buildDowngrade(oldBuild: "2", newBuild: "1", version: "1")
+            .buildDowngrade(oldBuild: "2", newBuild: "1", version: "1"),
+            .unreadableVersion
         ]
         for change in changes {
             #expect(change.offersSealCopy(explicitUpdate: false, hasRunningTarget: true))
@@ -16,7 +17,7 @@ struct ImportCommitTargetTests {
             #expect(!change.offersSealCopy(explicitUpdate: false, hasRunningTarget: false))
         }
         let others: [VersionCheckResult] = [
-            .newApp, .unreadableVersion, .alreadyLatest(version: "1", installedAppID: UUID()),
+            .newApp, .alreadyLatest(version: "1", installedAppID: UUID()),
             .missingInstalledVersion(newVersion: "1"), .sameVersionRecovery(version: "1")
         ]
         for result in others {

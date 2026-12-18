@@ -86,6 +86,41 @@ struct ImportWorkflowTests {
         #expect(records.contains { $0.id == installed.id && $0.version == "1.1.1.17" })
     }
 
+    @Test(arguments: ["1.1.1.17", "1.1.1.57", "1.1.17", "1.1-beta"], [true, false])
+    func manualSealReplacementKeepsInstalledRecordUntilConfirmed(version: String, certificate: Bool) async throws {
+        let environment = try makeEnvironment()
+        defer { try? FileManager.default.removeItem(at: environment.root) }
+        let runningID = "app.example.installed"
+        let installed = AppRecord(
+            originalBundleIdentifier: "com.mjorb.seal", mappedBundleIdentifier: runningID,
+            name: "Seal", version: "1.1.1.69", buildNumber: "1", size: 1,
+            state: .installed, signingTeamID: "TEAM000001", ipaRelativePath: "",
+            isSeal: true, importedAt: Date()
+        )
+        try await environment.appStore.save(installed)
+        let source = try IPAArchiveFixture.make(apps: [
+            .init(directoryName: "Seal.app", bundleIdentifier: "com.mjorb.seal",
+                  name: "Seal", version: version, buildNumber: "1")
+        ])
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let workflow = ImportWorkflow(
+            parser: IPAParserService(), fileStore: environment.fileStore, appStore: environment.appStore,
+            runningSealBundleIdentifier: runningID, runningSealUsesDistributionCertificate: certificate
+        )
+        await workflow.prepare(sourceURL: source)
+        let draft = try requireDraft(await workflow.state)
+        #expect(draft.isSelfUpdate && draft.offersSealCopy)
+        #expect(draft.selfUpdateTargetRecordID == installed.id)
+        await workflow.confirm(target: .replaceInstalled(appID: installed.id))
+        let pending = try requireCompleted(await workflow.state)
+        #expect(pending.isSealUpdateCandidate && !pending.belongsInInstalledList)
+        #expect(pending.version == version && pending.replacesInstalledAppID == installed.id)
+        #expect(pending.mappedBundleIdentifier == runningID)
+        #expect(pending.signingTeamID == installed.signingTeamID)
+        let records = try await environment.appStore.fetchAll()
+        #expect(records.contains { $0.id == installed.id && $0.version == installed.version })
+    }
+
     @Test(arguments: ["1.1.1.16", "1.1.1.18"], [true, false])
     func differentSealVersionCanBeImportedIndependently(version: String, certificate: Bool) async throws {
         for sourceID in ["com.mjorb.seal", "app.example.installed"] {

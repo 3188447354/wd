@@ -64,9 +64,8 @@ struct ImportConfirmationView: View {
         isSealUpdate && draft.offersSealCopy && draft.selfUpdateTargetRecordID == replacementCandidate?.id
     }
 
-    private var isVersionUnrecognized: Bool {
-        if case .unreadableVersion = draft.versionCheck { return true }
-        return false
+    private var requiresRecognizedVersion: Bool {
+        draft.versionCheck == .unreadableVersion && !targetsSealUpdate
     }
 
     private var isDowngrade: Bool {
@@ -89,25 +88,16 @@ struct ImportConfirmationView: View {
             }
             .padding(.bottom, 12)
         } footer: {
-            if isVersionUnrecognized {
+            if requiresRecognizedVersion {
                 Button("关闭", action: onCancel)
                     .sealPrimaryAction(cornerRadius: 14)
             } else {
                 VStack(spacing: 10) {
                     Button {
                         guard showsProgress == false else { return }
-                        // 版本检查：根据结果决定是否直接导入还是弹确认
-                        switch draft.versionCheck {
-                        case .unreadableVersion:
-                            return
-                        case .downgrade, .buildDowngrade:
-                            if isSealUpdate {
-                                didTapPrimaryAction = true
-                                onPrimaryAction()
-                            } else {
-                                showDowngradeConfirm = true
-                            }
-                        case .upgrade, .buildUpgrade, .missingInstalledVersion, .sameVersionRecovery, .alreadyLatest, .newApp:
+                        if isDowngrade && !isSealUpdate {
+                            showDowngradeConfirm = true
+                        } else {
                             didTapPrimaryAction = true
                             onPrimaryAction()
                         }
@@ -182,7 +172,7 @@ struct ImportConfirmationView: View {
 
     private var drawerTitle: String {
         if failure != nil { return targetsSealUpdate ? "更新未完成" : "导入失败" }
-        if isVersionUnrecognized { return "无法确认版本" }
+        if requiresRecognizedVersion { return "无法确认版本" }
         if offersSealCopy { return "导入 Seal" }
         if isSealUpdate { return isDowngrade ? "确认降级" : "确认更新" }
         return isOverwriteUpdate ? "覆盖更新" : "导入 IPA"
@@ -190,6 +180,7 @@ struct ImportConfirmationView: View {
 
     private var primaryActionTitle: String {
         if let recovery = failure?.recovery { return recovery }
+        if isSealUpdate && draft.versionCheck == .unreadableVersion { return "覆盖安装" }
         if offersSealCopy { return isDowngrade ? "覆盖降级" : "覆盖更新" }
         if isSealUpdate { return isDowngrade ? "确认降级并继续" : "确认并继续" }
         if isOverwriteUpdate {
@@ -224,7 +215,7 @@ struct ImportConfirmationView: View {
 
     @ViewBuilder
     private var summaryCard: some View {
-        if isVersionUnrecognized {
+        if requiresRecognizedVersion {
             unrecognizedVersionSummaryCard
         } else if isSealUpdate {
             sealUpdateSummaryCard
@@ -415,7 +406,7 @@ struct ImportConfirmationView: View {
         case .newApp:
             return "v\(draft.parsedIPA.version)"
         case .unreadableVersion:
-            return "无法比较版本变化"
+            return "v\(draft.parsedIPA.version)"
         }
     }
 

@@ -1307,9 +1307,7 @@ actor SigningCoordinator {
     ) async throws -> AppRecord? {
         for attempt in 1...SignRecordReadinessPolicy.maxAttempts {
             if let record = try await appStore.fetchAll().first(where: { $0.id == appID }) {
-                if record.isSeal && !record.isStandaloneSealCopy {
-                    try SealReplacementVersion.validate(record.version, installedRenewal: record.belongsInInstalledList)
-                }
+                try SelfAppPendingUpdateProtection.validateRenewalSource(record)
                 return record
             }
             guard SignRecordReadinessPolicy.shouldRecheck(afterAttempt: attempt) else {
@@ -3320,11 +3318,12 @@ actor SigningCoordinator {
     }
 
     func previewAppGroups(for app: AppRecord, identity: ImportedSigningCertificate,
-                          bundleID: String) async throws -> [CertificateAppGroups] {
+                          bundleID: String) async throws -> CertificateAppGroups.Preview {
         let ipa = try await fileStore.fileURL(relativePath: app.ipaRelativePath)
         let device = await installChannel.verifiedDeviceIdentifier()
         let installed = await certificateOverwriteTargets(for: app, bundleID: bundleID)
         let scan = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let profiles = identity.profileCandidatesForSigning()
             let targets = try IPAAppGroupPreview.read(ipa, bundleID: bundleID)
             let now = Date()
@@ -3339,7 +3338,25 @@ actor SigningCoordinator {
                 ).plan
             }
         }
-        return try await withTaskCancellationHandler { try await scan.value } onCancel: { scan.cancel() }
+        let plans = try await withTaskCancellationHandler { try await scan.value } onCancel: { scan.cancel() }
+        try Task.checkCancellation()
+        let records = plans.contains(where: { $0.needsReplacement && !$0.options.isEmpty })
+            ? (try? await appStore.fetchAll()) ?? [] : []
+        let history = Self.groupHistory(records, app: app, mainID: bundleID, team: identity.team)
+        let package = identity.id
+        var saved = ImportedSigningCertificate.savedAppGroups(for: app, package: package, bundleID: bundleID)
+        if let parent = records.first(where: { $0.id == app.replacesInstalledAppID }),
+           parent.belongsInInstalledList, parent.usesImportedSigningCertificate,
+           parent.originalBundleIdentifier == app.originalBundleIdentifier,
+           (parent.mappedBundleIdentifier ?? parent.originalBundleIdentifier) == bundleID,
+           parent.effectiveSigningTeamID == identity.team, parent.pendingSignedSnapshot == nil {
+            let confirmed = ImportedSigningCertificate.savedAppGroups(for: parent, package: package, bundleID: bundleID)
+            for plan in plans where saved[plan.bundleID] == nil {
+                saved[plan.bundleID] = plan.restorable(confirmed)
+            }
+        }
+        return .init(mainID: bundleID, targets: plans, previous: history.previous,
+                     occupied: history.occupied, saved: saved)
     }
 
     func signWithImportedCertificate(
@@ -3347,7 +3364,6 @@ actor SigningCoordinator {
         identity: ImportedSigningCertificate,
         requestedBundleID: String? = nil,
         appGroupChoices: CertificateAppGroups.Choices = [:],
-        reviewAppGroups: @Sendable (CertificateAppGroups.Review) async throws -> CertificateAppGroups.Choices,
         onInstallProgress: @escaping @Sendable (Double) async -> Void = { _ in },
         progress: @escaping @Sendable (SigningStageUpdate) async -> Void
     ) async throws -> AppRecord {
@@ -3545,46 +3561,12 @@ actor SigningCoordinator {
             return .init(bundleID: id, requested: requestedPermissions[id] ?? [:],
                          ranked: $0.candidates, device: device, now: now)
         }
-        let groupPlans = groupProfiles.map(\.plan)
-        for plan in groupPlans where plan.planned(selecting: appGroupChoices[plan.bundleID]) == nil {
-            throw ImportedSigningCertificate.profileAuthorizationFailure("请重新选择此描述文件已授权的 App Group。")
-        }
-        // Use the actual prepared targets and their selected profiles, even if the
-        // editor was never opened. Do not scan or unpack the source a second time.
-        var resolvedGroups = appGroupChoices
-        if groupPlans.contains(where: { $0.needsReplacement && !$0.options.isEmpty && appGroupChoices[$0.bundleID] == nil }) {
-            let records = (try? await appStore.fetchAll()) ?? []
-            try Task.checkCancellation()
-            let history = Self.groupHistory(records, app: app, mainID: mainID, team: identity.team)
-            if let parent = records.first(where: { $0.id == app.replacesInstalledAppID }),
-               parent.belongsInInstalledList, parent.usesImportedSigningCertificate,
-               parent.originalBundleIdentifier == app.originalBundleIdentifier,
-               (parent.mappedBundleIdentifier ?? parent.originalBundleIdentifier) == mainID,
-               parent.effectiveSigningTeamID == identity.team, parent.pendingSignedSnapshot == nil {
-                let saved = ImportedSigningCertificate.savedAppGroups(for: parent, package: identity.id, bundleID: mainID)
-                for plan in groupPlans where resolvedGroups[plan.bundleID] == nil {
-                    if let group = plan.restorable(saved) { resolvedGroups[plan.bundleID] = group }
-                }
-            }
-            if let review = CertificateAppGroups.review(groupPlans, mainID: mainID, explicit: resolvedGroups,
-                                                        previous: history.previous, occupied: history.occupied) {
-                try Task.checkCancellation()
-                let accepted = try await reviewAppGroups(review)
-                try Task.checkCancellation()
-                guard review.accepts(accepted), identity.expires > Date(),
-                      let current = try await appStore.fetchAll().first(where: { $0.id == appID }),
-                      current.ipaRelativePath == app.ipaRelativePath, current.importedAt == app.importedAt,
-                      current.originalBundleIdentifier == app.originalBundleIdentifier, current.size == app.size,
-                      try identity.targetBundleID(for: current, requested: requestedBundleID) == mainID else {
-                    throw ImportedSigningCertificate.failure("应用或证书已变化，请重新选择 App Group。")
-                }
-                resolvedGroups.merge(accepted) { existing, _ in existing }
-            }
-        }
+        // The signing button commits the choices already shown in the drawer.
+        // Never select another container or request a second confirmation here.
         for (index, entry) in rankedProfiles.enumerated() {
             let (target, candidates) = entry
             let id = target.bundleIdentifier
-            let choice = resolvedGroups[id]
+            let choice = appGroupChoices[id]
             let selected: ImportedSigningCertificate.ProfileCandidate
             if let choice, !signsSealBundle {
                 guard let authorized = groupProfiles[index].profile(for: choice, now: Date()) else {
@@ -3604,7 +3586,7 @@ actor SigningCoordinator {
             profileBindings[id] = selected.binding
             material.append(.init(bundleID: id, data: selected.data))
             guard !signsSealBundle else { continue }
-            let plan = groupPlans[index]
+            let plan = groupProfiles[index].plan
             guard let planned = plan.planned(selecting: choice) else {
                 throw ImportedSigningCertificate.profileAuthorizationFailure("请重新选择此描述文件已授权的 App Group。")
             }
@@ -3612,8 +3594,7 @@ actor SigningCoordinator {
             if let choice { try workspace.applyAppGroup(choice, to: target, plan: plan) }
             if !plan.original.isEmpty || choice != nil {
                 let role = target.isMainApplication ? "主应用" : "扩展"
-                let mode = appGroupChoices[id] != nil ? "指定" : choice != nil ? "已确认替代" :
-                    (plan.needsReplacement ? "不使用" : "同名匹配")
+                let mode = choice != nil ? "已选" : (plan.needsReplacement ? "不使用" : "同名匹配")
                 try? await logStore?.append(category: .signing, level: planned.isEmpty ? .warning : .info,
                     message: "证书签名 App Group · \(role)原有 \(plan.original.count) 个，同名 \(plan.retained.count) 个，可选 \(plan.options.count) 个，\(mode)，计划写入 \(planned.count) 个。")
             }
@@ -3664,7 +3645,7 @@ actor SigningCoordinator {
             profiles: material, useExplicitTargetProfiles: true,
             additionalAppGroupsByTarget: additionalWidgetGroups,
             additionalKeychainGroupsByTarget: additionalWidgetKeychainGroups,
-            mappedGroups: plannedGroups, preferredAppGroups: resolvedGroups,
+            mappedGroups: plannedGroups, preferredAppGroups: appGroupChoices,
             packetTunnelTargets: signsSealBundle ? (tunnelID.map { Set([mainID, $0]) } ?? []) : [],
             onDiagnostic: { [logStore] line in
                 Task { try? await logStore?.append(category: .signing, level: .info, message: line) }
@@ -3688,7 +3669,7 @@ actor SigningCoordinator {
             if let expected = plannedGroups[target.bundleIdentifier] {
                 let actual = signedEntitlements[ALTEntitlement(rawValue: appGroupsEntitlementKey)] as? [String]
                 guard CertificateAppGroups.matchesSignature(actual, expected: expected,
-                                                          preferred: resolvedGroups[target.bundleIdentifier]) else {
+                                                          preferred: appGroupChoices[target.bundleIdentifier]) else {
                     throw ImportedSigningCertificate.failure("App Group 写入核验失败，请重新选择已授权的组。")
                 }
                 if !expected.isEmpty {
@@ -3783,7 +3764,7 @@ actor SigningCoordinator {
         app.pendingSignedSnapshot?.installedPluginPaths = plugins
         SignedArtifactSnapshot.stageCertificateIPA(in: &app, sha256: hash, originalState: originalState)
         try await appStore.save(app)
-        identity.rememberPackage(for: appID, sha256: hash, bundleID: mainID, appGroupChoices: resolvedGroups)
+        identity.rememberPackage(for: appID, sha256: hash, bundleID: mainID, appGroupChoices: appGroupChoices)
         try Task.checkCancellation()
         return try await installSignedArtifact(
             appID: appID, expectedArtifactSHA256: hash,
@@ -4120,8 +4101,9 @@ actor SigningCoordinator {
                 throw SealLocalOTAInstaller.failure("签名包缺少构建号。")
             }
             if Bundle.main.bundleIdentifier?.caseInsensitiveCompare(bundleIdentifier) == .orderedSame {
-                try SealReplacementVersion.validate(info["CFBundleShortVersionString"] as? String,
-                                                    installedRenewal: app.belongsInInstalledList)
+                try SelfAppPendingUpdateProtection.validateRenewalSource(
+                    app, packageVersion: info["CFBundleShortVersionString"] as? String
+                )
             }
             let handoff: SealLocalOTAInstaller.Handoff?
             let publicURL: URL?
@@ -5180,8 +5162,9 @@ actor SigningCoordinator {
         let effectiveBundleID = packageBundleIdentifier.flatMap { $0.isEmpty ? nil : $0 }
             ?? bundleIdentifier
         if Bundle.main.bundleIdentifier?.caseInsensitiveCompare(effectiveBundleID) == .orderedSame {
-            try SealReplacementVersion.validate(mainInfoDictionary?["CFBundleShortVersionString"] as? String,
-                                                installedRenewal: app.belongsInInstalledList)
+            try SelfAppPendingUpdateProtection.validateRenewalSource(
+                app, packageVersion: mainInfoDictionary?["CFBundleShortVersionString"] as? String
+            )
         }
         let installedAppMarkerVersion = mainInfoDictionary.flatMap {
             SealInstalledAppMarker.markerVersion(in: $0, for: effectiveBundleID)

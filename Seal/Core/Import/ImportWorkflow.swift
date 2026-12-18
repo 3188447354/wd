@@ -315,9 +315,6 @@ actor ImportWorkflow {
             } else {
                 resolvedExistingSeal = existingSeal
             }
-            if resolvedExistingSeal != nil {
-                try SealReplacementVersion.validate(draft.parsedIPA.version)
-            }
             // 覆盖更新的目标**当场复核**：用户在导入确认页停留期间记录可能已被删除、
             // 或已不再是已安装状态。明确选择过“覆盖”的请求不能静默退化为新建，
             // 否则会制造用户未要求的同身份副本；需要用户重新选择目标或改选新建副本。

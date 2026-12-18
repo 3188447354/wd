@@ -624,7 +624,6 @@ final class AppsViewModel: ObservableObject {
     private var localOTAReconciliationTask: Task<Void, Never>?
     private var automaticStorageTask: Task<Void, Never>?
     private var installedRecordRecoveryTask: Task<Void, Never>?
-    private var groupResponse: (sessionID: UUID, result: AsyncStream<CertificateAppGroups.Choices>.Continuation)?
     private var signingTask: Task<Void, Never>? {
         didSet { refreshBackgroundWorkActivity() }
     }
@@ -1022,7 +1021,6 @@ final class AppsViewModel: ObservableObject {
     }
 
     func finalizeOperationDismissal() {
-        if signingSession?.groupReview != nil { cancelSigning() }
         if isSigningCancellationDismissing {
             isSigningCancellationDismissing = false
             signingSession = nil
@@ -5758,37 +5756,9 @@ final class AppsViewModel: ObservableObject {
     }
 
     func previewAppGroups(for app: AppRecord, identity: ImportedSigningCertificate,
-                          bundleID: String) async throws -> [CertificateAppGroups] {
+                          bundleID: String) async throws -> CertificateAppGroups.Preview {
         guard let signingCoordinator else { throw CocoaError(.fileNoSuchFile) }
         return try await signingCoordinator.previewAppGroups(for: app, identity: identity, bundleID: bundleID)
-    }
-
-    private func confirmGroups(_ review: CertificateAppGroups.Review, sessionID: UUID) async throws
-        -> CertificateAppGroups.Choices {
-        guard !Task.isCancelled, signingSession?.id == sessionID,
-              selectedOperationApp?.id == signingSession?.app.id else { throw CancellationError() }
-        let (responses, result) = AsyncStream.makeStream(of: CertificateAppGroups.Choices.self,
-                                                         bufferingPolicy: .bufferingOldest(1))
-        groupResponse = (sessionID, result)
-        signingSession?.groupReview = review
-        defer {
-            result.finish()
-            if groupResponse?.sessionID == sessionID { groupResponse = nil }
-            if signingSession?.id == sessionID { signingSession?.groupReview = nil }
-        }
-        for await accepted in responses {
-            guard !Task.isCancelled, signingSession?.id == sessionID else { break }
-            signingSession?.appGroupChoices.merge(accepted) { current, _ in current }
-            return accepted
-        }
-        throw CancellationError()
-    }
-
-    func acceptGroups(_ choices: CertificateAppGroups.Choices, sessionID: UUID) {
-        guard let response = groupResponse, response.sessionID == sessionID,
-              signingSession?.id == sessionID, signingSession?.groupReview?.accepts(choices) == true else { return }
-        response.result.yield(choices)
-        response.result.finish()
     }
 
     func startSigningWithImportedCertificate(
@@ -5826,10 +5796,6 @@ final class AppsViewModel: ObservableObject {
                 let completed = try await signingCoordinator.signWithImportedCertificate(
                     source: app, identity: identity, requestedBundleID: requestedBundleID,
                     appGroupChoices: appGroupChoices,
-                    reviewAppGroups: { [weak self] review in
-                        guard let self else { throw CancellationError() }
-                        return try await self.confirmGroups(review, sessionID: session.id)
-                    },
                     onInstallProgress: { [weak self] progress in
                         await self?.updateImportedInstallProgress(progress, sessionID: session.id)
                     }

@@ -56,23 +56,45 @@ struct AppSigningSheet: View {
     }
     @State private var bundleIDEdit: BundleIDEdit?
     @State private var hasOpenedSigningEditor = false
-    private struct GroupScope: Identifiable, Equatable {
+    private struct GroupScope: Identifiable, Hashable {
         let appID: UUID
         let source: String
         let importedAt: Date
+        let size: Int64
+        let replacement: UUID?
+        let signedHash: String?
         let certificateID: String
         let bundleID: String
         var id: UUID { appID }
     }
     @State private var groupEditor: GroupScope?
-    @State private var groupDraft: (scope: GroupScope, choices: CertificateAppGroups.Choices)?
+    private struct GroupDraft {
+        let scope: GroupScope
+        let preview: CertificateAppGroups.Preview
+        let selection: CertificateAppGroups.Selection
+        let resolved: CertificateAppGroups.Resolution
+        let edited: Bool
+
+        init(scope: GroupScope, preview: CertificateAppGroups.Preview,
+             selection: CertificateAppGroups.Selection? = nil) {
+            self.scope = scope
+            self.preview = preview
+            self.selection = selection ?? preview.initial
+            resolved = preview.resolve(self.selection)
+            edited = selection != nil
+        }
+    }
+    @State private var groupDraft: GroupDraft?
+    @State private var failedGroupScope: GroupScope?
+    @State private var groupRetry = 0
     private var groupScope: GroupScope? {
         let record = workingApp
         guard canCustomizePackage, !record.isSeal, !record.isStandaloneSealCopy,
               let certificateID = selectedCertificateID,
               let bundleID = paidBundleIDResolution.flatMap({ try? $0.get() }) else { return nil }
         return GroupScope(appID: record.id, source: record.ipaRelativePath, importedAt: record.importedAt,
-                          certificateID: certificateID, bundleID: bundleID)
+                          size: record.size, replacement: record.replacesInstalledAppID,
+                          signedHash: record.signedIPASHA256, certificateID: certificateID, bundleID: bundleID)
     }
 
     private var previousGroups: CertificateAppGroups.Choices {
@@ -81,10 +103,35 @@ struct AppSigningSheet: View {
                                                           bundleID: scope.bundleID)
     }
 
-    private var selectedGroups: CertificateAppGroups.Choices {
-        guard let groupDraft, groupDraft.scope == groupScope else { return previousGroups }
-        return groupDraft.choices
+    private var currentGroups: GroupDraft? {
+        guard let groupDraft, groupDraft.scope == groupScope else { return nil }
+        return groupDraft
     }
+
+    private var preparingGroups: Bool {
+        guard let scope = groupScope, currentGroups == nil else { return false }
+        return failedGroupScope != scope && !installsExistingSignedArtifact
+    }
+
+    private var selectedGroups: CertificateAppGroups.Choices {
+        currentGroups?.resolved.choices ?? previousGroups
+    }
+
+    private func loadGroups(_ scope: GroupScope) async {
+        guard scope == groupScope, let identity = importedCertificate,
+              currentGroups == nil, viewModel.signingSession?.app.id != app.id else { return }
+        failedGroupScope = nil
+        do {
+            let preview = try await viewModel.previewAppGroups(for: workingApp, identity: identity, bundleID: scope.bundleID)
+            guard !Task.isCancelled, scope == groupScope else { return }
+            groupDraft = GroupDraft(scope: scope, preview: preview)
+        } catch {
+            guard !Task.isCancelled, scope == groupScope else { return }
+            // Preview is optional. Do not pick any new groups without showing them first.
+            failedGroupScope = scope
+        }
+    }
+
     @State private var loadedCredentials = false
     @State private var certificateReadFailed = false
     @State private var isNameEditorPresented = false
@@ -109,6 +156,8 @@ struct AppSigningSheet: View {
     private struct TeamChange: Identifiable {
         let id: String
         let originalTeam: String?
+        let scope: GroupScope?
+        let groups: CertificateAppGroups.Choices
     }
 
     private var pluginSourceKey: String {
@@ -123,12 +172,7 @@ struct AppSigningSheet: View {
 
     var body: some View {
         Group {
-            if let session = viewModel.signingSession, session.app.id == app.id, let review = session.groupReview {
-                CertificateGroupReview(review: review, cancel: { viewModel.cancelSigning() }) { choices in
-                    viewModel.acceptGroups(choices, sessionID: session.id)
-                }
-                .id(session.id)
-            } else if viewModel.signingSession?.app.id == app.id {
+            if viewModel.signingSession?.app.id == app.id {
                 SigningProgressView(
                     viewModel: viewModel, settingsViewModel: settingsViewModel,
                     onFinish: onFinish, appliesFixedHeight: false,
@@ -151,7 +195,7 @@ struct AppSigningSheet: View {
         .sealFixedDrawerHeight(
             currentDrawerTier,
             animatesChanges: !reduceMotion,
-            scrollsContent: !isShowingSigningProgress || isReviewingGroups
+            scrollsContent: !isShowingSigningProgress
         )
         .onChange(of: viewModel.signingSession?.app.id, initial: true) { _, sessionAppID in
             if sessionAppID == app.id {
@@ -230,16 +274,14 @@ struct AppSigningSheet: View {
         }
         .onChange(of: groupScope) { _, scope in
             if groupDraft?.scope != scope { groupDraft = nil }
+            if failedGroupScope != scope { failedGroupScope = nil }
             if groupEditor != scope { groupEditor = nil }
         }
         .sheet(item: $groupEditor) { scope in
-            if scope == groupScope, let certificate = importedCertificate {
-                CertificateGroupEditor(
-                    app: workingApp, identity: certificate, bundleID: scope.bundleID,
-                    viewModel: viewModel, initial: selectedGroups
-                ) { choices in
+            if let draft = currentGroups, draft.scope == scope {
+                CertificateGroupEditor(preview: draft.preview, initial: draft.selection) { selection in
                     guard scope == groupScope else { return }
-                    groupDraft = (scope, choices)
+                    groupDraft = GroupDraft(scope: scope, preview: draft.preview, selection: selection)
                 }
             }
         }
@@ -355,7 +397,8 @@ struct AppSigningSheet: View {
                   primaryButton: .cancel(Text("返回选择")),
                   secondaryButton: .default(Text("继续签名")) {
                       guard importedCertificate?.id == change.id,
-                            workingApp.effectiveSigningTeamID == change.originalTeam else { return }
+                            workingApp.effectiveSigningTeamID == change.originalTeam,
+                            groupScope == change.scope, selectedGroups == change.groups else { return }
                       startSigning(completionMode: .signAndInstall, confirmedTeamChange: true)
                   })
         }
@@ -407,12 +450,7 @@ struct AppSigningSheet: View {
 
     /// 同一个 sheet 内部的三个分支（配置 / 分发更新 / 正在签名）高度不同，
     /// 由外层统一声明，避免分支切换时系统沿用上一个分支的高度。
-    private var isReviewingGroups: Bool {
-        viewModel.signingSession?.app.id == app.id && viewModel.signingSession?.groupReview != nil
-    }
-
     private var currentDrawerTier: SealDrawerHeightTier {
-        if isReviewingGroups { return .standard }
         if isShowingSigningProgress { return .operation }
         if distributionAction != nil {
             return isInstallingSignedArtifact || distributionInstallSubmitted ? .operation : .expanded
@@ -445,7 +483,7 @@ struct AppSigningSheet: View {
                     }
                 } label: {
                     HStack(spacing: 8) {
-                        if isInstallingSignedArtifact {
+                        if isInstallingSignedArtifact || (preparingGroups && footerStatus == nil) {
                             ProgressView()
                                 .tint(.white)
                         }
@@ -524,7 +562,8 @@ struct AppSigningSheet: View {
         guard !primaryDisabled, footerStatus == nil else { return }
         if useImportedCertificate, let importedCertificate {
             if !confirmedTeamChange, workingApp.requiresTeamChangeConfirmation(to: importedCertificate.team) {
-                teamChange = TeamChange(id: importedCertificate.id, originalTeam: workingApp.effectiveSigningTeamID)
+                teamChange = TeamChange(id: importedCertificate.id, originalTeam: workingApp.effectiveSigningTeamID,
+                                        scope: groupScope, groups: selectedGroups)
                 return
             }
             viewModel.startSigningWithImportedCertificate(
@@ -566,11 +605,13 @@ struct AppSigningSheet: View {
         }
         guard !Task.isCancelled, !isWorkingRecordMissing, !isRunning, !isInstallingSignedArtifact,
               !hasManuallySelectedCredential, !hasOpenedSigningEditor,
-              groupEditor == nil, groupDraft == nil else { return }
+              groupEditor == nil, currentGroups?.edited != true else { return }
         if installsExistingSignedArtifact {
             installSignedArtifact()
             return
         }
+        // A new shared container requires a tap on the visible signing button.
+        if let scope = groupScope, failedGroupScope == scope || currentGroups?.resolved.newGroups.isEmpty != true { return }
         let validSelection = useImportedCertificate ? paidBundleIDHint == nil
             : (resolvedSelectedAccountID != nil && !usesLockedCertificate && bundleIDValidationError == nil)
         if validSelection { startSigning(completionMode: .signAndInstall) }
@@ -636,15 +677,9 @@ struct AppSigningSheet: View {
             if !isRenewal { bundleIDSummaryRows }
 
             if let scope = groupScope {
-                Button {
-                    hasOpenedSigningEditor = true
-                    groupEditor = scope
-                } label: {
-                    summaryRow(title: "App Group", value: groupSummary, monospaced: !selectedGroups.isEmpty,
-                               showsDisclosure: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("signing.appGroups")
+                groupRow(scope)
+                    .id(scope)
+                    .task(id: groupRetry) { await loadGroups(scope) }
                 Divider().padding(.leading, 14)
             }
 
@@ -862,7 +897,7 @@ struct AppSigningSheet: View {
         value: String,
         monospaced: Bool = false,
         showsDisclosure: Bool = false,
-        scaleToFit: Bool = false
+        wrapsValue: Bool = false
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(title)
@@ -871,11 +906,13 @@ struct AppSigningSheet: View {
                 .frame(width: 96, alignment: .leading)
             Text(value)
                 .sealBackgroundPrivacy(title == "签名账户" || title == "Apple ID")
-                .font(.system(size: 13, weight: .regular, design: (monospaced || scaleToFit) ? .monospaced : .default))
+                .font(.system(size: 13, weight: .regular, design: monospaced ? .monospaced : .default))
                 .foregroundColor(Color.sealTextSecondary)
-                .lineLimit(1)
+                .lineLimit(wrapsValue ? nil : 1)
                 .truncationMode(.middle)
-                .minimumScaleFactor(scaleToFit ? 0.4 : 1.0)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: wrapsValue)
+                .padding(.vertical, wrapsValue ? 6 : 0)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             if showsDisclosure {
@@ -1063,17 +1100,38 @@ struct AppSigningSheet: View {
         return workingApp.extensions.isEmpty ? "无" : "\(workingApp.extensions.count) 个"
     }
 
-    private var groupSummary: String {
-        let choices = selectedGroups
-        guard !choices.isEmpty, let scope = groupScope else { return "自动匹配" }
-        guard let main = choices[scope.bundleID] else { return "仅扩展手动选择" }
-        let count = Set(choices.values).count
-        return count == 1 ? main : "已选 \(count) 个组"
+    private func groupRow(_ scope: GroupScope) -> some View {
+        let draft = currentGroups
+        let failed = failedGroupScope == scope
+        let cached = installsExistingSignedArtifact
+        let names = cached ? Set(previousGroups.values).sorted() : draft?.resolved.names ?? []
+        let unmatched = draft?.resolved.hasUnmatched == true && !cached
+        let value = if !names.isEmpty { names.joined(separator: "\n") }
+            else if failed { "点按重新读取" }
+            else if draft == nil { "匹配中…" }
+            else if unmatched { "未使用替代组" }
+            else { "自动匹配" }
+        return Button {
+            hasOpenedSigningEditor = true
+            if failed {
+                failedGroupScope = nil
+                groupRetry += 1
+            } else if draft != nil {
+                groupEditor = scope
+            }
+        } label: {
+            summaryRow(title: "App Group", value: value, monospaced: !names.isEmpty,
+                       showsDisclosure: true, wrapsValue: !names.isEmpty)
+        }
+        .buttonStyle(.plain)
+        .disabled(!failed && draft == nil)
+        .accessibilityIdentifier("signing.appGroups")
     }
 
     private var installsExistingSignedArtifact: Bool {
         guard isPendingInstall, !requiresMemoryResign,
-              groupDraft == nil || CertificateAppGroups.permitsCachedSelection(groupDraft?.choices, saved: previousGroups),
+              currentGroups?.edited != true || CertificateAppGroups.permitsCachedSelection(
+                  currentGroups?.resolved.choices, saved: previousGroups),
               SignedArtifactSnapshot.canReuseCustomization(workingApp) else { return false }
         let signed = SignedArtifactSnapshot.installationValidationRecord(from: workingApp)
         if useImportedCertificate, let requested = paidBundleIDDraft, requested != signed.mappedBundleIdentifier { return false }
@@ -1141,7 +1199,7 @@ struct AppSigningSheet: View {
         if installsExistingSignedArtifact { return false }
         if let status = footerStatus { return status != .unknown || checkingCertificates }
         if selectionPrompt != nil { return true }
-        if useImportedCertificate { return paidBundleIDHint != nil }
+        if useImportedCertificate { return paidBundleIDHint != nil || preparingGroups }
         return resolvedSelectedAccountID != nil && bundleIDValidationError != nil
     }
 
@@ -1157,6 +1215,7 @@ struct AppSigningSheet: View {
         if usesLockedCertificate, !useImportedCertificate {
             return "前往签名证书"
         }
+        if preparingGroups { return "正在匹配 App Group" }
         if useImportedCertificate { return isRenewal || isPendingUpdate ? "重新签名并安装" : "签名并安装" }
         if resolvedSelectedAccountID == nil { return accountRoute == .addAccount ? "添加 Apple ID" : "前往 Apple ID" }
         if isPendingInstall { return "签名并安装" }
@@ -1563,155 +1622,50 @@ struct BundleIDEditorDraft {
     }
 }
 
-/// Shown inline in place of progress so no second sheet races the signing drawer.
-private struct CertificateGroupReview: View {
-    let review: CertificateAppGroups.Review
-    let cancel: () -> Void
-    let confirm: (CertificateAppGroups.Choices) -> Void
-    @State private var choices: CertificateAppGroups.Choices
-    @State private var edited: Set<String> = []
-
-    init(review: CertificateAppGroups.Review, cancel: @escaping () -> Void,
-         confirm: @escaping (CertificateAppGroups.Choices) -> Void) {
-        self.review = review
-        self.cancel = cancel
-        self.confirm = confirm
-        _choices = State(initialValue: review.suggestions)
-    }
-
-    var body: some View {
-        SealDrawer(title: "确认 App Group", heightTier: .standard, appliesFixedHeight: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("原组未匹配。只为信任的应用选组，同组应用可以共享数据。")
-                    .font(.subheadline)
-                ForEach(review.items, id: \.target.bundleID) { item in
-                    let id = item.target.bundleID
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(id == review.mainID ? "主应用" : "扩展").font(.headline)
-                        if id != review.mainID {
-                            Text(verbatim: id).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        if item.target.options.isEmpty {
-                            Text("描述文件没有可选的授权组。").foregroundStyle(Color.sealWarning)
-                        } else {
-                            Menu {
-                                ForEach(item.target.options, id: \.self) { group in
-                                    Button { review.select(group, for: id, choices: &choices, edited: &edited) } label: {
-                                        let tag = review.occupied.contains(group) ? "（其他应用在用）"
-                                            : group == item.suggested ? "（推荐）" : ""
-                                        if choices[id] == group {
-                                            Label(group + tag, systemImage: "checkmark")
-                                        } else { Text(verbatim: group + tag) }
-                                    }
-                                }
-                                Button("不使用替代组") {
-                                    review.select(nil, for: id, choices: &choices, edited: &edited)
-                                }
-                            } label: {
-                                HStack {
-                                    Text(verbatim: choices[id] ?? "不使用替代组")
-                                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                                    Spacer()
-                                    Image(systemName: "chevron.up.chevron.down")
-                                }
-                                .frame(minHeight: 44)
-                            }
-                            .tint(Color.sealAccent)
-                            if let group = choices[id] {
-                                if review.occupied.contains(group) {
-                                    Text("其他应用正在使用此组，请确认是否要共享数据。")
-                                        .font(.footnote).foregroundStyle(Color.sealWarning)
-                                } else if group == item.suggested {
-                                    Text("已推荐，可直接确认签名。").font(.footnote).foregroundStyle(.secondary)
-                                }
-                            } else if item.suggested == nil {
-                                Text("没有合适的推荐组，可点上方手动选择。").font(.footnote).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .sealContentCard(.compact)
-                }
-                Text(choices.count < review.items.count
-                     ? "未选组的应用或扩展仍可签名，依赖共享数据的功能可能无法使用。"
-                     : "如果应用只识别原组名，替代组可能无法使用。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        } footer: {
-            HStack(spacing: 12) {
-                Button("取消", action: cancel).sealOutlineAction(cornerRadius: 12)
-                Button(choices.isEmpty ? "继续签名" : "确认并签名") { confirm(choices) }
-                    .sealPrimaryAction(cornerRadius: 12)
-            }
-        }
-    }
-}
-
 private struct CertificateGroupEditor: View {
-    let app: AppRecord
-    let identity: ImportedSigningCertificate
-    let bundleID: String
-    let viewModel: AppsViewModel
-    let initial: CertificateAppGroups.Choices
-    let save: (CertificateAppGroups.Choices) -> Void
-
+    let preview: CertificateAppGroups.Preview
+    let save: (CertificateAppGroups.Selection) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var targets: [CertificateAppGroups] = []
-    @State private var choices: CertificateAppGroups.Choices = [:]
-    @State private var failed = false
-    @State private var attempt = 0
+    @State private var selection: CertificateAppGroups.Selection
+
+    init(preview: CertificateAppGroups.Preview, initial: CertificateAppGroups.Selection,
+         save: @escaping (CertificateAppGroups.Selection) -> Void) {
+        self.preview = preview
+        self.save = save
+        _selection = State(initialValue: initial)
+    }
 
     var body: some View {
-        SealDrawer(title: "App Group", heightTier: .standard) {
-            if failed {
-                Text("无法读取应用权限，请检查原始 IPA 和可用空间。")
-                    .foregroundStyle(.secondary)
-                Button("重新读取") { attempt += 1 }.tint(.sealAccent)
-            } else if targets.isEmpty {
-                ProgressView("正在读取应用权限").frame(maxWidth: .infinity)
-            } else {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("只为信任的应用选组。同组应用可以访问彼此的共享数据。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    ForEach(targets, id: \.bundleID) { target in
-                        targetCard(target)
-                    }
-                    Text("手动选择会保留已匹配的组。应用若只识别原组名，换组后仍可能无法使用。")
-                        .font(.footnote).foregroundStyle(.secondary)
+        let result = preview.resolve(selection)
+        return SealDrawer(title: "App Group", heightTier: .standard) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("同组应用可共享数据，请仅为信任的应用选组。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                ForEach(preview.targets, id: \.bundleID) { target in
+                    targetCard(target, result: result)
                 }
+                Text("手动选择会保留已匹配的组。应用若只识别原组名，换组后仍可能无法使用。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         } footer: {
             HStack(spacing: 12) {
                 Button("取消") { dismiss() }.sealOutlineAction(cornerRadius: 12)
                 Button("保存") {
-                    save(choices)
+                    save(selection)
                     dismiss()
                 }
                 .sealPrimaryAction(cornerRadius: 12)
-                .disabled(targets.isEmpty)
-            }
-        }
-        .task(id: attempt) {
-            failed = false
-            do {
-                let list = try await viewModel.previewAppGroups(for: app, identity: identity, bundleID: bundleID)
-                try Task.checkCancellation()
-                choices = initial.filter { id, choice in
-                    list.contains { $0.bundleID == id && $0.options.contains(choice) }
-                }
-                targets = list
-            } catch {
-                if !Task.isCancelled { failed = true }
             }
         }
     }
 
-    private func targetCard(_ target: CertificateAppGroups) -> some View {
+    private func targetCard(_ target: CertificateAppGroups, result: CertificateAppGroups.Resolution) -> some View {
         let id = target.bundleID
-        let current = choices[id]
+        let manual = selection.manual[id]
+        let skipped = selection.skipped.contains(id)
         let missing = target.original.filter { !target.retained.contains($0) }
         return VStack(alignment: .leading, spacing: 0) {
-            Text(id == bundleID ? "主应用" : "扩展").font(.headline)
+            Text(id == preview.mainID ? "主应用" : "扩展").font(.headline)
             Text(id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             if target.original.isEmpty {
                 Text("原包未声明 App Group").font(.footnote).foregroundStyle(.secondary).padding(.top, 8)
@@ -1722,21 +1676,27 @@ private struct CertificateGroupEditor: View {
                     .textSelection(.enabled).padding(.top, 8)
             }
             Divider().padding(.top, 12)
-            option("自动匹配", selected: current == nil) { choices[id] = nil }
-            if current == nil && target.needsReplacement && !target.options.isEmpty {
-                Text("没有同名组，签名时可确认替代组。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            option("自动匹配", selected: manual == nil && !skipped) { selection.select(nil, for: id) }
+            if let group = result.automatic[id] {
+                Text(verbatim: "将使用 " + group).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 6)
+            } else if target.needsReplacement && manual == nil && !skipped && !target.options.isEmpty {
+                Text("没有合适的推荐组，可在下方选择。").font(.footnote).foregroundStyle(.secondary)
+            }
+            if target.needsReplacement && !target.options.isEmpty {
+                Divider()
+                option("不使用替代组", selected: skipped) { selection.skip(id) }
             }
             ForEach(target.options, id: \.self) { group in
                 Divider()
-                option(group, selected: current == group) { choices[id] = group }
+                let suffix = preview.occupied.contains(group) ? "（其他应用在用）" : ""
+                option(group + suffix, selected: manual == group) { selection.select(group, for: id) }
             }
             if target.options.isEmpty {
                 Text("没有可选的授权组").font(.footnote).foregroundStyle(.secondary)
             }
-            if id == bundleID, let current, targets.count > 1 {
-                let available = targets.dropFirst().filter { $0.options.contains(current) }
-                let sharing = available.filter { $0.planned(selecting: choices[$0.bundleID])?.contains(current) == true }
+            if id == preview.mainID, let current = result.choices[id], preview.targets.count > 1 {
+                let available = preview.targets.filter { $0.bundleID != id && $0.options.contains(current) }
+                let sharing = available.filter { $0.planned(selecting: result.choices[$0.bundleID])?.contains(current) == true }
                 Text("可使用此组的扩展 \(available.count) 个，已使用 \(sharing.count) 个。")
                     .font(.footnote).foregroundStyle(.secondary).padding(.top, 6)
             }

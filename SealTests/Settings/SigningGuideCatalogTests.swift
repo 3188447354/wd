@@ -157,7 +157,7 @@ struct SigningGuideCatalogTests {
             #expect(steps.contains(label), "Missing \(label)")
         }
         let answers = article.answers.map(\.text).joined()
-        for item in ["Apple ID 自签", "通配符", "使用阅读的 Bundle ID 签名", "无法覆盖原应用", "自动匹配", "确认并签名", "「App Group」"] {
+        for item in ["Apple ID 自签", "通配符", "使用阅读的 Bundle ID 签名", "无法覆盖原应用", "自动匹配", "「签名并安装」", "「App Group」", "同组应用可共享数据"] {
             #expect(answers.contains(item), "Missing \(item)")
         }
         let index = SigningGuideSearchIndex(groups)

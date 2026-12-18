@@ -215,25 +215,85 @@ extension SigningCompatibilityTests {
         }
     }
 
-    @Test func mainGroupChangesFollowUntouchedSharedExtensionsOnly() throws {
+    @Test func mainGroupChangesFollowUntouchedSharedExtensionsOnly() {
         let main = target("app", "group.old", ["group.a", "group.b", "group.c"])
         let ext = target("app.ext", "group.old", ["group.a", "group.b"])
         let other = target("app.other", "group.other", ["group.d"])
-        let review = try #require(CertificateAppGroups.review([main, ext, other], mainID: "app",
-                                                              explicit: [:], previous: [:], occupied: []))
-        var choices = review.suggestions
-        var edited: Set<String> = []
-        review.select("group.b", for: "app", choices: &choices, edited: &edited)
-        #expect(choices == ["app": "group.b", "app.ext": "group.b", "app.other": "group.d"])
-        review.select("group.c", for: "app", choices: &choices, edited: &edited)
-        #expect(choices["app.ext"] == nil)
-        review.select("group.a", for: "app.ext", choices: &choices, edited: &edited)
-        review.select("group.b", for: "app", choices: &choices, edited: &edited)
-        #expect(choices["app.ext"] == "group.a")
-        review.select(nil, for: "app.ext", choices: &choices, edited: &edited)
-        review.select("group.a", for: "app", choices: &choices, edited: &edited)
-        #expect(choices["app.ext"] == nil)
-        #expect(review.accepts(choices))
+        let preview = CertificateAppGroups.Preview(mainID: "app", targets: [main, ext, other],
+                                                   previous: [:], occupied: [], saved: [:])
+        var selection = preview.initial
+        selection.select("group.b", for: "app")
+        #expect(preview.resolve(selection).choices == ["app": "group.b", "app.ext": "group.b", "app.other": "group.d"])
+        selection.select("group.c", for: "app")
+        #expect(preview.resolve(selection).choices["app.ext"] == nil)
+        selection.select("group.a", for: "app.ext")
+        selection.select("group.b", for: "app")
+        #expect(preview.resolve(selection).choices["app.ext"] == "group.a")
+        selection.skip("app.ext")
+        selection.select("group.a", for: "app")
+        #expect(preview.resolve(selection).choices["app.ext"] == nil)
+        selection.select(nil, for: "app.ext")
+        #expect(preview.resolve(selection).automatic["app.ext"] == "group.a")
+    }
+
+    @Test func inlinePreviewUsesOneSelectionForBothDisplayAndSigning() throws {
+        let main = target("app", "group.unavailable", ["group.a", "group.b"])
+        let preview = CertificateAppGroups.Preview(mainID: "app", targets: [main], previous: [:],
+                                                   occupied: ["group.a"], saved: [:])
+        var selection = preview.initial
+        let automatic = preview.resolve(selection)
+        #expect(automatic.newGroups == ["group.b"])
+        #expect(automatic.names == ["group.b"])
+        #expect(automatic.automatic == automatic.choices)
+        #expect(automatic.choices == ["app": "group.b"])
+        #expect(!automatic.usesOccupied && !automatic.hasUnmatched)
+        selection.select("group.a", for: "app")
+        let manual = preview.resolve(selection)
+        #expect(manual.automatic.isEmpty && manual.usesOccupied)
+        #expect(manual.names == ["group.a"])
+        #expect(manual.choices == ["app": "group.a"])
+        for snapshot in [automatic, manual] {
+            let selected = try #require(snapshot.choices[main.bundleID])
+            let planned = try #require(main.planned(selecting: selected))
+            #expect(planned == [selected])
+            #expect(CertificateAppGroups.matchesSignature(planned, expected: planned, preferred: selected))
+            #expect(!CertificateAppGroups.matchesSignature(["group.changed"], expected: planned, preferred: selected))
+        }
+        selection.skip("app")
+        let skipped = preview.resolve(selection)
+        #expect(skipped.hasUnmatched && skipped.newGroups.isEmpty && skipped.choices.isEmpty)
+        selection.select(nil, for: "app")
+        #expect(preview.resolve(selection) == automatic)
+    }
+
+    @Test func restoredSelectionsAreScopedToTheActualTargetAndGrant() {
+        let main = target("app", "group.original", ["group.a", "group.b"])
+        let saved = ["app": "group.b", "app.removed": "group.a"]
+        let update = CertificateAppGroups.Preview(mainID: "app", targets: [main], previous: [:],
+                                                  occupied: [], saved: saved)
+        let result = update.resolve(update.initial)
+        #expect(result.choices == ["app": "group.b"])
+        #expect(result.newGroups.isEmpty)
+        let next = target("app", "group.original", ["group.new"])
+        let changed = CertificateAppGroups.Preview(mainID: "app", targets: [next], previous: [:],
+                                                   occupied: [], saved: saved)
+        #expect(changed.initial.manual.isEmpty)
+        #expect(changed.resolve(changed.initial).newGroups == ["group.new"])
+        #expect(next.planned(selecting: result.choices["app"]) == nil)
+    }
+
+    @Test func noReplacementNeededDoesNotProposeNewSharedAccess() {
+        let exact = target("app", "group.existing", ["group.existing", "group.spare"])
+        let unrelated = target("app.ext", "", ["group.spare"])
+        let unavailable = target("app.helper", "group.original", [])
+        let preview = CertificateAppGroups.Preview(mainID: "app", targets: [exact, unrelated, unavailable],
+                                                   previous: [:], occupied: [], saved: [:])
+        let result = preview.resolve(preview.initial)
+        #expect(result.choices.isEmpty && result.newGroups.isEmpty && result.hasUnmatched)
+        #expect(result.names == ["group.existing"])
+        #expect(exact.planned(selecting: result.choices["app"]) == ["group.existing"])
+        #expect(unrelated.planned(selecting: result.choices["app.ext"]) == [])
+        #expect(unavailable.planned(selecting: result.choices["app.helper"]) == [])
     }
 
     @Test func noActionableOptionsDoNotPauseOrSuppressOtherTargets() throws {

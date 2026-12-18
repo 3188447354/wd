@@ -76,8 +76,8 @@ struct SelfAppRegistrarPendingUpdateProtectionTests {
 
     // MARK: - 集成：回前台/启动自注册不得删待更新记录及其文件
 
-    @Test
-    func registrationPreservesPendingUpdateSourceAndFileWhileCleaningOtherDuplicates() async throws {
+    @Test(arguments: ["1.1", "0.9"])
+    func registrationPreservesPendingUpdateSourceAndFileWhileCleaningOtherDuplicates(version: String) async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "SealPendingUpdateProtection-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -103,7 +103,7 @@ struct SelfAppRegistrarPendingUpdateProtectionTests {
         installed.isPinned = true
         _ = try writeIPA(for: installed.id, contents: "installed")
 
-        var pending = makeRecord(version: "1.1", buildNumber: "2")
+        var pending = makeRecord(version: version, buildNumber: "2")
         pending.state = .imported
         pending.isPinned = true
         pending.replacesInstalledAppID = installed.id
@@ -212,14 +212,30 @@ struct SelfAppRegistrarPendingUpdateProtectionTests {
 
     @Test
     func staleRenewalCannotInstallOlderSeal() throws {
+        let running = "1.1.1.69"
+        let old = makeRecord(version: "1.1.1.57", buildNumber: "1")
+        let current = makeRecord(version: running, buildNumber: "1")
         #expect(throws: ImportFailure.self) {
-            try SealReplacementVersion.validate("1.1.1.57", running: "1.1.1.58")
+            try SelfAppPendingUpdateProtection.validateRenewalSource(old, runningVersion: running)
         }
         #expect(throws: ImportFailure.self) {
-            try SealReplacementVersion.validate("1.1.1.58", running: "1.1.2", installedRenewal: true)
+            try SelfAppPendingUpdateProtection.validateRenewalSource(
+                current, packageVersion: old.version, runningVersion: running
+            )
         }
-        try SealReplacementVersion.validate("1.1.1.58", running: "1.1.1.58", installedRenewal: true)
-        try SealReplacementVersion.validate("1.1.2", running: "1.1.1.58")
+        try SelfAppPendingUpdateProtection.validateRenewalSource(current, runningVersion: running)
+    }
+
+    @Test(arguments: ["1.1.1.17", "1.1.1.57", "1.1.17", "1.1.1.69", "1.1.2", "1.1-beta"])
+    func explicitReplacementHasNoMinimumVersion(version: String) throws {
+        var pending = makeRecord(version: version, buildNumber: "1")
+        pending.state = .imported
+        pending.replacesInstalledAppID = UUID()
+        try SelfAppPendingUpdateProtection.validateRenewalSource(pending, runningVersion: "1.1.1.69")
+        pending.state = .signed
+        try SelfAppPendingUpdateProtection.validateRenewalSource(
+            pending, packageVersion: version, runningVersion: "1.1.1.69"
+        )
     }
 
     // MARK: - 夹具

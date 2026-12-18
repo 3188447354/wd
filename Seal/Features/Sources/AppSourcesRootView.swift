@@ -939,6 +939,7 @@ private struct AppSourceDetailView: View {
     @State private var openedInitialApp = false
     @State private var appPresentation: AppSourcePresentation?
     @State private var pendingDetailImport: (() -> Void)?
+    @State private var pendingSwitch: SourceDownloadSwitch?
     @State private var ipaExport: SourceIPAExportRequest?
     @State private var pluginShare: SourcePluginShare?
     @State private var errorMessage: String?
@@ -949,7 +950,7 @@ private struct AppSourceDetailView: View {
     @State private var categoryHeaderHeight: CGFloat = 50
     @State private var announcementExpanded = true
     @State private var page = SourceAppListPage()
-    // 按本次目录条目保留版本选择，切换分类重建网格时不回到默认版本。
+    // 列表和详情按下载记录共用选择，刷新临时下载链接时也能保留。
     @State private var selectedVersions: [String: AppSourceVersion] = [:]
     @State private var sourceCategoryNames: [String] = []
     @State private var isFilteringApps = true
@@ -1197,6 +1198,7 @@ private struct AppSourceDetailView: View {
         }
         .sourcePluginShare($pluginShare)
         .modifier(SourceIPAExportPresenter(downloads: viewModel, request: $ipaExport))
+        .modifier(SourceDownloadSwitchAlert(downloads: viewModel, pending: $pendingSwitch, onExport: { ipaExport = $0 }))
         .sheet(item: $appPresentation, onDismiss: {
             let next = pendingDetailImport
             pendingDetailImport = nil
@@ -1208,6 +1210,7 @@ private struct AppSourceDetailView: View {
                     SourceCatalogAppDetailSheet(
                         viewModel: viewModel, source: source, initialApp: app,
                         displayedVersion: version,
+                        selectedVersion: $selectedVersions[AppSourceDownloadStatus.key(app: app, source: source)],
                         isInMaintenance: isInMaintenance,
                         onOpenDevice: onOpenDevice,
                         onDownload: performDetailDownloadAction
@@ -1613,6 +1616,7 @@ private struct AppSourceDetailView: View {
     }
 
     private func sourceAppRow(_ app: AppSourceApp, source: AppSourceSubscription) -> some View {
+        let id = AppSourceDownloadStatus.key(app: app, source: source)
         return SourceAppRow(
             app: app,
             source: source,
@@ -1621,8 +1625,7 @@ private struct AppSourceDetailView: View {
             onUnlock: { appPresentation = .unlock(app) },
             availability: viewModel.canRequestSourceDownload(for: app, from: source) ? (false, true) : nil,
             downloads: viewModel, ipaExport: $ipaExport,
-            downloadID: AppSourceDownloadStatus.key(app: app, source: source),
-            selectedVersion: $selectedVersions[app.id]
+            downloadID: id, selectedVersion: $selectedVersions[id], pendingSwitch: $pendingSwitch
         )
     }
 
@@ -1719,8 +1722,12 @@ private struct AppSourceDetailView: View {
         _ app: AppSourceApp, source: AppSourceSubscription, version: AppSourceVersion
     ) {
         guard maintenanceRecovery == nil else { return }
-        if viewModel.sourceDownloadStatus(for: app, from: source)?.phase == .ready {
-            pendingDetailImport = { performSourceDownloadAction(app, source: source, version: version) }
+        if let item = viewModel.sourceDownloadStatus(for: app, from: source)?.displayed(for: version, in: app),
+           item.phase == .ready {
+            pendingDetailImport = {
+                guard viewModel.sourceDownloadStatus(id: item.id) == item else { return }
+                performSourceDownloadAction(app, source: source, version: version)
+            }
             appPresentation = nil
         } else {
             performSourceDownloadAction(app, source: source, version: version)
@@ -1835,6 +1842,59 @@ private struct SourceVersionMenu: View {
     }
 }
 
+struct SourceDownloadSwitch {
+    let previous: AppSourceDownloadStatus
+    let version: AppSourceVersion
+    let app: AppSourceApp
+    let source: AppSourceSubscription
+    var export: SourceIPAExportRequest.Destination? = nil
+
+    var message: String {
+        let old = previous.version.pickerTitle
+        let target = version.pickerTitle
+        if previous.phase == .ready {
+            return "下载 \(target) 将删除已下载的 \(old) 文件。"
+        }
+        return "下载 \(target) 将清除 \(old) 的下载进度。"
+    }
+}
+
+/// Keep confirmation and errors on the screen even if a catalog refresh recycles the row.
+struct SourceDownloadSwitchAlert: ViewModifier {
+    let downloads: AppSourcesViewModel
+    @Binding var pending: SourceDownloadSwitch?
+    var onExport: ((SourceIPAExportRequest) -> Void)? = nil
+    @State private var failure: String?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("切换下载版本？", isPresented: Binding(
+                get: { pending != nil }, set: { if !$0 { pending = nil } }
+            ), presenting: pending) { change in
+                Button("取消", role: .cancel) {}
+                Button("切换并下载", role: .destructive) {
+                    Task { @MainActor in
+                        do {
+                            try await downloads.replaceSourceDownload(
+                                change.previous, with: change.version, app: change.app, source: change.source,
+                                onAccessRequired: { downloads.openSourceDestination($0) { failure = $0 } }
+                            )
+                            if let destination = change.export {
+                                onExport?(.init(destination: destination, app: change.app, source: change.source,
+                                                version: change.version, waiting: true))
+                            }
+                        } catch { failure = error.localizedDescription }
+                    }
+                }
+            } message: { Text($0.message) }
+            .alert("无法切换版本", isPresented: Binding(
+                get: { failure != nil }, set: { if !$0 { failure = nil } }
+            )) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(failure ?? "") }
+    }
+}
+
 struct SourceAppRow: View {
     let app: AppSourceApp
     let source: AppSourceSubscription
@@ -1846,29 +1906,13 @@ struct SourceAppRow: View {
     @Binding var ipaExport: SourceIPAExportRequest?
     let downloadID: String
     @Binding var selectedVersion: AppSourceVersion?
+    @Binding var pendingSwitch: SourceDownloadSwitch?
 
     private var downloadStatus: AppSourceDownloadStatus? { downloads.sourceDownloadStatus(id: downloadID) }
     private var isImporting: Bool { downloads.importingSourceDownloadID == downloadID }
 
     private var canFetchVersionLinks: Bool {
         availability?.downloadable == true
-    }
-    private func resolveVersion(_ versions: [AppSourceVersion], status: AppSourceDownloadStatus?,
-                                baseURL: URL?) -> AppSourceVersion? {
-        if let status, status.locksVersion { return status.version }
-        if let selectedVersion {
-            if versions.contains(selectedVersion) { return selectedVersion }
-            if let current = versions.first(where: {
-                $0.matchesSelectedDownload(selectedVersion) && (canFetchVersionLinks || $0.hasAcquisition(relativeTo: baseURL))
-            }) {
-                return current
-            }
-        }
-        if let previous = status?.version, versions.contains(previous) { return previous }
-        if !isLocked, versions.count > 1, let downloadable = versions.first(where: { $0.hasAcquisition(relativeTo: baseURL) }) {
-            return downloadable
-        }
-        return versions.first
     }
 
     private var isLocked: Bool { availability?.locked ?? app.isLocked }
@@ -1893,6 +1937,7 @@ struct SourceAppRow: View {
             if versions.count > 1, !locked {
                 SourceVersionMenu(versions: versions, selected: version, canSelect: {
                     isLocked || canFetchVersionLinks || $0.hasAcquisition(relativeTo: source.url)
+                        || downloadStatus?.matchesActionVersion($0, in: app) == true
                 }) { selectedVersion = $0 }
             } else {
                 Text(version.pickerTitle)
@@ -1903,11 +1948,13 @@ struct SourceAppRow: View {
     }
 
     var body: some View {
-        let versions = app.compatibleVersions
         let baseURL = source.url
         let transfer = downloadStatus
-        let version = resolveVersion(versions, status: transfer, baseURL: baseURL)
-        let status = transfer?.displayed(for: version)
+        let switching = downloads.isSwitchingSourceDownload(id: downloadID)
+        let versions = app.catalogVersions(including: transfer)
+        let version = app.catalogSelection(in: versions, selected: selectedVersion, status: transfer,
+                                           sourceURL: baseURL, locked: isLocked)
+        let status = transfer?.displayed(for: version, in: app)
         let externalAction = version?.externalAction(relativeTo: baseURL) ?? status?.externalAction
         let canDownload = status != nil || externalAction != nil || canFetchVersionLinks
             || version?.hasAcquisition(relativeTo: baseURL) == true
@@ -1933,7 +1980,7 @@ struct SourceAppRow: View {
                 .buttonStyle(.plain)
 
                 HStack(spacing: 4) {
-                    versionLabel(version, versions: versions, locked: transfer?.locksVersion == true).layoutPriority(1)
+                    versionLabel(version, versions: versions, locked: transfer?.locksVersion == true || switching).layoutPriority(1)
                     if !details.isEmpty { Text("· " + details) }
                 }
                 .font(.system(size: 12))
@@ -1954,10 +2001,14 @@ struct SourceAppRow: View {
                 if isLocked {
                     onUnlock()
                 } else if let version {
-                    onGet(version)
+                    if let transfer, transfer.requiresReplacement(for: version, in: app) {
+                        pendingSwitch = .init(previous: transfer, version: version, app: app, source: source)
+                    } else { onGet(version) }
                 }
             } label: {
-                if isImporting {
+                if switching {
+                    ProgressView().frame(minWidth: 74, minHeight: 44).accessibilityLabel("正在切换版本")
+                } else if isImporting {
                     ProgressView()
                         .frame(minWidth: 74, minHeight: 44)
                         .accessibilityLabel("正在导入")
@@ -1968,7 +2019,7 @@ struct SourceAppRow: View {
                 }
             }
             .buttonStyle(.plain)
-            .disabled(isImporting || !canAct || status?.phase == .preparing || status?.phase == .cancelling)
+            .disabled(isImporting || switching || !canAct || status?.phase == .preparing || status?.phase == .cancelling)
             .opacity(canAct ? 1 : 0.45)
         }
         .padding(14)
@@ -1990,12 +2041,17 @@ struct SourceAppRow: View {
     }
 
     private var exportUnavailable: Bool {
-        isImporting || ipaExport != nil || downloadStatus?.phase == .cancelling
+        isImporting || ipaExport != nil || downloadStatus?.phase == .cancelling || downloads.isSwitchingSourceDownload(id: downloadID)
     }
 
     private func export(_ version: AppSourceVersion, to destination: SourceIPAExportRequest.Destination) {
         guard !exportUnavailable else { return }
         guard !isLocked else { onUnlock(); return }
+        if let current = downloadStatus, current.requiresReplacement(for: version, in: app),
+           destination != .liveContainer || !downloads.canImportIntoLiveContainer(version, app: app, from: source) {
+            pendingSwitch = .init(previous: current, version: version, app: app, source: source, export: destination)
+            return
+        }
         ipaExport = SourceIPAExportRequest(destination: destination, app: app, source: source, version: version)
     }
 
@@ -2014,9 +2070,8 @@ private struct SourceDownloadBytesLabel: View {
     var isPaused = false
 
     var body: some View {
-        // 暂停优先于一切进度文案；还没收到字节时不下发 "0 KB"。
         if isPaused {
-            Text("已暂停")
+            Text(progress.fractionCompleted.map { "已暂停 · \(Int($0 * 100))%" } ?? "已暂停")
                 .font(.caption)
                 .foregroundStyle(Color.sealTextSecondary)
                 .lineLimit(1)
@@ -2861,7 +2916,7 @@ private struct SourceDownloadProductDetail: View {
             app: item.app, sourceIconURL: item.source.iconURL, sourceURL: item.source.url,
             sourceFormat: item.source.sourceFormat, unlockURL: nil,
             availability: (false, status != nil),
-            displayedVersion: item.version, downloadStatus: status,
+            displayedVersion: item.version, downloadStatus: status, isDownloadRecord: true,
             isDownloadActionInProgress: isImporting,
             onDownload: { _ in onAction() }
         )
@@ -2994,27 +3049,38 @@ private struct SourceCatalogAppDetailSheet: View {
     let source: AppSourceSubscription
     let initialApp: AppSourceApp
     let displayedVersion: AppSourceVersion?
+    @Binding var selectedVersion: AppSourceVersion?
     let isInMaintenance: Bool
     let onOpenDevice: () -> Void
     let onDownload: (AppSourceApp, AppSourceSubscription, AppSourceVersion) -> Void
     @State private var showsUnlock = false
+    @State private var pendingSwitch: SourceDownloadSwitch?
 
     var body: some View {
         let current = viewModel.source(id: source.id) ?? source
         let app = initialApp.matchingSourceEntry(in: current.apps) ?? initialApp
+        let id = AppSourceDownloadStatus.key(app: app, source: current)
+        let status = viewModel.sourceDownloadStatus(id: id)
         SourceAppProductDetailView(
             app: app,
             sourceIconURL: current.iconURL, sourceURL: current.url,
             sourceFormat: current.sourceFormat,
             unlockURL: current.accessURL(for: app) ?? current.webRedemptionURL,
             availability: viewModel.canRequestSourceDownload(for: app, from: current) ? (false, true) : nil,
-            displayedVersion: displayedVersion,
-            downloadStatus: viewModel.sourceDownloadStatus(for: app, from: current),
-            isDownloadActionInProgress: viewModel.importingSourceDownloadID == AppSourceDownloadStatus.key(app: app, source: current),
+            displayedVersion: selectedVersion ?? displayedVersion,
+            downloadStatus: status,
+            isSwitching: viewModel.isSwitchingSourceDownload(id: id),
+            isDownloadActionInProgress: viewModel.importingSourceDownloadID == id,
             isInMaintenance: isInMaintenance,
-            onDownload: { onDownload(app, current, $0) },
+            onSelectVersion: { selectedVersion = $0 },
+            onDownload: { version in
+                if let status, status.requiresReplacement(for: version, in: app) {
+                    pendingSwitch = .init(previous: status, version: version, app: app, source: current)
+                } else { onDownload(app, current, version) }
+            },
             onUnlock: { showsUnlock = true }
         )
+        .modifier(SourceDownloadSwitchAlert(downloads: viewModel, pending: $pendingSwitch))
         .sheet(isPresented: $showsUnlock) {
             SourceCardUnlockSheet(
                 app: app, source: current, viewModel: viewModel,
@@ -3039,22 +3105,22 @@ struct SourceAppProductDetailView: View {
     var availability: (locked: Bool, downloadable: Bool)? = nil
     var displayedVersion: AppSourceVersion? = nil
     var downloadStatus: AppSourceDownloadStatus? = nil
+    var isDownloadRecord = false
+    var isSwitching = false
     var isDownloadActionInProgress = false
     var isInMaintenance = false
+    var onSelectVersion: ((AppSourceVersion) -> Void)? = nil
     var onDownload: ((AppSourceVersion) -> Void)? = nil
     var onUnlock: (() -> Void)? = nil
 
-    @State private var selectedVersion: AppSourceVersion?
     @State private var showsFullDescription = false
 
+    private var versions: [AppSourceVersion] { app.catalogVersions(including: downloadStatus) }
+
     private var version: AppSourceVersion? {
-        if hasActiveVersion, let status = downloadStatus { return status.version }
-        guard let chosen = selectedVersion ?? displayedVersion else {
-            return isLocked ? app.selectedVersion
-                : (app.compatibleVersions.first { $0.hasAcquisition(relativeTo: sourceURL) } ?? app.selectedVersion)
-        }
-        let versions = app.compatibleVersions
-        return versions.first { $0 == chosen } ?? versions.first { $0.matchesSelectedDownload(chosen) } ?? app.selectedVersion
+        if isDownloadRecord { return downloadStatus?.version ?? displayedVersion }
+        return app.catalogSelection(in: versions, selected: displayedVersion, status: downloadStatus,
+                                    sourceURL: sourceURL, locked: isLocked)
     }
 
     private var isLocked: Bool { availability?.locked ?? app.isLocked }
@@ -3066,11 +3132,7 @@ struct SourceAppProductDetailView: View {
     }
 
     private var currentDownload: AppSourceDownloadStatus? {
-        downloadStatus?.displayed(for: version)
-    }
-
-    private var hasActiveVersion: Bool {
-        downloadStatus?.locksVersion == true
+        downloadStatus?.displayed(for: version, in: app)
     }
 
 
@@ -3284,7 +3346,7 @@ struct SourceAppProductDetailView: View {
                     Text(app.name).font(.title3.weight(.semibold)).lineLimit(2)
                     versionMetadata
                     if let progress = currentDownload?.progress {
-                        SourceDownloadBytesLabel(progress: progress)
+                        SourceDownloadBytesLabel(progress: progress, isPaused: currentDownload?.phase == .paused)
                     }
                     if let subtitle = app.subtitle {
                         Text(subtitle).font(.subheadline).foregroundStyle(Color.sealTextSecondary)
@@ -3339,10 +3401,11 @@ struct SourceAppProductDetailView: View {
 
     @ViewBuilder
     private var versionPicker: some View {
-        if app.compatibleVersions.count > 1, !hasActiveVersion {
-            SourceVersionMenu(versions: app.compatibleVersions, selected: version, canSelect: {
+        if let onSelectVersion, versions.count > 1, downloadStatus?.locksVersion != true, !isSwitching {
+            SourceVersionMenu(versions: versions, selected: version, canSelect: {
                 isLocked || availability?.downloadable == true || $0.hasAcquisition(relativeTo: sourceURL)
-            }) { selectedVersion = $0 }
+                    || downloadStatus?.matchesActionVersion($0, in: app) == true
+            }, select: onSelectVersion)
             .font(.footnote)
         } else {
             Text(version?.pickerTitle ?? "版本未知").font(.footnote.weight(.medium)).foregroundStyle(Color.sealTextSecondary)
@@ -3366,7 +3429,9 @@ struct SourceAppProductDetailView: View {
             .buttonStyle(.plain)
         } else if let version, let onDownload {
             Button { onDownload(version) } label: {
-                if isDownloadActionInProgress {
+                if isSwitching {
+                    ProgressView().frame(minWidth: 74, minHeight: 44).accessibilityLabel("正在切换版本")
+                } else if isDownloadActionInProgress {
                     ProgressView()
                         .frame(minWidth: 74, minHeight: 44)
                         .accessibilityLabel("正在导入")
@@ -3378,7 +3443,7 @@ struct SourceAppProductDetailView: View {
                 }
             }
             .buttonStyle(.plain)
-            .disabled(isDownloadActionInProgress || currentDownload?.phase == .preparing || currentDownload?.phase == .cancelling
+            .disabled(isSwitching || isDownloadActionInProgress || currentDownload?.phase == .preparing || currentDownload?.phase == .cancelling
                       || (currentDownload == nil && !canDownload))
             .opacity(currentDownload == nil && !canDownload ? 0.5 : 1)
         }
@@ -4064,7 +4129,11 @@ struct SourceIPAExportPresenter: ViewModifier {
 
     private func perform(_ item: SourceIPAExportRequest) async {
         let current = downloads.sourceDownloadStatus(id: item.downloadID)
-        let status = item.waiting ? current : current?.applicable(to: item.version)
+        let status = current?.applicable(to: item.version, in: item.app)
+        if item.waiting, current != nil, status == nil {
+            request = nil
+            return
+        }
         let direct = item.destination == .liveContainer && !item.waiting
             && downloads.canImportIntoLiveContainer(item.version, app: item.app, from: item.source)
         let step = item.step(for: status?.phase, canOpenDirectly: direct)

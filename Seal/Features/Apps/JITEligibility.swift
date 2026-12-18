@@ -5,9 +5,12 @@ import Foundation
 enum JITEligibility {
     static let key = "get-task-allow"
 
-    static func permission(in entitlements: [String: Any]?) -> Bool? {
+    // System inventories may expose only a subset of a process's entitlements.
+    // Only a complete executable signature can prove the key is absent.
+    static func permission(in entitlements: [String: Any]?, completeSignature: Bool = false) -> Bool? {
         guard let entitlements else { return nil }
-        guard let flag = entitlements[key] as? NSNumber else { return false }
+        guard let raw = entitlements[key] else { return completeSignature ? false : nil }
+        guard let flag = raw as? NSNumber else { return false }
         return flag == 1
     }
 
@@ -48,6 +51,49 @@ enum JITEligibility {
         func matches(_ record: AppRecord, requestedID: String) -> Bool {
             recordID == record.id && bundleID == requestedID && self == Install(record)
         }
+
+        func matchesMetadata(version: String?, build: String?, team: String?) -> Bool {
+            func matches(_ value: String?, _ expected: String?) -> Bool {
+                guard let value, !value.isEmpty, let expected, !expected.isEmpty else { return true }
+                return value.caseInsensitiveCompare(expected) == .orderedSame
+            }
+            return matches(version, self.version) && matches(build, self.build) && matches(team, self.team)
+        }
+    }
+
+    // Keep paired and local observations separate. A partial read cannot erase a
+    // decision, and a newer local read can correct an earlier local denial.
+    struct Evidence: Equatable, Sendable {
+        var identityMismatch = false
+        var paired: Bool?
+        var local: Bool?
+        var artifact: Bool?
+
+        var permission: Bool? {
+            if identityMismatch || paired == false || local == false { return false }
+            return paired ?? local ?? artifact
+        }
+
+        mutating func observeLocal(_ value: Bool?) {
+            if let value { local = value }
+        }
+
+        mutating func observeInventory(matches: Bool, permission: Bool?) {
+            guard matches else {
+                self = Evidence(identityMismatch: true)
+                return
+            }
+            identityMismatch = false
+            if let permission { paired = permission }
+        }
+    }
+
+    static func installedArtifact(_ app: AppRecord) -> (path: String, digest: String)? {
+        guard app.belongsInInstalledList, !app.isSeal, app.replacesInstalledAppID == nil,
+              app.pendingSignedSnapshot == nil, app.signedArtifactStatus == .installed,
+              app.lastInstalledAt != nil, let path = app.signedIPARelativePath, !path.isEmpty,
+              let digest = app.signedIPASHA256, !digest.isEmpty else { return nil }
+        return (path, digest)
     }
 
     static func canOffer(_ app: AppRecord, devicePermission: Bool? = nil, now: Date = Date()) -> Bool {

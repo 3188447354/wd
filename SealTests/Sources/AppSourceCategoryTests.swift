@@ -85,11 +85,90 @@ struct AppSourceCategoryTests {
         item.phase = .ready
         item.localURL = URL(fileURLWithPath: "/tmp/file.ipa")
         #expect(!item.isWebsiteOnly)
-        #expect(item.locksVersion)
+        #expect(!item.locksVersion)
+        #expect(item.requiresReplacement(for: ipa, in: app))
+        #expect(item.displayed(for: ipa, in: app) == nil)
         #expect(AppSourceDownloadStatus.isWebsiteOnly(phase: .needsAction, localURL: nil,
                                                      externalURL: link, version: ipa))
         #expect(!AppSourceDownloadStatus.isWebsiteOnly(phase: .failed, localURL: nil,
                                                       externalURL: nil, version: ipa))
+    }
+
+    @Test(arguments: [AppSourceDownloadStatus.Phase.paused, .ready])
+    func switchingVersionPreservesProgressAndFileUntilConfirmed(phase: AppSourceDownloadStatus.Phase) throws {
+        let catalog = try decode(#"""
+        {"name":"Test","apps":[{"name":"Demo","versions":[
+          {"version":"2.9","downloadURL":"https://example.com/b.ipa"},
+          {"version":"3.0","downloadURL":"https://example.com/a.ipa"},
+          {"version":"3.0","downloadAction":{"type":"web","url":"https://example.com/page"}}
+        ]}]}
+        """#)
+        let app = try #require(catalog.apps.first)
+        let source = AppSourceSubscription(id: UUID(), sourceURL: "https://example.com/catalog",
+                                           name: "Test", apps: [app], updatedAt: .now)
+        let other = app.versions[0], original = app.versions[1], website = app.versions[2]
+        let file = URL(fileURLWithPath: "/tmp/test.ipa")
+        var item = AppSourceDownloadStatus(id: AppSourceDownloadStatus.key(app: app, source: source),
+            app: app.metadataWithoutDownloadLinks, source: source, version: original,
+            downloadURL: try #require(original.downloadURL), phase: phase,
+            progress: .init(receivedBytes: 50, expectedBytes: 100), localURL: phase == .ready ? file : nil, message: nil)
+        let choices = app.catalogVersions(including: item)
+        #expect(choices == app.compatibleVersions)
+        func selection(_ selected: AppSourceVersion?) -> AppSourceVersion? {
+            app.catalogSelection(in: choices, selected: selected, status: item, sourceURL: source.url, locked: false)
+        }
+        #expect(!item.locksVersion)
+        #expect(selection(nil) == original)
+        #expect(selection(other) == other)
+        #expect(item.displayed(for: other, in: app) == nil)
+        #expect(item.applicable(to: other, in: app) == nil)
+        #expect(item.requiresReplacement(for: other, in: app))
+        #expect(!item.requiresReplacement(for: website, in: app))
+        #expect(item.displayed(for: website, in: app) == nil)
+        #expect(!item.requiresReplacement(for: original, in: app))
+        #expect(item.applicable(to: original, in: app) == item)
+        let restored = try #require(item.displayed(for: selection(original), in: app))
+        #expect(restored.progress?.fractionCompleted == 0.5)
+        #expect(restored.localURL == (phase == .ready ? file : nil))
+        for active in [AppSourceDownloadStatus.Phase.preparing, .downloading, .cancelling] {
+            item.phase = active
+            #expect(item.locksVersion)
+            #expect(selection(other) == original)
+            #expect(!item.requiresReplacement(for: other, in: app))
+        }
+        item.phase = .failed
+        #expect(!item.locksVersion)
+        #expect(selection(other) == other)
+        #expect(!item.requiresReplacement(for: other, in: app))
+    }
+
+    @Test
+    func retainedReleaseSurvivesRotatedLinksAndCatalogChanges() throws {
+        let oldCatalog = try decode(#"{"name":"Test","apps":[{"name":"Demo","version":"1","downloadURL":"https://example.com/a.ipa?t=1"}]}"#)
+        let app = try #require(oldCatalog.apps.first)
+        let original = try #require(app.selectedVersion)
+        let source = AppSourceSubscription(id: UUID(), sourceURL: "https://example.com/catalog",
+                                           name: "Test", apps: [app], updatedAt: .now)
+        let item = AppSourceDownloadStatus(id: AppSourceDownloadStatus.key(app: app, source: source),
+            app: app.metadataWithoutDownloadLinks, source: source, version: original,
+            downloadURL: try #require(original.downloadURL), phase: .paused, progress: nil, localURL: nil, message: nil)
+        let refreshed = try decode(#"{"name":"Test","apps":[{"name":"Demo","version":"1","downloadURL":"https://example.com/a.ipa?t=2"}]}"#)
+        let current = try #require(refreshed.apps.first)
+        #expect(current.catalogVersions(including: item).count == 1)
+        #expect(item.displayed(for: current.selectedVersion, in: current) == item)
+        let changed = try decode(#"{"name":"Test","apps":[{"name":"Demo","version":"2","downloadURL":"https://example.com/b.ipa"}]}"#)
+        let latest = try #require(changed.apps.first)
+        #expect(latest.catalogVersions(including: item) == [original] + latest.compatibleVersions)
+        let duplicates = try decode(#"""
+        {"name":"Test","apps":[{"name":"Demo","versions":[
+          {"version":"1","downloadURL":"https://example.com/a.ipa?t=1"},
+          {"version":"1","downloadURL":"https://example.com/b.ipa"}
+        ]}]}
+        """#)
+        let assets = try #require(duplicates.apps.first)
+        #expect(!item.requiresReplacement(for: assets.versions[0], in: assets))
+        #expect(item.requiresReplacement(for: assets.versions[1], in: assets))
+        #expect(item.applicable(to: assets.versions[1], in: assets) == nil)
     }
 
     @Test

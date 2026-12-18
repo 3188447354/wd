@@ -292,7 +292,7 @@ struct AppBundleSigningIdentityReader: Sendable {
     }
 
     func allowsJITDebugging(executableURL: URL) -> Bool? {
-        JITEligibility.permission(in: readSignedEntitlements(executableURL: executableURL))
+        JITEligibility.permission(in: readSignedEntitlements(executableURL: executableURL), completeSignature: true)
     }
 
     private func readSignedEntitlements(executableURL: URL) -> [String: Any]? {

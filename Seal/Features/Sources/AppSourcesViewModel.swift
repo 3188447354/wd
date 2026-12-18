@@ -299,28 +299,51 @@ struct AppSourceDownloadStatus: Equatable, Identifiable, Sendable {
         return version?.opensDownloadInBrowser == true
     }
 
-    var locksVersion: Bool { phase != .failed && !isWebsiteOnly }
-
-    /// Preserve the retry/refresh path for real failed downloads. Only a web
-    /// handoff should be ignored entirely when switching to another release.
-    func applicable(to selected: AppSourceVersion) -> Self? {
-        isWebsiteOnly && version != selected ? nil : self
-    }
-
-    func matchesActionVersion(_ requested: AppSourceVersion) -> Bool {
-        if isWebsiteOnly {
-            // A feed can publish a web page and an IPA under the same version number.
-            return version == requested
+    var locksVersion: Bool {
+        switch phase {
+        case .preparing, .downloading, .cancelling: true
+        case .needsAction: !isWebsiteOnly
+        case .paused, .ready, .failed: false
         }
-        return version.matchesSelectedDownload(requested)
     }
 
-    func displayed(for selected: AppSourceVersion?) -> Self? {
+    var hasRetainedDownload: Bool { phase == .paused || phase == .ready }
+
+    /// Browsing another release does not change the download center's single transfer.
+    func requiresReplacement(for selected: AppSourceVersion, in catalog: AppSourceApp) -> Bool {
+        hasRetainedDownload && !matchesActionVersion(selected, in: catalog)
+            && selected.externalAction(relativeTo: source.url) == nil
+    }
+
+    /// A failed request can still refresh its catalog link. Never resume or import a different file.
+    func applicable(to selected: AppSourceVersion, in catalog: AppSourceApp? = nil) -> Self? {
+        if phase == .failed && !isWebsiteOnly { return self }
+        return matchesActionVersion(selected, in: catalog) ? self : nil
+    }
+
+    func matchesActionVersion(_ requested: AppSourceVersion, in catalog: AppSourceApp? = nil) -> Bool {
+        if version == requested { return true }
+        guard !isWebsiteOnly, version.matchesSelectedDownload(requested),
+              version.opensDownloadInBrowser == requested.opensDownloadInBrowser else { return false }
+        if let expected = requested.sha256 {
+            return version.sha256?.caseInsensitiveCompare(expected) == .orderedSame
+        }
+        if version.downloadURLString == requested.downloadURLString { return true }
+        guard requested.version != nil || requested.marketingVersion != nil || requested.buildVersion != nil,
+              requested.externalAction(relativeTo: source.url) == nil else { return false }
+        // A ticket may rotate for the same release. Distinguish multiple assets with identical numbers.
+        return !(catalog ?? app).versions.contains {
+            $0.downloadURLString != requested.downloadURLString && $0.matchesSelectedDownload(requested)
+                && $0.opensDownloadInBrowser == requested.opensDownloadInBrowser
+        }
+    }
+
+    func displayed(for selected: AppSourceVersion?, in catalog: AppSourceApp? = nil) -> Self? {
         guard !locksVersion, let selected else { return self }
         if !isWebsiteOnly, phase == .failed, case .website = selected.externalAction(relativeTo: source.url) {
             return nil
         }
-        return matchesActionVersion(selected) ? self : nil
+        return matchesActionVersion(selected, in: catalog) ? self : nil
     }
 
     func localIPA(for requested: AppSourceVersion) -> URL? {
@@ -343,6 +366,36 @@ struct AppSourceDownloadStatus: Equatable, Identifiable, Sendable {
 
     func matches(app: AppSourceApp, source: AppSourceSubscription) -> Bool {
         id == Self.key(app: app, source: source)
+    }
+}
+
+extension AppSourceApp {
+    /// The list and product sheet share the same selection. The download center always uses its own file.
+    func catalogVersions(including status: AppSourceDownloadStatus?) -> [AppSourceVersion] {
+        var choices = compatibleVersions
+        if let status, status.hasRetainedDownload,
+           !choices.contains(where: { status.matchesActionVersion($0, in: self) }) {
+            choices.insert(status.version, at: 0)
+        }
+        return choices
+    }
+
+    func catalogSelection(in choices: [AppSourceVersion], selected: AppSourceVersion?,
+                          status: AppSourceDownloadStatus?, sourceURL: URL?, locked: Bool) -> AppSourceVersion? {
+        if let status, status.locksVersion { return status.version }
+        if let selected {
+            if choices.contains(selected) { return selected }
+            if let refreshed = choices.first(where: {
+                $0.matchesSelectedDownload(selected) && $0.opensDownloadInBrowser == selected.opensDownloadInBrowser
+            }) { return refreshed }
+        }
+        if let status, let previous = choices.first(where: { status.matchesActionVersion($0, in: self) }) {
+            return previous
+        }
+        if !locked, choices.count > 1, let available = choices.first(where: { $0.hasAcquisition(relativeTo: sourceURL) }) {
+            return available
+        }
+        return choices.first
     }
 }
 
@@ -388,6 +441,7 @@ private final class AppSourceDownloads {
     private(set) var rows: [String: AppSourceDownloadRowState] = [:]
     private(set) var groups: [AppSourceDownloadGroup: [String]] = [:]
     var importingID: String?
+    var switchingIDs = Set<String>()
 
     var snapshot: [String: AppSourceDownloadStatus] { rows.mapValues(\.status) }
 
@@ -1577,14 +1631,56 @@ final class AppSourcesViewModel: ObservableObject {
             || !AppSourcePackageTransport.isUnexpired(url, now: .now)
     }
 
-    /// The source list, app details and download center act on the same row.
-    /// A row keeps its chosen release until it is imported or removed.
+    func isSwitchingSourceDownload(id: String) -> Bool { downloads.switchingIDs.contains(id) }
+
+    /// Keep the original transfer until the new link has been resolved. Recheck the
+    /// exact row after suspension so an old alert cannot remove a newer download.
+    func replaceSourceDownload(
+        _ previous: AppSourceDownloadStatus, with version: AppSourceVersion,
+        app: AppSourceApp, source: AppSourceSubscription,
+        onAccessRequired: ((AppSourceDownloadStatus) -> Void)? = nil
+    ) async throws {
+        let id = AppSourceDownloadStatus.key(app: app, source: source)
+        guard previous.id == id, previous.requiresReplacement(for: version, in: app),
+              importingSourceDownloadID != id, sourceDownloadStatus(id: id) == previous,
+              downloads.switchingIDs.insert(id).inserted else { throw AppSourceFailure.downloadBusy }
+        defer { downloads.switchingIDs.remove(id) }
+
+        let ready = try await resolveSourcePackage(app: app, version: version, from: source)
+        try Task.checkCancellation()
+        guard let base = ready.source.url, ready.version.matchesSelectedDownload(version),
+              let url = ready.version.packageURL(relativeTo: base),
+              ready.version.externalAction(relativeTo: base) == nil else { throw AppSourceFailure.invalidDownloadURL }
+        guard importingSourceDownloadID != id, sourceDownloadStatus(id: id) == previous,
+              !anotherDownloadUses(url, excluding: id) else { throw AppSourceFailure.downloadBusy }
+
+        // Once confirmed, finish the handoff even if the initiating sheet closes.
+        await discardSourceDownload(id: id)?.value
+        guard sourceDownloadStatus(id: id) == nil else { throw AppSourceFailure.downloadBusy }
+        startSourceDownload(ready.version, app: app, from: ready.source, onAccessRequired: onAccessRequired)
+    }
+
+    private func anotherDownloadUses(_ url: URL, excluding id: String) -> Bool {
+        sourceDownloadStatuses.values.contains {
+            $0.id != id && $0.downloadURL == url && ![.failed, .preparing, .needsAction].contains($0.phase)
+        }
+    }
+
+    /// Version changes that would remove a file go through replaceSourceDownload.
     func performSourceDownloadAction(
         app: AppSourceApp, version: AppSourceVersion, source: AppSourceSubscription,
         onAccessRequired: ((AppSourceDownloadStatus) -> Void)? = nil
     ) -> AppSourceDownloadStatus? {
         let id = AppSourceDownloadStatus.key(app: app, source: source)
-        let status = sourceDownloadStatus(id: id)?.applicable(to: version)
+        let existing = sourceDownloadStatus(id: id)
+        let status = existing?.applicable(to: version, in: app)
+        if let existing, status == nil, !existing.isWebsiteOnly {
+            // Website and mini-program handoffs do not take ownership of a retained transfer.
+            if existing.hasRetainedDownload, !app.isLocked, let action = version.externalAction(relativeTo: source.url) {
+                showSourceDownloadAction(action, version: version, app: app, source: source, onAccessRequired: onAccessRequired)
+            }
+            return nil
+        }
         switch status?.phase {
         case .preparing, .cancelling: break
         case .downloading: pauseSourceDownload(id: id)
@@ -1623,7 +1719,9 @@ final class AppSourcesViewModel: ObservableObject {
         guard signingSourceDownloadID == nil || signingSourceDownloadID == id else {
             return "正在准备另一项签名。"
         }
-        let status = sourceDownloadStatus(id: id)?.applicable(to: version)
+        let existing = sourceDownloadStatus(id: id)
+        let status = existing?.applicable(to: version, in: app)
+        if let existing, status == nil, !existing.isWebsiteOnly { return "下载中心已有这个应用的其他版本。" }
         if status?.phase == .needsAction { return "请先完成下载页操作，再继续签名。" }
         if let status, !status.version.matchesRelease(version)
             || (status.version.downloadURLString != nil && version.downloadURLString != nil
@@ -1683,7 +1781,8 @@ final class AppSourcesViewModel: ObservableObject {
             return
         }
         if sourceDownloadTasks[id] != nil {
-            if sourceDownloadStatus(id: id)?.phase == .paused { resumeSourceDownload(id: id) }
+            if let existing = sourceDownloadStatus(id: id), existing.phase == .paused,
+               existing.matchesActionVersion(version, in: app) { resumeSourceDownload(id: id) }
             return
         }
         if let status = sourceDownloadStatus(id: id), status.phase == .ready || status.phase == .cancelling
@@ -1692,9 +1791,7 @@ final class AppSourcesViewModel: ObservableObject {
         }
         // The background session identifies an IPA by its request URL. Keep a single
         // owner so another row cannot replace its continuation or delete its file.
-        if sourceDownloadStatuses.values.contains(where: {
-            $0.id != id && $0.downloadURL == downloadURL && ![.failed, .preparing, .needsAction].contains($0.phase)
-        }) {
+        if anotherDownloadUses(downloadURL, excluding: id) {
             setSourceDownloadStatus(.init(
                 id: id, app: app.metadataWithoutDownloadLinks, source: sourceMetadata(source), version: version,
                 downloadURL: downloadURL, phase: .failed, progress: nil, localURL: nil,
@@ -1841,12 +1938,8 @@ final class AppSourcesViewModel: ObservableObject {
     private func localSourceIPA(
         for version: AppSourceVersion, app: AppSourceApp, status: AppSourceDownloadStatus
     ) -> URL? {
-        guard let file = status.localIPA(for: version) else { return nil }
-        // Multiple assets can share version/build metadata in one catalog.
-        let candidates = app.compatibleVersions.filter { $0.matchesSelectedDownload(version) }
-        if candidates.count > 1, status.version.downloadURLString != version.downloadURLString,
-           version.sha256 == nil { return nil }
-        return file
+        guard status.matchesActionVersion(version, in: app) else { return nil }
+        return status.localIPA(for: version)
     }
 
     private func findLocalSourceIPA(
@@ -1894,7 +1987,9 @@ final class AppSourcesViewModel: ObservableObject {
             // The OS may evict a cached file while the download center is still open.
             downloads.remove(id)
         }
-        let status = sourceDownloadStatus(id: id)?.applicable(to: version)
+        let existing = sourceDownloadStatus(id: id)
+        let status = existing?.applicable(to: version, in: app)
+        if let existing, status == nil, !existing.isWebsiteOnly { throw AppSourceFailure.downloadBusy }
         guard status?.pluginKind == nil, version.externalAction(relativeTo: source.url) == nil,
               status?.externalAction == nil else { throw AppSourceFailure.invalidPackage }
         switch status?.phase {
@@ -2062,7 +2157,8 @@ final class AppSourcesViewModel: ObservableObject {
         // A published link is a navigation action, not a new transfer. Only a page
         // discovered during a download needs temporary state for the original caller.
         let previous = sourceDownloadStatus(id: status.id)?.phase
-        if !status.isWebsiteOnly || previous == .preparing || previous == .downloading {
+        if previous != .ready, previous != .paused,
+           !status.isWebsiteOnly || previous == .preparing || previous == .downloading {
             setSourceDownloadStatus(status)
         }
         onAccessRequired?(status)
@@ -2187,8 +2283,12 @@ final class AppSourcesViewModel: ObservableObject {
     }
 
     func removeSourceDownload(id: String) {
+        _ = discardSourceDownload(id: id)
+    }
+
+    private func discardSourceDownload(id: String) -> Task<Void, Never>? {
         guard importingSourceDownloadID != id, let status = sourceDownloadStatus(id: id),
-              status.phase != .cancelling else { return }
+              status.phase != .cancelling else { return nil }
         if signingSourceDownloadID == id {
             signingSourceDownloadID = nil
             sourceSigningAction = nil
@@ -2210,7 +2310,7 @@ final class AppSourcesViewModel: ObservableObject {
         guard ownsTransfer else {
             record.remove()
             downloads.remove(id)
-            return
+            return nil
         }
         updateSourceDownloadStatus(id) { $0.phase = .cancelling }
         sourceDownloadRunIDs[id] = nil
@@ -2218,9 +2318,10 @@ final class AppSourcesViewModel: ObservableObject {
         let downloader = UpdateIPADownloader(channel: .source)
         downloader.discardDownload(for: status.downloadURL)
         task?.cancel()
-        Task {
+        return Task {
             await downloader.waitForSourceDownloadDiscard(for: status.downloadURL)
             await task?.value
+            guard sourceDownloadStatus(id: id)?.phase == .cancelling else { return }
             record.remove()
             if sourceDownloadRestoreTask != nil { sourceDownloadRestoreInvalidatedIDs.insert(id) }
             downloads.remove(id)

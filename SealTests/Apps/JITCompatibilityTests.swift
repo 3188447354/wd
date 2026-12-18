@@ -21,12 +21,83 @@ final class JITCompatibilityTests: XCTestCase {
 
     func testDevicePermissionNeedsExplicitEntitlement() {
         XCTAssertNil(JITEligibility.permission(in: nil))
-        XCTAssertEqual(JITEligibility.permission(in: [:]), false)
+        XCTAssertNil(JITEligibility.permission(in: [:]))
+        XCTAssertEqual(JITEligibility.permission(in: [:], completeSignature: true), false)
+        XCTAssertNil(JITEligibility.permission(in: nil, completeSignature: true))
         XCTAssertEqual(JITEligibility.permission(in: ["get-task-allow": true]), true)
         XCTAssertEqual(JITEligibility.permission(in: ["get-task-allow": NSNumber(value: 1)]), true)
         XCTAssertEqual(JITEligibility.permission(in: ["get-task-allow": false]), false)
         XCTAssertEqual(JITEligibility.permission(in: ["get-task-allow": "true"]), false)
         XCTAssertEqual(JITEligibility.permission(in: ["get-task-allow": 2]), false)
+    }
+
+    func testPartialSystemPermissionsPreserveConfirmedMainAfterInstall() throws {
+        var record = app(nil)
+        let main = target(id, true)
+        record.pendingSignedSnapshot = PendingSignedSnapshot(
+            expiryDate: .distantFuture, provisioningProfileUUID: nil, provisioningProfileName: nil,
+            provisioningProfileCreationDate: nil, provisioningProfileExpirationDate: nil,
+            certificateSerialNumber: nil, signingTargets: [target(id + ".helper", false), main],
+            extensionSnapshots: [])
+        XCTAssertFalse(JITEligibility.canOffer(record))
+        record.commitPendingSnapshot()
+        let restored = try JSONDecoder().decode(AppRecord.self, from: JSONEncoder().encode(record))
+        var evidence = JITEligibility.Evidence()
+        let partial = JITEligibility.permission(in: ["application-identifier": "TEAM." + id])
+        XCTAssertNil(partial)
+        evidence.observeLocal(partial)
+        evidence.observeInventory(matches: true, permission: partial)
+        XCTAssertTrue(JITEligibility.canOffer(restored, devicePermission: evidence.permission))
+        XCTAssertFalse(JITEligibility.canOffer(app(target(id, nil)), devicePermission: evidence.permission))
+    }
+
+    func testExplicitDenialAndSubsequentRefreshAreSourceSpecific() {
+        var evidence = JITEligibility.Evidence()
+        evidence.observeLocal(false)
+        evidence.observeLocal(nil)
+        XCTAssertEqual(evidence.permission, false)
+        evidence.observeLocal(true)
+        XCTAssertEqual(evidence.permission, true)
+        evidence.observeInventory(matches: true, permission: false)
+        evidence.observeLocal(true)
+        evidence.observeInventory(matches: true, permission: nil)
+        XCTAssertEqual(evidence.permission, false)
+        evidence.observeInventory(matches: true, permission: true)
+        XCTAssertEqual(evidence.permission, true)
+        evidence.observeLocal(false)
+        XCTAssertEqual(evidence.permission, false)
+    }
+
+    func testAChangedInstallationCannotBorrowPermissionsFromEarlierScans() {
+        let key = JITEligibility.Install(app(target(id, true)))
+        XCTAssertTrue(key.matchesMetadata(version: "1", build: "1", team: "team"))
+        XCTAssertTrue(key.matchesMetadata(version: nil, build: "", team: nil))
+        XCTAssertFalse(key.matchesMetadata(version: "2", build: "1", team: "TEAM"))
+        XCTAssertFalse(key.matchesMetadata(version: "1", build: "2", team: "TEAM"))
+        XCTAssertFalse(key.matchesMetadata(version: "1", build: "1", team: "OTHER"))
+        var evidence = JITEligibility.Evidence(local: true, artifact: true)
+        evidence.observeInventory(matches: false, permission: true)
+        XCTAssertEqual(evidence.permission, false)
+        evidence.observeInventory(matches: true, permission: nil)
+        XCTAssertNil(evidence.permission)
+    }
+
+    func testOnlyConfirmedSignedPackageCanRestoreMissingPermissions() {
+        var record = app(target(id, nil))
+        record.lastInstalledAt = Date()
+        record.signedIPARelativePath = "signed.ipa"
+        record.signedArtifactStatus = .installed
+        XCTAssertNil(JITEligibility.installedArtifact(record))
+        record.signedIPASHA256 = String(repeating: "a", count: 64)
+        XCTAssertEqual(JITEligibility.installedArtifact(record)?.path, "signed.ipa")
+        record.signedArtifactStatus = .available
+        XCTAssertNil(JITEligibility.installedArtifact(record))
+        record.signedArtifactStatus = .installed
+        record.pendingSignedSnapshot = PendingSignedSnapshot(
+            expiryDate: nil, provisioningProfileUUID: nil, provisioningProfileName: nil,
+            provisioningProfileCreationDate: nil, provisioningProfileExpirationDate: nil,
+            certificateSerialNumber: nil, signingTargets: [target(id, true)], extensionSnapshots: [])
+        XCTAssertNil(JITEligibility.installedArtifact(record))
     }
 
     func testJITActionStaysBoundToTheSelectedInstallation() {

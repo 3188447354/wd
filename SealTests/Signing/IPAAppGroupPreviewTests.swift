@@ -29,5 +29,10 @@ struct IPAAppGroupPreviewTests {
         let items = try IPAAppGroupPreview.read(file, bundleID: "org.example.copy")
         #expect(items.map(\.id) == ["org.example.copy", "org.example.copy.share"])
         #expect(items.allSatisfy { $0.permissions.isEmpty })
+        let main = try IPAAppGroupPreview.installedMainPermissions(file, bundleID: "org.example.demo")
+        #expect(main.isEmpty)
+        #expect(throws: CocoaError.self) {
+            try IPAAppGroupPreview.installedMainPermissions(file, bundleID: "org.example.copy")
+        }
     }
 }

@@ -184,7 +184,7 @@ enum IPAArchivePathPolicy {
     }
 }
 
-/// Only opened on demand by the App Group editor. Do not unpack resources or execute the IPA.
+/// Read executable entitlements on demand without unpacking resources or executing the IPA.
 enum IPAAppGroupPreview {
     struct Target: Sendable {
         let id: String
@@ -192,6 +192,19 @@ enum IPAAppGroupPreview {
     }
 
     static func read(_ url: URL, bundleID: String) throws -> [Target] {
+        try read(url, bundleID: bundleID, installedMainOnly: false)
+    }
+
+    /// A signed package must already have the requested ID. Never remap an
+    /// unsigned source or use an extension's permissions as the host's.
+    static func installedMainPermissions(_ url: URL, bundleID: String) throws -> SigningCompatibility.Snapshot {
+        guard let main = try read(url, bundleID: bundleID, installedMainOnly: true).first else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return main.permissions
+    }
+
+    private static func read(_ url: URL, bundleID: String, installedMainOnly: Bool) throws -> [Target] {
         let archive = try Archive(url: url, accessMode: .read)
         let limit = ArchiveLimits().maximumMetadataSize
         let encoding = IPAArchivePathPolicy.selectEncoding(
@@ -205,7 +218,7 @@ enum IPAAppGroupPreview {
             if IPAArchivePathPolicy.isMainInfoPlist(path) {
                 guard main == nil else { throw CocoaError(.fileReadCorruptFile) }
                 main = entry
-            } else if path.hasSuffix(".appex/Info.plist"), !IPAArchivePathPolicy.isPackagingMetadata(path) {
+            } else if !installedMainOnly, path.hasSuffix(".appex/Info.plist"), !IPAArchivePathPolicy.isPackagingMetadata(path) {
                 extensions.append(entry)
             }
         }
@@ -229,6 +242,9 @@ enum IPAAppGroupPreview {
                   let original = info["CFBundleIdentifier"] as? String, !original.isEmpty,
                   let binary = info["CFBundleExecutable"] as? String, !binary.contains("/"),
                   ArchivePathValidator.isSafe(binary) else { throw CocoaError(.fileReadCorruptFile) }
+            if installedMainOnly, original.caseInsensitiveCompare(bundleID) != .orderedSame {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             if let ext = info["NSExtension"] as? [String: Any],
                let point = ext["NSExtensionPointIdentifier"] as? String,
                ["com.apple.app-clip", "com.apple.watchkit", "com.apple.watchkit2-extension"].contains(point) { continue }

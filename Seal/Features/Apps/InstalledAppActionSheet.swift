@@ -120,7 +120,7 @@ struct InstalledAppActionSheet: View {
         }
         .task(id: JITEligibility.Install(app)) {
             selectedScript = JITScriptLibrary.assignment(for: jitBundleIdentifier)
-            await viewModel.refreshLocalJITPermission(for: app)
+            await viewModel.refreshLocalJITPermission(for: app, fromDrawer: true)
         }
         .sheet(isPresented: $showJITScripts) {
             JITScriptManager(appName: app.displayName, bundleID: jitBundleIdentifier, selection: $selectedScript)

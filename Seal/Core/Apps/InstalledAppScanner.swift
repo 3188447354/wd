@@ -152,15 +152,19 @@ final class InstalledAppScanner: Sendable {
     }
 
     /// Local evidence only. Never open a device session or inspect an IPA draft for the drawer.
-    func jitPermission(for bundleIdentifier: String) async -> Bool? {
+    func jitPermission(for install: JITEligibility.Install) async -> Bool? {
         #if targetEnvironment(simulator)
         return nil
         #else
         return await Task.detached(priority: .utility) { () -> Bool? in
+            let bundleIdentifier = install.bundleID
             guard let proxy = Self.applicationProxy(for: bundleIdentifier),
                   let id = Self.stringValue("bundleIdentifier", on: proxy),
                   id.caseInsensitiveCompare(bundleIdentifier) == .orderedSame else { return nil }
             if Self.isUninstalled(proxy) || Self.booleanValue("isPlaceholder", on: proxy) == true { return false }
+            guard install.matchesMetadata(version: Self.stringValue("bundleShortVersionString", on: proxy),
+                                          build: Self.stringValue("bundleVersion", on: proxy),
+                                          team: Self.stringValue("teamID", on: proxy)) else { return false }
             if let permission = Self.debugPermission(on: proxy) { return permission }
             guard let root = Self.readableBundleURL(from: proxy),
                   let data = try? Data(contentsOf: root.appendingPathComponent("Info.plist"), options: .mappedIfSafe),

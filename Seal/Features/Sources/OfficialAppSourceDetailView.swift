@@ -16,6 +16,7 @@ struct OfficialAppSourceDetailView: View {
     @State private var ipaExport: SourceIPAExportRequest?
     @State private var pluginShare: SourcePluginShare?
     @State private var selectedVersions: [String: AppSourceVersion] = [:]
+    @State private var pendingSwitch: SourceDownloadSwitch?
     @State private var announcementExpanded = true
 
     private struct OfficialDetails: Identifiable {
@@ -89,21 +90,30 @@ struct OfficialAppSourceDetailView: View {
     var body: some View {
         OfficialSourceView(dependencies: dependencies, style: style, news: officialNews, onOpenDevice: onOpenDevice) { id in
             guard let source = sources.officialSource,
-                  let app = sources.officialCatalogApp(id: id),
-                  let version = app.selectedVersion else { return }
-            performDownloadAction(app: app, source: source, version: version)
+                  let app = sources.officialCatalogApp(id: id) else { return }
+            let transfer = sources.sourceDownloadStatus(for: app, from: source)
+            let key = AppSourceDownloadStatus.key(app: app, source: source)
+            guard let version = app.catalogSelection(in: app.catalogVersions(including: transfer),
+                selected: selectedVersions[key], status: transfer, sourceURL: source.url, locked: app.isLocked) else { return }
+            if let transfer, transfer.requiresReplacement(for: version, in: app) {
+                pendingSwitch = .init(previous: transfer, version: version, app: app, source: source)
+            } else { performDownloadAction(app: app, source: source, version: version) }
         }
         .sourcePluginShare($pluginShare)
         .modifier(SourceIPAExportPresenter(downloads: sources, request: $ipaExport))
+        .modifier(SourceDownloadSwitchAlert(downloads: sources, pending: $pendingSwitch, onExport: { ipaExport = $0 }))
         .sheet(item: $presentation) { item in
             switch item {
             case .details(let item):
+                let key = AppSourceDownloadStatus.key(app: item.app, source: item.source)
                 SourceAppProductDetailView(app: item.app,
-                    sourceIconURL: item.source.iconURL, sourceFormat: .ningSi,
+                    sourceIconURL: item.source.iconURL, sourceURL: item.source.url, sourceFormat: .ningSi,
                     unlockURL: nil,
                     lockedAccessDescriptionOverride: "Seal 官方源按套餐开放访问；购买后，可在有效期内获取源内应用。",
                     availability: (item.availability.locked, item.availability.downloadable),
-                    displayedVersion: item.version)
+                    displayedVersion: selectedVersions[key] ?? item.version,
+                    downloadStatus: sources.sourceDownloadStatus(for: item.app, from: item.source),
+                    onSelectVersion: { selectedVersions[key] = $0 })
             }
         }
         .alert("无法获取应用", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
@@ -194,6 +204,7 @@ struct OfficialAppSourceDetailView: View {
             makeApplicationRow: { item, actions in
                 guard let source = sources.officialSource,
                       let app = sources.officialCatalogApp(id: item.id) else { return AnyView(EmptyView()) }
+                let key = AppSourceDownloadStatus.key(app: app, source: source)
                 return AnyView(SourceAppRow(app: app,
                     source: source,
                     onShowDetails: { version in
@@ -204,8 +215,7 @@ struct OfficialAppSourceDetailView: View {
                     onGet: { performDownloadAction(app: app, source: source, version: $0) }, onUnlock: actions.onUnlock,
                     availability: (item.locked, item.downloadable),
                     downloads: sources, ipaExport: $ipaExport,
-                    downloadID: AppSourceDownloadStatus.key(app: app, source: source),
-                    selectedVersion: $selectedVersions[app.id]))
+                    downloadID: key, selectedVersion: $selectedVersions[key], pendingSwitch: $pendingSwitch))
             }
         )
     }

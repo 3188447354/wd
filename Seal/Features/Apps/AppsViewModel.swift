@@ -684,11 +684,12 @@ final class AppsViewModel: ObservableObject {
     /// 近期因「未受信任」失败的 JIT 目标：冷却期内不再发起原生 launch，
     /// 避免 iOS 反复弹出「未受信任的开发者」把手机卡住（真机反馈）。
     private var untrustedJITTargets: [String: Date] = [:]
-    @Published private var installedJITPermissions: [JITEligibility.Install: Bool] = [:]
+    @Published private var installedJITPermissions: [JITEligibility.Install: JITEligibility.Evidence] = [:]
+    private var lastJITDiagnostic: [UUID: String] = [:]
 
     func canOfferJIT(for app: AppRecord) -> Bool {
         let key = JITEligibility.Install(app)
-        return JITEligibility.canOffer(app, devicePermission: installedJITPermissions[key])
+        return JITEligibility.canOffer(app, devicePermission: installedJITPermissions[key]?.permission)
     }
 
     // The sheet may still hold its original record when a background refresh finishes.
@@ -698,31 +699,65 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
-    func refreshLocalJITPermission(for app: AppRecord) async {
+    func refreshLocalJITPermission(for app: AppRecord, fromDrawer: Bool = false) async {
         let key = JITEligibility.Install(app)
-        guard !app.isSeal, JITEligibility.isTarget(key.bundleID),
-              let permission = await InstalledAppScanner().jitPermission(for: key.bundleID),
-              !Task.isCancelled, installedApps.contains(where: { JITEligibility.Install($0) == key }),
-              installedJITPermissions[key] != false, installedJITPermissions[key] != permission else { return }
-        installedJITPermissions[key] = permission
+        guard !app.isSeal, JITEligibility.isTarget(key.bundleID) else { return }
+        let local = await InstalledAppScanner().jitPermission(for: key)
+        guard !Task.isCancelled, let current = installedApps.first(where: { JITEligibility.Install($0) == key }) else { return }
+        var evidence = installedJITPermissions[key] ?? .init()
+        evidence.observeLocal(local)
+        if installedJITPermissions[key] != evidence { installedJITPermissions[key] = evidence }
+
+        // An older record can lack the Mach-O snapshot. Only inspect the exact
+        // confirmed signed IPA on demand, never the imported IPA or a pending replacement.
+        if JITEligibility.permission(for: current, devicePermission: evidence.permission) == nil,
+           let artifact = JITEligibility.installedArtifact(current), let fileStore,
+           let url = try? await fileStore.fileURL(relativePath: artifact.path) {
+            let read = Task.detached(priority: .utility) { () throws -> Bool in
+                guard try AppFileStore.streamingSHA256(url: url).caseInsensitiveCompare(artifact.digest) == .orderedSame
+                else { throw CocoaError(.fileReadCorruptFile) }
+                let main = try IPAAppGroupPreview.installedMainPermissions(url, bundleID: key.bundleID)
+                return JITEligibility.allows(main[JITEligibility.key])
+            }
+            let result = await withTaskCancellationHandler {
+                try? await read.value
+            } onCancel: { read.cancel() }
+            guard !Task.isCancelled, let latest = installedApps.first(where: { JITEligibility.Install($0) == key }),
+                  let verified = JITEligibility.installedArtifact(latest),
+                  verified.path == artifact.path, verified.digest == artifact.digest else { return }
+            if let result, installedJITPermissions[key]?.permission == nil,
+               JITEligibility.permission(for: latest) == nil {
+                installedJITPermissions[key, default: .init()].artifact = result
+            }
+        }
+        guard fromDrawer, !Task.isCancelled, let latest = installedApps.first(where: { JITEligibility.Install($0) == key }) else { return }
+        let sources = installedJITPermissions[key] ?? .init()
+        func flag(_ value: Bool?) -> String { value.map { $0 ? "允许" : "禁止" } ?? "未知" }
+        let main = latest.signingTargets.first { $0.bundleIdentifier.caseInsensitiveCompare(key.bundleID) == .orderedSame }
+        let snapshot = main?.signedPermissions.map { JITEligibility.allows($0[JITEligibility.key]) }
+        let expiry = main?.profileExpirationDate ?? latest.provisioningProfileExpirationDate ?? latest.expiryDate
+        let policy = main?.entitlements[JITEligibility.key].map { JITEligibility.allows($0) }
+        let profile = expiry.map { $0 <= Date() } == true ? "过期" : flag(policy)
+        let details = "JIT 入口 \(canOfferJIT(for: latest) ? "显示" : "隐藏")，主程序=\(flag(snapshot))，描述文件=\(profile)，本机=\(flag(sources.local))，设备=\(flag(sources.paired))，签名包=\(flag(sources.artifact))，清单冲突=\(sources.identityMismatch)"
+        guard lastJITDiagnostic[latest.id] != details else { return }
+        lastJITDiagnostic[latest.id] = details
+        try? await logStore?.append(category: .system, level: .info,
+                                    message: "\(details)，记录=\(latest.id.uuidString.prefix(8))", code: "SEAL-JIT-027")
     }
 
     // A failed scan is not proof of an uninstall. Replace only with a verified inventory.
     private func updateJITPermissions(_ snapshot: [DeviceInstalledApplicationSummary], records: [AppRecord]) {
         let inventory = Dictionary(snapshot.map { ($0.bundleIdentifier.lowercased(), $0) },
                                    uniquingKeysWith: { first, _ in first })
-        var permissions: [JITEligibility.Install: Bool] = [:]
+        var permissions: [JITEligibility.Install: JITEligibility.Evidence] = [:]
         for app in records where !app.isSeal {
             let key = JITEligibility.Install(app)
-            guard let device = inventory[key.bundleID.lowercased()],
-                  device.shortVersion.isEmpty || device.shortVersion == key.version,
-                  device.buildNumber.isEmpty || device.buildNumber == key.build,
-                  device.teamIdentifier == nil || key.team == nil || device.teamIdentifier == key.team
-            else {
-                permissions[key] = false
-                continue
-            }
-            permissions[key] = device.profileValidated == false ? false : device.allowsJITDebugging
+            let device = inventory[key.bundleID.lowercased()]
+            var evidence = installedJITPermissions[key] ?? .init()
+            evidence.observeInventory(matches: device.map {
+                key.matchesMetadata(version: $0.shortVersion, build: $0.buildNumber, team: $0.teamIdentifier)
+            } ?? false, permission: device?.allowsJITDebugging)
+            permissions[key] = evidence
         }
         if installedJITPermissions != permissions { installedJITPermissions = permissions }
     }
@@ -3524,7 +3559,7 @@ final class AppsViewModel: ObservableObject {
             eligible = confirmedTarget()
         } else if let installedRecord {
             eligible = JITEligibility.permission(for: installedRecord,
-                devicePermission: installedJITPermissions[.init(installedRecord)]) != false
+                devicePermission: installedJITPermissions[.init(installedRecord)]?.permission) != false
         } else {
             eligible = normalizedBundleIdentifier.isEmpty || JITEligibility.isTarget(normalizedBundleIdentifier)
         }

@@ -56,12 +56,10 @@ enum AnisetteServerCatalog {
         )
     ]
 
-    static func prioritized(selectedID: String?) -> [AnisetteServer] {
-        guard let selectedID,
-              let selected = official.first(where: { $0.id == selectedID }) else {
-            return official
-        }
-
-        return [selected] + official.filter { $0.id != selected.id }
+    /// 只有自动模式允许回退。手选服务若已移出目录，等待用户重新选择。
+    static func candidates(selectedID: String?, among servers: [AnisetteServer] = official) -> [AnisetteServer] {
+        guard let selectedID else { return servers }
+        guard let selected = servers.first(where: { $0.id == selectedID }) else { return [] }
+        return [selected]
     }
 }

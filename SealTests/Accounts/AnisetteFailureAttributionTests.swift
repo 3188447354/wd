@@ -109,8 +109,8 @@ struct AnisetteFailureAttributionTests {
 
         #expect(failure.code == "SEAL-ANI-116")
         #expect(failure.title == "暂时无法连接")
-        #expect(failure.reason.contains("全部无法连接"))
+        #expect(failure.reason.contains("无法连接登录服务器"))
         #expect(failure.reason.contains("Apple") == false)
-        #expect(failure.recovery == "检查网络连接后稍后重试")
+        #expect(failure.recovery == "检查网络后重试，或在登录页切换服务器")
     }
 }

@@ -179,6 +179,9 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var appIconData: [UUID: Data] = [:]
     @Published private(set) var pairingRecord: PairingRecord?
     @Published private(set) var accountPhase: AccountPhase = .idle
+    @Published private(set) var loginServers: [AnisetteServer] = []
+    @Published private(set) var selectedLoginServerID: String?
+    @Published private(set) var isSavingLoginServer = false
     @Published private(set) var diagnosticState: DiagnosticState = .idle
     @Published private(set) var isWaitingForManualConnectionCheck = false
     @Published private(set) var isImportingPairingFile = false
@@ -2483,6 +2486,27 @@ final class SettingsViewModel: ObservableObject {
             values[record.id] = data
         }
         return values
+    }
+
+    func loadLoginServers() async {
+        guard loginServers.isEmpty, let anisetteEnvironment else { return }
+        let servers = await anisetteEnvironment.availableServers()
+        let selectedID = await anisetteEnvironment.selectedServerID()
+        guard !Task.isCancelled, loginServers.isEmpty else { return }
+        selectedLoginServerID = selectedID
+        loginServers = servers
+    }
+
+    func selectLoginServer(_ id: String?) {
+        guard let anisetteEnvironment, accountPhase == .idle, pendingTeamSelection == nil,
+              !isSavingLoginServer, selectedLoginServerID != id else { return }
+        if let id, !loginServers.contains(where: { $0.id == id }) { return }
+        isSavingLoginServer = true
+        Task {
+            defer { isSavingLoginServer = false }
+            await anisetteEnvironment.selectServer(id: id)
+            selectedLoginServerID = await anisetteEnvironment.selectedServerID()
+        }
     }
 
     func resetSigningEnvironment() async {

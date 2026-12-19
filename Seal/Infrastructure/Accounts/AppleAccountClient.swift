@@ -752,7 +752,7 @@ final class AppleAccountClient {
             case .invalidIdentifier, .invalidServerResponse:
                 return ImportFailure(
                     title: "无法获取设备环境",
-                    reason: "Apple 拒绝了当前的设备标识（Anisette 无效或服务器响应异常）。",
+                    reason: "设备标识无效或登录服务器响应异常。",
                     recovery: "重试",
                     code: "SEAL-ANI-110",
                     condition: .authenticationEnvironmentRejected,
@@ -800,7 +800,7 @@ final class AppleAccountClient {
             case .rejectedIdentity:
                 return ImportFailure(
                     title: "无法获取设备环境",
-                    reason: "Anisette 服务器返回的客户端身份不可用，已跳过该服务器重试。",
+                    reason: "登录服务器返回的设备信息不可用。",
                     recovery: "重试",
                     code: "SEAL-ANI-110",
                     condition: .authenticationEnvironmentRejected,

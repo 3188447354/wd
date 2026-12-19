@@ -5,6 +5,162 @@ import Testing
 
 struct AnisetteV3ClientTests {
     @Test
+    func serverSelectionPersistsAndAutomaticClearsOnlyThePreference() async throws {
+        let store = TestAnisetteProvisioningStore()
+        let preferences = BackgroundAnisetteTestServerStore()
+        let client = AnisetteV3Client(store: store, identityStore: store, serverStore: preferences)
+        let reopened = AnisetteV3Client(store: store, identityStore: store, serverStore: preferences)
+        let servers = await client.availableServers()
+        #expect(servers == AnisetteServerCatalog.official)
+        #expect(await client.selectedServerID() == nil)
+        await preferences.saveSelectedServerID("removed-server")
+        #expect(await client.selectedServerID() == "removed-server")
+        for server in servers {
+            await client.selectServer(id: server.id)
+            await client.selectServer(id: "not-in-catalog")
+            #expect(await reopened.selectedServerID() == server.id)
+        }
+        await preferences.saveLastWorkingServerID("fallback")
+        await client.selectServer(id: nil)
+        #expect(await reopened.selectedServerID() == nil)
+        #expect(await preferences.lastWorkingServerID() == "fallback")
+        #expect(await store.mutationCount() == 0)
+    }
+
+    @Test(arguments: ["preferred", "gateway", "different", "stale", "empty-headers"])
+    func automaticSelectionFallsBackWithoutLosingIdentity(first: String) async throws {
+        let store = TestAnisetteProvisioningStore()
+        let preferences = BackgroundAnisetteTestServerStore()
+        let identity = try AnisetteV3Identity(bytes: Data((0..<16).map(UInt8.init)))
+        let state = try #require(AnisetteProvisioningState(
+            identifier: identity.encodedIdentifier, adiPB: "existing",
+            clientInfo: BackgroundAnisetteURLProtocol.clientInfo
+        ))
+        try await store.saveIdentifier(identity.encodedIdentifier)
+        try await store.save(state)
+        let before = await store.mutationCount()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BackgroundAnisetteURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let servers = [first, "compatible"].map {
+            AnisetteServer(id: $0, url: URL(string: "https://\($0).example")!, displayName: $0)
+        }
+        let client = AnisetteV3Client(
+            servers: servers, session: session, store: store, identityStore: store, serverStore: preferences
+        )
+        await client.selectServer(id: "compatible")
+        await client.selectServer(id: nil)
+        let expected = first == "preferred" ? "preferred.example" : "compatible.example"
+        let signedIn = try await client.fetchForAuthentication()
+        #expect(signedIn.machineID == expected)
+        #expect(await client.selectedServerID() == nil)
+        let retry = try await client.fetchForCompatibilityRetry(expectedDeviceID: identity.deviceIdentifier)
+        #expect(retry.machineID == expected)
+        #expect(await preferences.lastReadWasReadOnly)
+        let resynced = try await client.resync(sim: "fixture")
+        #expect(resynced.machineID == expected)
+        let background = try await BackgroundRenewalAnisette.$current.withValue(BackgroundRenewalAnisette()) {
+            try await client.fetch().machineID
+        }
+        #expect(background == expected)
+        #expect(await client.selectedServerID() == nil)
+        #expect(try await store.load() == state)
+        #expect(await store.mutationCount() == before)
+    }
+
+    @Test(arguments: ["gateway", "different", "stale", "empty-headers"])
+    func manualSelectionDoesNotUseAWorkingAlternative(first: String) async throws {
+        let store = TestAnisetteProvisioningStore()
+        let preferences = BackgroundAnisetteTestServerStore()
+        let identity = try AnisetteV3Identity(bytes: Data((0..<16).map(UInt8.init)))
+        let state = try #require(AnisetteProvisioningState(
+            identifier: identity.encodedIdentifier, adiPB: "existing", clientInfo: BackgroundAnisetteURLProtocol.clientInfo
+        ))
+        try await store.saveIdentifier(identity.encodedIdentifier)
+        try await store.save(state)
+        let before = await store.mutationCount()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BackgroundAnisetteURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let server = AnisetteServer(id: first, url: URL(string: "https://\(first).example")!, displayName: first)
+        let other = AnisetteServer(
+            id: "compatible", url: URL(string: "https://compatible.example")!, displayName: "compatible"
+        )
+        let client = AnisetteV3Client(
+            servers: [other, server], session: session, store: store, identityStore: store, serverStore: preferences
+        )
+        await client.selectServer(id: first)
+        do {
+            _ = try await client.fetchForAuthentication()
+            Issue.record("手选服务失败时不能使用其他可用服务")
+        } catch {
+            if first == "gateway" || first == "empty-headers" {
+                #expect(error as? AnisetteV3Error == .invalidServerResponse)
+            } else {
+                // 身份均不匹配或 -45061 时仍尝试注册，模拟网络拒绝 lookup。
+                #expect(error as? AnisetteAllServersNetworkFailure == AnisetteAllServersNetworkFailure(
+                    lastURLErrorCode: URLError.cannotConnectToHost.rawValue
+                ))
+            }
+        }
+        let retry = try? await client.fetchForCompatibilityRetry(expectedDeviceID: identity.deviceIdentifier)
+        #expect(retry == nil)
+        #expect(await preferences.lastReadWasReadOnly)
+        let resync = try? await client.resync(sim: "fixture")
+        #expect(resync == nil)
+        #expect(await preferences.lastWorkingServerID() == nil)
+        #expect(await client.selectedServerID() == first)
+        #expect(try await store.load() == state)
+        #expect(await store.mutationCount() == before)
+
+        await client.selectServer(id: nil)
+        let recovered = try await client.fetchForAuthentication()
+        #expect(recovered.machineID == "compatible.example")
+        #expect(await store.mutationCount() == before)
+    }
+
+    @Test
+    func manualServerOverridesLastSuccessAndBackgroundRoundCache() async throws {
+        let store = TestAnisetteProvisioningStore()
+        let preferences = BackgroundAnisetteTestServerStore()
+        let identity = try AnisetteV3Identity(bytes: Data((0..<16).map(UInt8.init)))
+        let state = try #require(AnisetteProvisioningState(
+            identifier: identity.encodedIdentifier, adiPB: "existing", clientInfo: BackgroundAnisetteURLProtocol.clientInfo
+        ))
+        try await store.saveIdentifier(identity.encodedIdentifier)
+        try await store.save(state)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BackgroundAnisetteURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let servers = ["compatible", "preferred", "gateway"].map {
+            AnisetteServer(id: $0, url: URL(string: "https://\($0).example")!, displayName: $0)
+        }
+        let client = AnisetteV3Client(
+            servers: servers, session: session, store: store, identityStore: store, serverStore: preferences
+        )
+        let round = BackgroundRenewalAnisette()
+        try await BackgroundRenewalAnisette.$current.withValue(round) {
+            let automatic = try await client.fetch()
+            #expect(automatic.machineID == "compatible.example")
+            await client.selectServer(id: "preferred")
+            let selected = try await client.fetch()
+            #expect(selected.machineID == "preferred.example")
+            await client.selectServer(id: "gateway")
+            do {
+                _ = try await client.fetch()
+                Issue.record("手选服务器返回 502 时不能使用本轮缓存的另一台服务器")
+            } catch {
+                #expect(error as? AnisetteV3Error == .invalidServerResponse)
+            }
+        }
+        #expect(await client.selectedServerID() == "gateway")
+        #expect(try await store.load() == state)
+    }
+
+    @Test
     func backgroundFailoverUsesCompatibleServerAndFreshHeaders() async throws {
         let store = TestAnisetteProvisioningStore()
         let identity = try AnisetteV3Identity(bytes: Data((0..<16).map(UInt8.init)))
@@ -84,7 +240,10 @@ struct AnisetteV3ClientTests {
         } catch {
             #expect(error as? AnisetteAllServersNetworkFailure == failure)
         }
-        #expect(!RenewalCoordinator.isRetryable(failure))
+        // 同轮共享失败，不阻止协调器在预算内重试网络错误。
+        #expect(RenewalCoordinator.isRetryable(failure))
+        let classified = AppleServiceFailurePolicy.anisetteServersUnreachableFailure(underlying: failure)
+        #expect(RenewalCoordinator.isRetryable(classified))
         let nextRound = BackgroundRenewalAnisette()
         try await nextRound.acquire()
         await nextRound.finish()
@@ -137,21 +296,28 @@ struct AnisetteV3ClientTests {
     }
 
     @Test
-    func officialServersPutSelectedServerFirstWithoutDuplicates() throws {
-        let selected = try #require(AnisetteServerCatalog.official.first)
-        let servers = AnisetteServerCatalog.prioritized(selectedID: selected.id)
-
-        #expect(servers.first?.id == selected.id)
-        #expect(Set(servers.map(\.id)).count == servers.count)
-        #expect(Set(servers.map(\.id)) == Set(AnisetteServerCatalog.official.map(\.id)))
-        #expect(servers.allSatisfy { $0.url.scheme == "https" })
+    func manualSelectionHasExactlyOneCandidate() {
+        #expect(AnisetteServerCatalog.candidates(selectedID: nil) == AnisetteServerCatalog.official)
+        for selected in AnisetteServerCatalog.official {
+            #expect(AnisetteServerCatalog.candidates(selectedID: selected.id) == [selected])
+        }
     }
 
     @Test
-    func unknownSelectedServerUsesOfficialDefaultOrder() {
-        let servers = AnisetteServerCatalog.prioritized(selectedID: "not-a-server")
+    func removedSelectionDoesNotSilentlyEnableAutomaticMode() {
+        let servers = AnisetteServerCatalog.candidates(selectedID: "not-a-server")
 
-        #expect(servers == AnisetteServerCatalog.official)
+        #expect(servers.isEmpty)
+    }
+
+    @Test(arguments: ["https", "wss"])
+    func redirectsMustStayOnTheRequestedServer(scheme: String) {
+        let source = URL(string: "\(scheme)://chosen.example/v3/client_info")
+        let policy = AnisetteV3Client.ServerRedirectPolicy.self
+        #expect(policy.allows(from: source, to: URL(string: "\(scheme)://chosen.example:443/new-path")))
+        #expect(!policy.allows(from: source, to: URL(string: "\(scheme)://alternate.example/v3/client_info")))
+        #expect(!policy.allows(from: source, to: URL(string: "\(scheme)://chosen.example:8443/")))
+        #expect(!policy.allows(from: source, to: URL(string: "http://chosen.example/")))
     }
 
     /// **Mac（akd）身份的服务器排在第一位，Windows 身份服务器已退出目录**
@@ -306,6 +472,10 @@ struct AnisetteV3ClientTests {
         #expect(throws: AnisetteV3Error.invalidServerResponse) {
             _ = try AnisetteV3Client.parseClientInfo(data: data)
         }
+        let empty = try JSONSerialization.data(withJSONObject: ["client_info": " \n"])
+        #expect(throws: AnisetteV3Error.invalidServerResponse) {
+            _ = try AnisetteV3Client.parseClientInfo(data: empty)
+        }
     }
 
     @Test
@@ -382,17 +552,26 @@ private final class BackgroundAnisetteURLProtocol: URLProtocol, @unchecked Senda
         }
         let temporarilyUnavailable = host.hasPrefix("retry-")
             && Self.failedHosts.withLock { $0.insert(host).inserted }
-        if temporarilyUnavailable || (host != "compatible.example" && !host.hasPrefix("retry-")) {
+        let supported = [
+            "compatible.example", "preferred.example", "gateway.example",
+            "different.example", "stale.example", "empty-headers.example"
+        ]
+        if temporarilyUnavailable || (!supported.contains(host) && !host.hasPrefix("retry-")) {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
         let payload: [String: String]
         if url.lastPathComponent == "client_info" {
-            payload = ["client_info": Self.clientInfo, "user_agent": "akd/1.0"]
+            payload = ["client_info": host == "different.example" ? "other-identity" : Self.clientInfo, "user_agent": "akd/1.0"]
+        } else if host == "stale.example" {
+            payload = ["result": "GetHeadersError", "message": "-45061"]
+        } else if host == "empty-headers.example" {
+            payload = ["X-Apple-I-MD-M": host, "X-Apple-I-MD": "", "X-Apple-I-MD-RINFO": "1"]
         } else {
-            payload = ["X-Apple-I-MD-M": "fixture", "X-Apple-I-MD": UUID().uuidString, "X-Apple-I-MD-RINFO": "1"]
+            payload = ["X-Apple-I-MD-M": host, "X-Apple-I-MD": UUID().uuidString, "X-Apple-I-MD-RINFO": "1"]
         }
-        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil),
+        let status = host == "gateway.example" && url.lastPathComponent == "get_headers" ? 502 : 200
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil),
               let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
@@ -403,7 +582,16 @@ private final class BackgroundAnisetteURLProtocol: URLProtocol, @unchecked Senda
 }
 
 
-private struct BackgroundAnisetteTestServerStore: AnisetteServerStore {
-    func selectedServerID() async -> String? { nil }
-    func saveSelectedServerID(_ id: String) async {}
+private actor BackgroundAnisetteTestServerStore: AnisetteServerStore {
+    private var selected: String?
+    private var working: String?
+    private(set) var lastReadWasReadOnly = false
+
+    func selectedServerID(readOnly: Bool) async -> String? {
+        lastReadWasReadOnly = readOnly
+        return selected
+    }
+    func saveSelectedServerID(_ id: String?) async { selected = id }
+    func lastWorkingServerID() async -> String? { working }
+    func saveLastWorkingServerID(_ id: String) async { working = id }
 }

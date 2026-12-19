@@ -29,7 +29,8 @@ extension AnisetteProvider {
 protocol AnisetteEnvironmentManaging: AnisetteProvider {
     func availableServers() async -> [AnisetteServer]
     func selectedServerID() async -> String?
-    func selectServer(id: String) async
+    /// 指定 ID 时仅使用该服务，nil 恢复自动选择。切换本身不重置设备身份或登录状态。
+    func selectServer(id: String?) async
 }
 
 enum AnisetteV3Error: Error, Equatable, Sendable {
@@ -39,7 +40,7 @@ enum AnisetteV3Error: Error, Equatable, Sendable {
     case staleProvisioning
     case unavailable
     /// 服务器返回的客户端身份会被 Apple 登录边缘直接拒掉（Xcode / Android），
-    /// 该服务器不可用，需要换下一台（复刻 SideInstaller 的 failover）。
+    /// 仅自动选择模式可以换下一台。
     case rejectedIdentity
 }
 

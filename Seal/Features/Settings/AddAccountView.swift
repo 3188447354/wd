@@ -59,7 +59,15 @@ struct AddAccountView: View {
                     }
                     .keyboardShortcut(.cancelAction)
                 }
+                .loginTextButton()
+                if !showsVerification, !viewModel.loginServers.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        loginServerMenu
+                    }
+                    .loginTextButton()
+                }
             }
+            .task { await viewModel.loadLoginServers() }
             .task { if let replacingAccount, email.isEmpty { email = await viewModel.email(for: replacingAccount) } }
             .onChange(of: verificationBroker.isRequested) { _, requested in
                 if requested {
@@ -80,6 +88,16 @@ struct AddAccountView: View {
                         secondaryButton: .cancel(Text("取消"))
                     )
                 }
+                if let selectedID = viewModel.selectedLoginServerID,
+                   [.authenticationEnvironmentServiceUnavailable, .authenticationEnvironmentUnavailable,
+                    .authenticationEnvironmentRejected].contains(failure.condition) {
+                    let server = viewModel.loginServers.first { $0.id == selectedID }?.displayName ?? "所选服务器"
+                    return Alert(
+                        title: Text("无法获取登录环境"),
+                        message: Text("使用「\(server)」时出错。请稍后重试，或点右上角「服务器」重新选择。"),
+                        dismissButton: .default(Text("知道了"))
+                    )
+                }
                 return Alert(title: Text(failure.title), message: Text(failure.userMessage), dismissButton: .default(Text(failure.recovery)))
             }
         }
@@ -91,6 +109,45 @@ struct AddAccountView: View {
             TeamSelectionView(viewModel: viewModel, teams: selection.teams)
                 .presentationDetents([.medium, .large])
         }
+    }
+
+    private var loginServerMenu: some View {
+        let selection = viewModel.selectedLoginServerID
+        let selectedName = viewModel.loginServers.first { $0.id == selection }?.displayName
+        return Menu {
+            if selection != nil, selectedName == nil {
+                Label("所选服务器已移除", systemImage: "checkmark")
+                    .disabled(true)
+            }
+            loginServerOption("自动选择", id: nil)
+            Divider()
+            ForEach(viewModel.loginServers) { server in
+                loginServerOption(server.displayName, id: server.id)
+            }
+        } label: {
+            Text("服务器")
+        }
+        .menuIndicator(.hidden)
+        .menuOrder(.fixed)
+        .tint(Color.sealAccent)
+        .accessibilityValue(Text(selectedName ?? (selection == nil ? "自动选择" : "所选服务器已移除")))
+        .disabled(authenticationTask != nil || viewModel.accountPhase != .idle ||
+                  viewModel.pendingTeamSelection != nil || viewModel.isSavingLoginServer)
+    }
+
+    private func loginServerOption(_ name: String, id: String?) -> some View {
+        let selected = viewModel.selectedLoginServerID == id
+        return Button {
+            guard authenticationTask == nil, !showsVerification else { return }
+            viewModel.selectLoginServer(id)
+        } label: {
+            if selected {
+                Label(name, systemImage: "checkmark")
+            } else {
+                Text(name)
+            }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var credentialsContent: some View {
@@ -261,11 +318,12 @@ struct AddAccountView: View {
     }
 
     private var primaryActionDisabled: Bool {
-        email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || viewModel.accountPhase == .authenticating
+        email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
+            || viewModel.accountPhase == .authenticating || viewModel.isSavingLoginServer
     }
 
     private func startAuthentication() {
-        guard authenticationTask == nil else { return }
+        guard authenticationTask == nil, !viewModel.isSavingLoginServer else { return }
         focusedField = nil
         selectedPhoneID = nil
         viewModel.alertFailure = nil
@@ -296,5 +354,16 @@ struct AddAccountView: View {
         authenticationTask?.cancel()
         authenticationTask = nil
         verificationBroker.endSession()
+    }
+}
+
+private extension ToolbarContent {
+    @ToolbarContentBuilder
+    func loginTextButton() -> some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            self.sharedBackgroundVisibility(.hidden)
+        } else {
+            self
+        }
     }
 }

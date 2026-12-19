@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import os
 @preconcurrency import AltSign
 
 /// One background renewal round owns one failover search at a time. Callers
@@ -39,8 +38,6 @@ actor BackgroundRenewalAnisette {
 }
 
 struct AnisetteV3Client: AnisetteEnvironmentManaging {
-    private static let logger = Logger(subsystem: "com.mjorb.seal", category: "anisette")
-
     /// 与 isideload `grandslam.rs` 的 `base_headers` 逐字一致的两个指纹头，
     /// 也与 `upstream/AltSign` 的同名常量保持一致（那边作用于 SRP，这边作用于
     /// provisioning）。
@@ -134,7 +131,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
 
     func fetch() async throws -> ALTAnisetteData {
         let identity = try await loadIdentity()
-        await trace("fetch 开始，设备标识=\(identity.deviceIdentifier.lowercased())，声明身份将取自服务器")
+        await trace("fetch 开始，声明身份将取自服务器")
         if let background = BackgroundRenewalAnisette.current {
             // Even a missing cache must pass through this round's gate. Otherwise parallel
             // app-renewal tasks can provision concurrently and overwrite each other's ADI.
@@ -162,7 +159,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         }
         var lastError: Error?
         let deadline = Date().addingTimeInterval(Self.remoteFallbackBudgetSeconds)
-        for server in servers where server.url.scheme == "https" {
+        for server in await candidateServers(readOnly: true) {
             try Task.checkCancellation()
             if Date() > deadline { break }
             do {
@@ -187,29 +184,31 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
     func resync(sim: String) async throws -> ALTAnisetteData {
         let identity = try await loadIdentity()
         await trace("resync 开始，sim 长度=\(sim.count)")
-        guard let state = try await remoteStore.load() else {
+        guard let state = try await remoteStore.load(), state.identifier == identity.encodedIdentifier else {
             await trace("resync 失败：无远程 ADI，需先走 fetch() 重新 provisioning", level: .warning)
             throw AnisetteV3Error.staleProvisioning
         }
         var lastError: Error?
-        for server in await prioritizedServers() where server.url.scheme == "https" {
+        for server in await candidateServers() {
+            try Task.checkCancellation()
             do {
                 let clientInfo = try await fetchClientInfo(from: server.url)
-                // 同一条不变量：ADI 只对建它时声明的身份有效。身份戳不匹配就当作
-                // provisioning 已失效，交给调用方走完整的 fetch()（会作废重签）。
                 guard state.matches(clientInfo: clientInfo.clientInfo) else {
-                    await trace("resync：ADI 身份戳不匹配（建时=\(state.clientInfo ?? "无")/现=\(clientInfo.clientInfo)），判为失效", level: .warning)
+                    await trace("resync：服务器=\(server.displayName) 身份不匹配")
                     throw AnisetteV3Error.staleProvisioning
                 }
                 let data = try await fetchHeaders(from: server.url, state: state, clientInfo: clientInfo, identity: identity, sim: sim)
                 await trace("resync 成功，服务器=\(server.displayName)")
                 return data
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 await trace("resync 服务器=\(server.displayName) 失败：\(Self.describe(error))", level: .warning)
                 lastError = error
             }
         }
-        await trace("resync 所有服务器均失败，最后错误=\(lastError.map(Self.describe) ?? "无")", level: .error)
+        await trace("resync 失败，最后错误=\(lastError.map(Self.describe) ?? "无")", level: .error)
         throw Self.allServersFailure(lastError: lastError)
     }
 
@@ -220,12 +219,12 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         try await round.acquire()
         do {
             do {
-                return try await fetchBackgroundHeaders(identity: identity, round: round)
+                return try await fetchRemote(identity: identity, round: round)
             } catch where AppleServiceFailurePolicy.isAnisetteAllServersNetworkFailure(error) {
                 guard await round.takeNetworkRetry() else { throw error }
                 await trace("后台续签：Anisette 暂不可达，等待后在同一轮重新连接", level: .warning)
                 try await Task.sleep(for: .seconds(2))
-                return try await fetchBackgroundHeaders(identity: identity, round: round)
+                return try await fetchRemote(identity: identity, round: round)
             }
         } catch {
             await round.finish(failure: error is CancellationError ? nil : error)
@@ -233,134 +232,149 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         }
     }
 
-    private func fetchBackgroundHeaders(
+    private func fetchRemote(
         identity: AnisetteV3Identity,
-        round: BackgroundRenewalAnisette
+        round: BackgroundRenewalAnisette? = nil
     ) async throws -> ALTAnisetteData {
-        // Read only after acquiring the gate so queued callers cannot act on stale state.
+        // 后台只在拿到本轮执行权后读取，避免排队的请求重复注册。
+        let configured = await candidateServers()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(Self.remoteFallbackBudgetSeconds))
         guard let state = try await remoteStore.load(),
               state.identifier == identity.encodedIdentifier,
               state.clientInfo != nil else {
-            await trace("后台续签：缺少匹配的 ADI 状态，串行执行 provisioning", level: .warning)
-            let data = try await fetchRemote(identity: identity)
-            await round.finish()
+            await trace("无匹配的 ADI，执行 provisioning")
+            let data = try await fetchWithNewProvisioning(identity: identity, servers: configured, deadline: deadline)
+            await round?.finish()
             return data
         }
 
-        let preferred = await round.preferredServer
-        let configured = await prioritizedServers().filter { $0.url.scheme == "https" }
-        let lastWorkingID = await serverStore.lastWorkingServerID()
+        let preferred = await round?.preferredServer
+        let lastWorkingID = round == nil || configured.count < 2 ? nil : await serverStore.lastWorkingServerID()
         let candidates: [AnisetteServer]
-        if let preferred, configured.contains(where: { $0.id == preferred.server.id }) {
+        if let preferred, configured.contains(preferred.server) {
             // 本轮已经验证成功的服务器继续优先，避免同一批应用重复探测。
             candidates = [preferred.server] + configured.filter { $0.id != preferred.server.id }
         } else if let primary = configured.first,
                   let lastWorking = configured.first(where: { $0.id == lastWorkingID }),
                   lastWorking.id != primary.id {
-            // 保存的上次成功服务器只作为第二候选，不能越过当前选定/默认首选。
+            // 自动模式下，上次成功的服务排在默认首选之后。
             candidates = [primary, lastWorking]
                 + configured.filter { $0.id != primary.id && $0.id != lastWorking.id }
         } else {
             candidates = configured
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(Self.backgroundFallbackBudgetSeconds))
+        // 复用和重新注册都限定在本次选择范围内，不能从缓存引入其他服务。
+        let searchDeadline = round == nil
+            ? deadline
+            : ContinuousClock.now.advanced(by: .seconds(Self.backgroundFallbackBudgetSeconds))
         var lastNetworkError: Int?
-        var lastOtherError: Error?
-        var receivedServerIdentity = false
+        var lastError: Error?
+        var identities: [String: AnisetteV3ClientInfo] = [:]
         var matchedStoredIdentity = false
-        var shouldReprovision = false
+        var staleProvisioning = false
         for server in candidates {
             try Task.checkCancellation()
-            let remaining = ContinuousClock.now.duration(to: deadline)
+            let remaining = ContinuousClock.now.duration(to: searchDeadline)
             guard remaining > .zero else { break }
             do {
-                let timeout = min(remaining, Self.backgroundRequestTimeout)
                 let info: AnisetteV3ClientInfo
-                if let preferred, preferred.server.id == server.id,
+                if let preferred, preferred.server == server,
                    state.matches(clientInfo: preferred.info.clientInfo) {
                     info = preferred.info
                 } else {
+                    let timeout = round == nil ? nil : min(remaining, Self.backgroundRequestTimeout)
                     info = try await fetchClientInfo(from: server.url, timeout: timeout)
                 }
-                receivedServerIdentity = true
-                guard state.matches(clientInfo: info.clientInfo) else { continue }
+                identities[server.id] = info
+                guard state.matches(clientInfo: info.clientInfo) else {
+                    await trace("服务器=\(server.displayName) 身份不匹配，保留 ADI")
+                    continue
+                }
                 matchedStoredIdentity = true
-                let headerBudget = min(ContinuousClock.now.duration(to: deadline), Self.backgroundRequestTimeout)
+                let headerBudget = ContinuousClock.now.duration(to: searchDeadline)
                 guard headerBudget > .zero else { break }
                 let data = try await fetchHeaders(
                     from: server.url, state: state, clientInfo: info,
-                    identity: identity, timeout: headerBudget
+                    identity: identity, timeout: round == nil ? nil : min(headerBudget, Self.backgroundRequestTimeout)
                 )
                 await serverStore.saveLastWorkingServerID(server.id)
-                await round.finish(preferred: (server, info))
+                await trace("复用 ADI 成功，服务器=\(server.displayName)")
+                await round?.finish(preferred: (server, info))
                 return data
             } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try Task.checkCancellation()
-                if Self.isProvisioningRecoverable(error) {
-                    shouldReprovision = true
-                }
-                if let network = Self.allServersFailure(lastError: error) as? AnisetteAllServersNetworkFailure {
-                    lastNetworkError = network.lastURLErrorCode
-                } else {
-                    lastOtherError = error
-                }
-            }
-        }
-        if shouldReprovision || (receivedServerIdentity && !matchedStoredIdentity) {
-            await trace(
-                "后台续签：当前服务器身份与已存 ADI 不兼容或请求头已失效，重新 provisioning",
-                level: .warning
-            )
-            try await remoteStore.remove()
-            let data = try await fetchRemote(identity: identity)
-            await round.finish()
-            return data
-        }
-        if let lastNetworkError {
-            let failure = AnisetteAllServersNetworkFailure(lastURLErrorCode: lastNetworkError)
-            throw failure
-        }
-        throw lastOtherError ?? AnisetteV3Error.staleProvisioning
-    }
-
-    private func fetchRemote(identity: AnisetteV3Identity) async throws -> ALTAnisetteData {
-        let fallbackDeadline = Date().addingTimeInterval(Self.remoteFallbackBudgetSeconds)
-        var lastError: Error?
-        let all = await prioritizedServers().filter { $0.url.scheme == "https" }
-        await trace("fetchRemote 开始，候选服务器 \(all.count) 台，超时预算 \(Int(Self.remoteFallbackBudgetSeconds)) 秒")
-        for server in all {
-            if Date() > fallbackDeadline {
-                await trace("fetchRemote 预算耗尽，放弃剩余服务器", level: .warning)
-                break
-            }
-            do {
-                try Task.checkCancellation()
-                await trace("fetchRemote 尝试服务器=\(server.displayName)（\(server.url.absoluteString)）")
-                let data = try await fetch(from: server.url, identity: identity)
-                await serverStore.saveLastWorkingServerID(server.id)
-                await trace("fetchRemote 成功，使用服务器=\(server.displayName)，声明身份=\(data.deviceDescription)")
-                return data
-            } catch is CancellationError {
-                await trace("fetchRemote 被取消", level: .warning)
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
                 if (error as? URLError)?.code == .cancelled { throw CancellationError() }
-                Self.logger.error("远程 Anisette 服务器 \(server.displayName, privacy: .public) 失败：\(String(describing: error), privacy: .public)")
-                await trace("fetchRemote 服务器=\(server.displayName) 失败：\(Self.describe(error))，换下一台", level: .warning)
+                if (error as? AnisetteV3Error) == .staleProvisioning {
+                    staleProvisioning = true
+                }
+                if round != nil, let network = Self.allServersFailure(lastError: error) as? AnisetteAllServersNetworkFailure {
+                    lastNetworkError = network.lastURLErrorCode
+                }
+                await trace("服务器=\(server.displayName) 失败：\(Self.describe(error))", level: .warning)
                 lastError = error
             }
         }
-        await trace("fetchRemote 全部失败，最后错误=\(lastError.map(Self.describe) ?? "无")", level: .error)
+        // HTTP 错误或异常响应不能证明 ADI 失效。明确失效或没有匹配身份时才尝试迁移。
+        if staleProvisioning || (!identities.isEmpty && !matchedStoredIdentity) {
+            await trace("ADI 明确失效或可用服务均不匹配，尝试重新 provisioning", level: .warning)
+            let data = try await fetchWithNewProvisioning(
+                identity: identity, servers: configured, deadline: deadline, knownIdentities: identities
+            )
+            await round?.finish()
+            return data
+        }
+        if let lastNetworkError {
+            throw AnisetteAllServersNetworkFailure(lastURLErrorCode: lastNetworkError)
+        }
+        throw Self.allServersFailure(lastError: lastError)
+    }
+
+    private func fetchWithNewProvisioning(
+        identity: AnisetteV3Identity,
+        servers: [AnisetteServer],
+        deadline: ContinuousClock.Instant,
+        knownIdentities: [String: AnisetteV3ClientInfo] = [:]
+    ) async throws -> ALTAnisetteData {
+        var lastError: Error?
+        for server in servers {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else {
+                throw AnisetteAllServersNetworkFailure(lastURLErrorCode: URLError.timedOut.rawValue)
+            }
+            do {
+                let info: AnisetteV3ClientInfo
+                if let known = knownIdentities[server.id] {
+                    info = known
+                } else {
+                    info = try await fetchClientInfo(from: server.url)
+                }
+                await trace("开始 provisioning，服务器=\(server.displayName)")
+                let state = try await provision(on: server.url, clientInfo: info, identity: identity)
+                let data = try await fetchHeaders(from: server.url, state: state, clientInfo: info, identity: identity)
+                // 新服务能返回有效请求头后才替换原缓存，失败或取消时仍可回到旧服务。
+                try Task.checkCancellation()
+                try await remoteStore.save(state)
+                await serverStore.saveLastWorkingServerID(server.id)
+                await trace("新 ADI 取请求头成功，服务器=\(server.displayName)")
+                return data
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                if (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                await trace("provisioning 服务器=\(server.displayName) 失败：\(Self.describe(error))", level: .warning)
+                lastError = error
+            }
+        }
         throw Self.allServersFailure(lastError: lastError)
     }
 
     /// 候选服务器**全灭终局**的错误整形：只有最后一个错误是网络错误（`URLError` /
     /// `NSURLErrorDomain`）时，才包上 `AnisetteAllServersNetworkFailure` 来源标记再抛。
     ///
-    /// 单台失败仍只在循环内部换下一台、用户无感，绝不提前标记；非网络终局
+    /// 只有自动模式允许在循环内部切换服务。非网络终局
     /// （如 `AnisetteV3Error.provisioningFailed`）原样上抛，保持原有归因。
     /// 没有任何错误时维持旧行为（`unavailable`）。
     private static func allServersFailure(lastError: Error?) -> Error {
@@ -380,77 +394,12 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
     }
 
     func selectedServerID() async -> String? {
-        await serverStore.selectedServerID()
+        await serverStore.selectedServerID(readOnly: false)
     }
 
-    func selectServer(id: String) async {
-        guard servers.contains(where: { $0.id == id }) else { return }
+    func selectServer(id: String?) async {
+        if let id, !servers.contains(where: { $0.id == id }) { return }
         await serverStore.saveSelectedServerID(id)
-    }
-
-    private func fetch(from server: URL, identity: AnisetteV3Identity) async throws -> ALTAnisetteData {
-        let serverName = server.host ?? server.absoluteString
-        let clientInfo = try await fetchClientInfo(from: server)
-        await trace("服务器=\(serverName) 返回身份=\(clientInfo.clientInfo)")
-
-        if let state = try await remoteStore.load() {
-            if state.matches(clientInfo: clientInfo.clientInfo) {
-                await trace("ADI 命中：已有 ADI 的身份戳与本次声明身份一致，复用")
-                do {
-                    let data = try await fetchHeaders(
-                        from: server,
-                        state: state,
-                        clientInfo: clientInfo,
-                        identity: identity
-                    )
-                    await trace("复用 ADI 取 headers 成功，服务器=\(serverName)")
-                    return data
-                } catch let caughtError where Self.isProvisioningRecoverable(caughtError) {
-                    // 本地 provisioning 失效或服务器响应异常，重置后重新 provision
-                    await trace("复用 ADI 取 headers 失败（\(Self.describe(caughtError))），作废 ADI 后重新 provisioning", level: .warning)
-                    try await remoteStore.remove()
-                }
-            } else {
-                // ADI 只对「建它时声明的那个身份」有效：Apple 对「ADI 与声明系统不一致」
-                // 的初始登录直接回 -80045。所以声明身份一变就必须作废重签，而不是继续
-                // 复用旧 ADI。旧版本写入的条目没有身份戳（nil），会走这条路径自动迁移。
-                await trace("ADI 身份戳不匹配（建时=\(state.clientInfo ?? "无戳-旧版本")/现=\(clientInfo.clientInfo)），作废旧 ADI 重新 provisioning", level: .warning)
-                try await remoteStore.remove()
-            }
-        } else {
-            await trace("无已存 ADI，走全新 provisioning")
-        }
-
-        // provision 失败时只报错，不重置 identity
-        // identity 是设备标识（deviceUniqueIdentifier/localUserID），与 authToken 绑定
-        // 重置会导致所有已登录 Apple ID 全部失效（1100 会话过期）
-        await trace("开始 provisioning，服务器=\(serverName)，声明身份=\(clientInfo.clientInfo)")
-        let state = try await provision(
-            on: server,
-            clientInfo: clientInfo,
-            identity: identity
-        )
-        try await remoteStore.save(state)
-        await trace("provisioning 成功，ADI 已保存（身份戳=\(clientInfo.clientInfo)）")
-        let data = try await fetchHeaders(
-            from: server,
-            state: state,
-            clientInfo: clientInfo,
-            identity: identity
-        )
-        await trace("新 ADI 取 headers 成功，服务器=\(serverName)")
-        return data
-    }
-
-    /// 复用 ADI 取 headers 时「作废重签即可恢复」的失败；其余错误原样上抛。
-    private static func isProvisioningRecoverable(_ error: Error) -> Bool {
-        guard let e = error as? AnisetteV3Error else { return false }
-        switch e {
-        case .staleProvisioning, .invalidServerResponse, .provisioningFailed:
-            return true
-        case .invalidIdentifier, .unavailable, .rejectedIdentity:
-            return false
-        }
     }
 
     /// 把错误压缩成一行，便于日志归因（不要 dump 全量 userInfo，脱敏由 SealLogStore 兜底）。
@@ -507,13 +456,32 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         }
     }
 
+    /// V3 服务不能通过重定向绕过手选或候选顺序。Apple 自身的请求不使用该代理。
+    final class ServerRedirectPolicy: NSObject, URLSessionTaskDelegate {
+        static let shared = ServerRedirectPolicy()
+
+        static func allows(from source: URL?, to destination: URL?) -> Bool {
+            guard let source, let destination, let host = source.host?.lowercased(),
+                  let scheme = source.scheme?.lowercased(), ["https", "wss"].contains(scheme) else { return false }
+            return destination.scheme?.lowercased() == scheme &&
+                destination.host?.lowercased() == host && (destination.port ?? 443) == (source.port ?? 443)
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(Self.allows(from: task.originalRequest?.url, to: request.url) ? request : nil)
+        }
+    }
+
     private func requestData(_ request: URLRequest, timeout: Duration?) async throws -> (Data, URLResponse) {
-        guard let timeout else { return try await session.data(for: request) }
+        guard let timeout else { return try await session.data(for: request, delegate: ServerRedirectPolicy.shared) }
         let components = timeout.components
         let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
         do {
             return try await HardTimeout.run(seconds: seconds) { [session] in
-                try await session.data(for: request)
+                try await session.data(for: request, delegate: ServerRedirectPolicy.shared)
             }
         } catch is HardTimeout.TimeoutError {
             throw URLError(.timedOut)
@@ -532,7 +500,8 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         } catch {
             throw AnisetteV3Error.invalidServerResponse
         }
-        guard let clientInfo = json["client_info"] as? String else {
+        guard let clientInfo = json["client_info"] as? String,
+              !clientInfo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AnisetteV3Error.invalidServerResponse
         }
         let userAgent = json["user_agent"] as? String ?? ""
@@ -551,6 +520,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         var socketRequest = URLRequest(url: try websocketURL(for: server))
         socketRequest.timeoutInterval = 15
         let socket = session.webSocketTask(with: socketRequest)
+        socket.delegate = ServerRedirectPolicy.shared
         socket.resume()
         defer { socket.cancel(with: .normalClosure, reason: nil) }
 
@@ -792,9 +762,9 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
             "locale": Self.authenticationLocaleIdentifier,
             "timeZone": TimeZone.current.abbreviation() ?? "PST"
         ]
-        guard let machineID = json["X-Apple-I-MD-M"],
-              let oneTimePassword = json["X-Apple-I-MD"],
-              let routingInfo = json["X-Apple-I-MD-RINFO"] else {
+        guard let machineID = json["X-Apple-I-MD-M"], !machineID.isEmpty,
+              let oneTimePassword = json["X-Apple-I-MD"], !oneTimePassword.isEmpty,
+              let routingInfo = json["X-Apple-I-MD-RINFO"], !routingInfo.isEmpty else {
             throw AnisetteV3Error.invalidServerResponse
         }
         formatted["machineID"] = machineID
@@ -914,13 +884,10 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         return iso8601UTCFormatter.string(from: Date())
     }
 
-    private func prioritizedServers() async -> [AnisetteServer] {
-        let selectedID = await serverStore.selectedServerID()
-        guard let selectedID,
-              let selected = servers.first(where: { $0.id == selectedID }) else {
-            return servers
-        }
-        return [selected] + servers.filter { $0.id != selected.id }
+    private func candidateServers(readOnly: Bool = false) async -> [AnisetteServer] {
+        let selectedID = await serverStore.selectedServerID(readOnly: readOnly)
+        return AnisetteServerCatalog.candidates(selectedID: selectedID, among: servers)
+            .filter { $0.url.scheme == "https" }
     }
 }
 

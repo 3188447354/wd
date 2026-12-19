@@ -19,10 +19,10 @@ struct ApplePortalSigningAnisetteAttributionTests {
         let failure = ApplePortalSigningFailure.make(stage: .signing, error: marker)
 
         #expect(failure.code == "SEAL-ANI-116")
-        #expect(failure.title == "暂时连不上网络")
-        #expect(failure.reason.contains("全部无法连接"))
+        #expect(failure.title == "暂时无法连接")
+        #expect(failure.reason.contains("无法连接登录服务器"))
         #expect(failure.reason.contains("Apple 开发者服务") == false)
-        #expect(failure.recovery == "检查网络连接后稍后重试")
+        #expect(failure.recovery == "检查网络后重试，或在登录页切换服务器")
         #expect(failure.operation == .sign)
         #expect(failure.origin == .applePortal)
         #expect(failure.condition == .authenticationEnvironmentServiceUnavailable)

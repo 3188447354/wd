@@ -70,8 +70,7 @@ enum AppleServiceFailurePolicy {
         return false
     }
 
-    /// anisette 候选全灭（本机网络不可达）的专属失败：文案只讲用户能核对的事实
-    /// （服务全部连不上、通常是当前网络暂时不可用），不提 Apple 开发者服务。
+    /// 自动或手选连接失败都只说明当前的连接结果。
     static func anisetteServersUnreachableFailure(
         underlying _: Error? = nil,
         operation: FailureOperation = .unknown,
@@ -79,8 +78,8 @@ enum AppleServiceFailurePolicy {
     ) -> ImportFailure {
         ImportFailure(
             title: "暂时无法连接",
-            reason: "获取登录环境数据的服务全部无法连接，通常是当前网络暂时不可用。",
-            recovery: "检查网络连接后稍后重试",
+            reason: "暂时无法连接登录服务器。",
+            recovery: "检查网络后重试，或在登录页切换服务器",
             code: "SEAL-ANI-116",
             condition: .authenticationEnvironmentServiceUnavailable,
             action: .retry,

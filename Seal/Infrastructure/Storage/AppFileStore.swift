@@ -949,6 +949,29 @@ actor AppFileStore: ImportFileStore {
         }
     }
 
+    /// 手动移除与设备确认卸载共用同一套保留规则。文件不可读时保留原记录，避免误当成无包。
+    func recordAfterLeavingInstalledList(_ app: AppRecord) throws -> AppRecord {
+        func hasPackage(_ path: String, named filename: String) throws -> Bool {
+            guard path.split(separator: "/").last.map(String.init) == filename else { return false }
+            let url = try fileURL(relativePath: path)
+            do {
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+            } catch CocoaError.fileReadNoSuchFile {
+                return false
+            } catch CocoaError.fileNoSuchFile {
+                return false
+            }
+        }
+        let hasSource = try hasPackage(app.ipaRelativePath, named: "Original.ipa")
+        let keepSigned = try !hasSource && app.hasSignedArtifact
+            && hasPackage(app.signedIPARelativePath ?? "", named: "Signed.ipa")
+        var updated = app
+        updated.markMissingOnDevice(preservingSignedArtifact: keepSigned)
+        updated.needsIPAImport = !hasSource
+        return updated
+    }
+
     func storedSignedIPA(appID: UUID) throws -> (relativePath: String, url: URL)? {
         let relativePath = "Apps/\(appID.uuidString)/Signed.ipa"
         let url = try fileURL(relativePath: relativePath)

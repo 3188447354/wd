@@ -210,11 +210,7 @@ actor InstallRecoveryJournalStore {
     /// A user deletion after a committed install must remain a deletion. Keep awaiting
     /// transactions intact because the device may still finish installing after the UI closes.
     func removeEntriesAfterExplicitDeletion(of app: AppRecord) throws {
-        let normalized = Set(([
-            app.mappedBundleIdentifier,
-            app.preferredBundleIdentifier,
-            app.originalBundleIdentifier
-        ].compactMap { $0 } + app.extensions.compactMap(\.mappedBundleIdentifier)).map {
+        let normalized = Set(app.installedRemovalIdentifiers.map {
             InstalledRecordRecoveryPolicy.normalizedBundleIdentifier($0)
         }.filter { !$0.isEmpty })
         guard normalized.isEmpty == false else { return }

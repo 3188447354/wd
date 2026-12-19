@@ -670,6 +670,11 @@ actor ApplePortalSigningService {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if let failure = error as? ImportFailure { throw failure }
+            if AppleServiceFailurePolicy.transportAttribution(for: error) != .notTransportFailure
+                || AppleServiceFailurePolicy.isRateLimited(error) {
+                throw FailureClassifier.classify(error, operation: operation, origin: .applePortal)
+            }
             guard Self.isSessionExpiredError(error) else { throw error }
             throw ImportFailure(
                 title: "Apple ID 需要重新验证",
@@ -741,8 +746,11 @@ actor ApplePortalSigningService {
     /// 必须能被单测锁住（`withSessionRecovery` 本身含十几秒退避，不适合单测）。
     static func isSessionExpiredError(_ error: Error) -> Bool {
         let nsError = error as NSError
-        if nsError.code == 1100 { return true }
-        return nsError.localizedDescription.lowercased().contains("session has expired")
+        if nsError.domain == ALTUnderlyingAppleAPIErrorDomain {
+            return nsError.code == 1100 || nsError.localizedDescription.lowercased().contains("session has expired")
+        }
+        guard let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error else { return false }
+        return isSessionExpiredError(underlying)
     }
 
     /// 对单个 Apple 请求做「退避重试」。
@@ -1458,8 +1466,10 @@ actor ApplePortalSigningService {
 
             // prepare repeats the check on its actual volume before extraction.
             if let required = try? signingWorkspace.requiredTemporarySpace(forIPAAt: originalIPAURL) {
-                let free = SealStorageBudget.available(at: originalIPAURL.deletingLastPathComponent())
-                await diagnostic("签名前：" + SealStorageBudget.snapshot(available: free, required: required))
+                // 重试工作区可能尚未创建，prepare 会在实际解压目录再次核对。
+                let capacity = SealStorageBudget.capacity(at: workspaceRoot.deletingLastPathComponent())
+                let free = capacity.available
+                await diagnostic("签名前：" + capacity.snapshot(required: required))
                 try SealStorageBudget.check(available: free, required: required, code: "SEAL-SIGN-405")
             }
 

@@ -50,13 +50,19 @@ enum AppleServiceFailurePolicy {
     /// `isNetworkError` 更具体，必须先判；裸网络错误仍按 Apple 门户传输失败处理，
     /// 保持 `SEAL-NET-102` 的既有口径不变。
     static func transportAttribution(for error: Error) -> TransportFailureAttribution {
-        if isAnisetteAllServersNetworkFailure(error) {
+        if isAnisetteAllServersNetworkFailure(error) || isInvalidLoginServerResponse(error) {
             return .anisetteServersUnreachable
         }
         if isNetworkError(error) {
             return .appleDeveloperServiceUnreachable
         }
         return .notTransportFailure
+    }
+
+    private static func isInvalidLoginServerResponse(_ error: Error) -> Bool {
+        if error as? AnisetteV3Error == .invalidServerResponse { return true }
+        guard let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? Error else { return false }
+        return isInvalidLoginServerResponse(underlying)
     }
 
     static func isAnisetteAllServersNetworkFailure(_ error: Error) -> Bool {
@@ -90,16 +96,17 @@ enum AppleServiceFailurePolicy {
     }
 
     static func networkFailure(
-        underlying _: Error? = nil,
+        underlying: Error? = nil,
         title: String = "暂时无法连接",
         reason: String = "与 Apple 开发者服务的请求未完成。已保存的 Apple ID 状态未改变。",
         recovery: String = "稍后重试",
         code: String = "SEAL-NET-101",
         operation: FailureOperation = .unknown
     ) -> ImportFailure {
-        ImportFailure(
+        let loginTimedOut = operation == .authenticateAccount && (underlying as? URLError)?.code == .timedOut
+        return ImportFailure(
             title: title,
-            reason: reason,
+            reason: loginTimedOut ? "连接 Apple 登录服务超时，请稍后重试。" : reason,
             recovery: recovery,
             code: code,
             condition: .appleRequestTransportUnavailable,
@@ -115,6 +122,7 @@ enum AppleServiceFailurePolicy {
     /// 这只能证明服务暂时无法处理请求，不能推断用户的网络线路、地区或节点原因。
     static func isRateLimited(_ error: Error) -> Bool {
         let ns = error as NSError
+        if ns.domain == "AltSign.GrandSlamHTTP", ns.code == 503 { return true }
         if messageIndicates503(ns.localizedDescription) { return true }
         if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error,
            isRateLimited(underlying) { return true }

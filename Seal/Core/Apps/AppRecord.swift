@@ -617,6 +617,26 @@ struct AppRecord: Codable, Equatable, Identifiable, Sendable {
         return installedTeam.caseInsensitiveCompare(team) != .orderedSame
     }
 
+    var canRemoveFromInstalledList: Bool {
+        guard !isSeal, belongsInInstalledList, pendingFileTransactionID == nil,
+              pendingSignedSnapshot == nil, signedArtifactStatus != .awaitingVerification else { return false }
+        switch state {
+        case .preparingCertificate, .preparingProfiles, .signing, .waitingForInstallChannel,
+             .installing, .verifying:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// 同一个 IPA 的不同副本可能共享原始 ID，只排除这次实际安装的主程序和扩展。
+    var installedRemovalIdentifiers: [String] {
+        let main = [mappedBundleIdentifier, preferredBundleIdentifier, originalBundleIdentifier]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return [main].compactMap { $0 } + extensions.compactMap(\.mappedBundleIdentifier)
+    }
+
     var canBatchDeletePendingIPA: Bool {
         guard belongsInUnsignedList || belongsInSignedList,
               signedArtifactStatus != .awaitingVerification else { return false }

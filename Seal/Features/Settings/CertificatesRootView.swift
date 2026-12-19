@@ -264,16 +264,16 @@ struct CertificatesRootView: View {
 
     private func appIDQuotaTitle(_ account: AppleAccountRecord) -> String {
         let loading = viewModel.appIDInventoryLoadingIDs.contains(account.id)
-        if !loading, !viewModel.needsAccountVerification(account),
-           viewModel.appIDInventoryFailures[account.id] != nil {
-            return "刷新失败，下拉重试"
-        }
+        let failed = !loading && !viewModel.needsAccountVerification(account)
+            && viewModel.appIDInventoryFailures[account.id] != nil
         if let inventory = viewModel.appIDInventory(for: account.id) {
+            let prefix = failed ? "上次同步 · " : ""
             if let available = inventory.appIDQuota?.availableQuantity, available >= 0 {
-                return "已签名 \(inventory.usedBundleIDCount) · 可签名 \(available)"
+                return "\(prefix)已签名 \(inventory.usedBundleIDCount) · 可签名 \(available)"
             }
-            return "已签名 \(inventory.usedBundleIDCount) · 可签名 —"
+            return "\(prefix)已签名 \(inventory.usedBundleIDCount) · 可签名 —"
         }
+        if failed { return "刷新失败，下拉重试" }
         return loading ? "正在同步" : "暂未统计"
     }
 }

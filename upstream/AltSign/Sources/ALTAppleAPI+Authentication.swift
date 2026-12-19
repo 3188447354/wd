@@ -795,7 +795,8 @@ private extension ALTAppleAPI {
 
             let bodyData = try PropertyListSerialization.data(fromPropertyList: parameters, format: .xml, options: 0)
 
-            var request = URLRequest(url: requestURL)
+            // Bound each GSA network exchange, never the time spent entering a verification code.
+            var request = URLRequest(url: requestURL, timeoutInterval: 20)
             request.httpMethod = "POST"
             request.httpBody = bodyData
             httpHeaders.forEach { request.addValue($0.value, forHTTPHeaderField: $0.key) }
@@ -803,7 +804,9 @@ private extension ALTAppleAPI {
             // GSA can reject a GrandSlam exchange after a prior request on the
             // same idle connection. Use a short-lived session so each init or
             // complete request starts with a fresh connection.
-            let authenticationSession = URLSession(configuration: .ephemeral)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForResource = 25
+            let authenticationSession = URLSession(configuration: configuration)
             let dataTask = authenticationSession.dataTask(with: request) { (data, response, error) in
                 authenticationSession.finishTasksAndInvalidate()
                 do

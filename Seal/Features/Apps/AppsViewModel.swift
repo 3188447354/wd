@@ -685,7 +685,6 @@ final class AppsViewModel: ObservableObject {
     /// 避免 iOS 反复弹出「未受信任的开发者」把手机卡住（真机反馈）。
     private var untrustedJITTargets: [String: Date] = [:]
     @Published private var installedJITPermissions: [JITEligibility.Install: JITEligibility.Evidence] = [:]
-    private var lastJITDiagnostic: [UUID: String] = [:]
 
     func canOfferJIT(for app: AppRecord) -> Bool {
         let key = JITEligibility.Install(app)
@@ -699,7 +698,7 @@ final class AppsViewModel: ObservableObject {
         }
     }
 
-    func refreshLocalJITPermission(for app: AppRecord, fromDrawer: Bool = false) async {
+    func refreshLocalJITPermission(for app: AppRecord) async {
         let key = JITEligibility.Install(app)
         guard !app.isSeal, JITEligibility.isTarget(key.bundleID) else { return }
         let local = await InstalledAppScanner().jitPermission(for: key)
@@ -730,7 +729,19 @@ final class AppsViewModel: ObservableObject {
                 installedJITPermissions[key, default: .init()].artifact = result
             }
         }
-        guard fromDrawer, !Task.isCancelled, let latest = installedApps.first(where: { JITEligibility.Install($0) == key }) else { return }
+    }
+
+    // Record the visible drawer state, including later inventory changes. The log
+    // store coalesces repeats within its normal window, even after a log rollover.
+    func logJITDrawer(for app: AppRecord) async {
+        let key = JITEligibility.Install(app)
+        guard !app.isSeal, JITEligibility.isTarget(key.bundleID) else { return }
+        guard let latest = installedApps.first(where: { key.matches($0, requestedID: key.bundleID) }) else {
+            try? await logStore?.append(category: .system, level: .info,
+                                        message: "JIT 入口隐藏，已安装记录已变化，记录=\(app.id.uuidString.prefix(8))",
+                                        code: "SEAL-JIT-027")
+            return
+        }
         let sources = installedJITPermissions[key] ?? .init()
         func flag(_ value: Bool?) -> String { value.map { $0 ? "允许" : "禁止" } ?? "未知" }
         let main = latest.signingTargets.first { $0.bundleIdentifier.caseInsensitiveCompare(key.bundleID) == .orderedSame }
@@ -738,9 +749,14 @@ final class AppsViewModel: ObservableObject {
         let expiry = main?.profileExpirationDate ?? latest.provisioningProfileExpirationDate ?? latest.expiryDate
         let policy = main?.entitlements[JITEligibility.key].map { JITEligibility.allows($0) }
         let profile = expiry.map { $0 <= Date() } == true ? "过期" : flag(policy)
-        let details = "JIT 入口 \(canOfferJIT(for: latest) ? "显示" : "隐藏")，主程序=\(flag(snapshot))，描述文件=\(profile)，本机=\(flag(sources.local))，设备=\(flag(sources.paired))，签名包=\(flag(sources.artifact))，清单冲突=\(sources.identityMismatch)"
-        guard lastJITDiagnostic[latest.id] != details else { return }
-        lastJITDiagnostic[latest.id] = details
+        let local: String = switch sources.localStatus {
+        case .unavailable: "未查到"
+        case .placeholder: "占位应用"
+        case .mismatch: "版本或团队不符"
+        case .incomplete: "无权限字段（已确认=\(flag(sources.local))）"
+        case .permission(let value): flag(value)
+        }
+        let details = "JIT 入口 \(canOfferJIT(for: latest) ? "显示" : "隐藏")，主程序=\(flag(snapshot))，描述文件=\(profile)，本机=\(local)，设备=\(flag(sources.paired))，签名包=\(flag(sources.artifact))，清单冲突=\(sources.identityMismatch)"
         try? await logStore?.append(category: .system, level: .info,
                                     message: "\(details)，记录=\(latest.id.uuidString.prefix(8))", code: "SEAL-JIT-027")
     }
@@ -756,7 +772,7 @@ final class AppsViewModel: ObservableObject {
             var evidence = installedJITPermissions[key] ?? .init()
             evidence.observeInventory(matches: device.map {
                 key.matchesMetadata(version: $0.shortVersion, build: $0.buildNumber, team: $0.teamIdentifier)
-            } ?? false, permission: device?.allowsJITDebugging)
+            }, permission: device?.allowsJITDebugging)
             permissions[key] = evidence
         }
         if installedJITPermissions != permissions { installedJITPermissions = permissions }
@@ -2798,28 +2814,9 @@ final class AppsViewModel: ObservableObject {
               InstalledAppRefreshProbePolicy.canReconcileAbsence(lastInstalledAt: app.lastInstalledAt) else {
             return false
         }
-        let sourceURL = try? await fileStore.fileURL(relativePath: app.ipaRelativePath)
-        let sourceValues = sourceURL.flatMap {
-            try? $0.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        }
-        let hasResignableSource = sourceURL?.lastPathComponent == "Original.ipa"
-            && sourceValues?.isRegularFile == true
-            && (sourceValues?.fileSize ?? 0) > 0
-        let signedURL = try? await fileStore.fileURL(relativePath: "Apps/\(app.id.uuidString)/Signed.ipa")
-        let signedValues = signedURL.flatMap {
-            try? $0.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        }
-        let hasReusableSignedArtifact = app.hasSignedArtifact
-            && signedURL?.lastPathComponent == "Signed.ipa"
-            && signedValues?.isRegularFile == true
-            && (signedValues?.fileSize ?? 0) > 0
-
-        var updated = app
-        updated.markMissingOnDevice(
-            preservingSignedArtifact: !hasResignableSource && hasReusableSignedArtifact
-        )
-        updated.needsIPAImport = !hasResignableSource
         do {
+            let updated = try await fileStore.recordAfterLeavingInstalledList(app)
+            let hasResignableSource = !updated.needsIPAImport
             guard try await appStore.saveReconciled(updated, ifCurrent: app) else { return false }
             if hasResignableSource {
                 do {
@@ -2836,7 +2833,7 @@ final class AppsViewModel: ObservableObject {
             let outcomeMessage: String
             if hasResignableSource {
                 outcomeMessage = "设备确认已卸载：已清理签名包并保留源 IPA，应用已恢复为普通待签名导入（\(app.displayName)）"
-            } else if hasReusableSignedArtifact {
+            } else if updated.hasSignedArtifact {
                 outcomeMessage = "设备确认已卸载：未找到可重新签名的源 IPA，暂时保留签名包供重装（\(app.displayName)）"
             } else {
                 outcomeMessage = "设备确认已卸载：源 IPA 与签名包均不可用，已从安装列表移除（\(app.displayName)）"
@@ -6156,22 +6153,56 @@ final class AppsViewModel: ObservableObject {
     /// 扫回的候选是按设备端 profile 的 Bundle ID **逐个**判定的 —— 只记主 App，
     /// 扩展的 profile 仍会被捞成候选（`isExtensionBundleID` 只有在父 App 也在候选里时才命中）。
     private static func tombstoneBundleIdentifiers(for app: AppRecord) -> [String] {
-        var identifiers: [String] = []
-        if let main = ProfileReclaimPolicy.effectiveBundleID(
-            mapped: app.mappedBundleIdentifier,
-            preferred: app.preferredBundleIdentifier
-        ) {
-            identifiers.append(main)
-        }
-        for extensionRecord in app.extensions {
-            if let extensionID = ProfileReclaimPolicy.effectiveBundleID(
-                mapped: extensionRecord.mappedBundleIdentifier,
-                preferred: nil
-            ) {
-                identifiers.append(extensionID)
+        app.installedRemovalIdentifiers
+    }
+
+    enum InstalledRemovalResult { case keptPackage, removedRecord }
+
+    /// 手动移除不推断桌面卸载，也不请求设备清单。单独处理以免走删除 IPA 的路径。
+    func removeFromInstalledList(_ app: AppRecord) async -> InstalledRemovalResult? {
+        guard app.canRemoveFromInstalledList, let appStore, let fileStore else { return nil }
+        let lease: OperationCoordinator.Lease
+        if let operationCoordinator {
+            guard let acquired = operationCoordinator.begin(.maintainingStorage, appID: app.id) else {
+                alertFailure = operationConflictFailure(requested: .maintainingStorage)
+                return nil
             }
+            lease = acquired
+        } else {
+            lease = .uncoordinated(.maintainingStorage, appID: app.id, accountID: nil)
         }
-        return identifiers
+        let keepPackage: Bool
+        do {
+            defer { releaseOperation(lease) }
+            let updated = try await fileStore.recordAfterLeavingInstalledList(app)
+            keepPackage = !updated.needsIPAImport || updated.hasSignedArtifact
+            guard try await appStore.removeInstalledRecord(app, retaining: keepPackage ? updated : nil) else {
+                alertFailure = ImportFailure(
+                    title: "应用状态已变化",
+                    reason: "为保留最新的安装记录，本次没有移除「\(app.displayName)」。",
+                    recovery: "请刷新列表后重试",
+                    code: "SEAL-APP-007"
+                )
+                return nil
+            }
+            try? await installRecoveryJournal?.removeEntriesAfterExplicitDeletion(of: app)
+            if !updated.needsIPAImport && app.hasSignedArtifact {
+                try? await fileStore.removeSignedIPACache(appID: app.id)
+            }
+        } catch {
+            let failure = ImportFailure(
+                title: "无法从列表移除",
+                reason: "未能保存更改，已保留原记录。",
+                recovery: "请检查本机存储空间后重试",
+                code: "SEAL-APP-008"
+            )
+            try? await logStore?.append(category: .system, level: .warning,
+                message: "手动移除安装记录失败：\(ErrorDiagnosticFormatter.diagnostic(for: error))", code: failure.code)
+            alertFailure = failure
+            return nil
+        }
+        await load(force: true)
+        return keepPackage ? .keptPackage : .removedRecord
     }
 
     func delete(_ app: AppRecord, refreshAfterDeletion: Bool = true) async -> Bool {
@@ -6258,8 +6289,7 @@ final class AppsViewModel: ObservableObject {
             // 少了这一笔，用户删一次、下次启动又回来一次，永远删不掉。
             // 只在**已安装列表**里的记录上记：待签名记录没有设备端 profile，扫回本来就看不见它。
             if app.belongsInInstalledList {
-                let bundleIdentifiers = Self.tombstoneBundleIdentifiers(for: app)
-                DismissedInstalledRecordTombstones.insert(bundleIdentifiers)
+                DismissedInstalledRecordTombstones.insert(Self.tombstoneBundleIdentifiers(for: app))
                 try? await installRecoveryJournal?.removeEntriesAfterExplicitDeletion(of: app)
             }
 

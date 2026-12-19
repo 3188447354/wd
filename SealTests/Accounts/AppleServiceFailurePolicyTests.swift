@@ -81,9 +81,9 @@ struct AppleServiceFailurePolicyTests {
 
         let failure = AppleAuthenticationFailure.make(stage: .signIn, error: error)
         #expect(failure.code == "SEAL-AUTH-RATE-LIMITED")
-        #expect(failure.title == "登录验证暂时受限")
-        #expect(failure.reason.contains(String(code)))
-        #expect(failure.recovery == "立即重试")
+        #expect(failure.title == "请求过于频繁")
+        #expect(failure.reason == "请稍后重试，避免连续重复提交。")
+        #expect(failure.recovery == "稍后重试")
         #expect(failure.condition == .appleRateLimited)
         #expect(failure.action == .retry)
         #expect(AppleServiceFailurePolicy.shouldRequireReverification(failure) == false)

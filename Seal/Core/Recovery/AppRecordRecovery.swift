@@ -878,7 +878,7 @@ actor AppRecordRecovery {
                 record.lastInstalledAt = Date()
             }
             do {
-                try await appStore.save(record)
+                guard try await appStore.saveRecoveredInstallation(record, bundleID: normalizedBundleID) else { continue }
                 await InstalledAppRecoveryReceipt.preserveInstalled(record, fileStore: fileStore)
                 summary.recovered += 1
                 if record.iconRelativePath != nil { summary.iconsUpdated += 1 }
@@ -1120,9 +1120,8 @@ actor AppRecordRecovery {
     }
 
     private func reconcileKnownRecords() async throws {
-        var records = try await appStore.fetchAll()
-        for index in records.indices {
-            var record = records[index]
+        for original in try await appStore.fetchAll() {
+            var record = original
             guard let signedPath = record.signedIPARelativePath else { continue }
             let exists = try await fileStore.exists(relativePath: signedPath)
             if exists == false {
@@ -1130,13 +1129,7 @@ actor AppRecordRecovery {
                 if record.state != .installed && record.isSeal == false {
                     record.state = .signed
                 }
-                try await appStore.save(record)
-                records[index] = record
-                continue
-            }
-
-            do {
-                let hash = try await fileStore.sha256(relativePath: signedPath)
+            } else if let hash = try? await fileStore.sha256(relativePath: signedPath) {
                 if let expected = record.signedIPASHA256,
                    expected.caseInsensitiveCompare(hash) != .orderedSame {
                     record.signedArtifactStatus = .damaged
@@ -1149,15 +1142,15 @@ actor AppRecordRecovery {
                         record.signedArtifactStatus = record.state == .installed ? .installed : .available
                     }
                 }
-                try await appStore.save(record)
-                records[index] = record
-            } catch {
+            } else {
                 record.signedArtifactStatus = .damaged
                 if record.state != .installed && record.isSeal == false {
                     record.state = .signed
                 }
-                try await appStore.save(record)
-                records[index] = record
+            }
+            // 校验大包时用户可能已移除应用，不能用校验前的已安装状态覆盖新记录。
+            if record != original {
+                _ = try await appStore.saveReconciled(record, ifCurrent: original)
             }
         }
     }

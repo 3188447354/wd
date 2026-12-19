@@ -2094,6 +2094,9 @@ final class SettingsViewModel: ObservableObject {
             let failure: ImportFailure
             if let known = error as? ImportFailure {
                 failure = known
+            } else if AppleServiceFailurePolicy.transportAttribution(for: error) != .notTransportFailure
+                        || AppleServiceFailurePolicy.isRateLimited(error) {
+                failure = FailureClassifier.classify(error, operation: .validateAccount, origin: .applePortal)
             } else {
                 let failedScope = scope == .all && !appIDInventoryLoadingIDs.contains(id)
                     ? ApplePortalInventoryService.FetchScope.certificates : scope
@@ -2115,9 +2118,16 @@ final class SettingsViewModel: ObservableObject {
             }
             if scope.includesCertificates {
                 certificateInventoryFailures[id] = failure
-                let health = await localCertificateHealthStatus(account: account, portalState: .unknown)
-                guard inventoryRefreshes.accepts(ticket) else { return }
-                certificateHealthStatuses[id] = health
+                // 显示上次确认的同一份证书，保留刷新失败标记，不延长缓存有效期。
+                let serial = account.selectedCertificateSerialNumber ?? account.certificateSerialNumber
+                let cached = certificateHealthStatuses[id]
+                if cached == nil || serial.map({ $0 != cached?.serialNumber }) == true
+                    || certificateInventory(for: id)?.teamID != account.teamID
+                    || !AppleServiceFailurePolicy.isTransient(failure) {
+                    let health = await localCertificateHealthStatus(account: account, portalState: .unknown)
+                    guard inventoryRefreshes.accepts(ticket) else { return }
+                    certificateHealthStatuses[id] = health
+                }
             }
             try? await logStore?.append(category: .account, level: .error, message: failure.reason, code: failure.code)
         }
@@ -2759,8 +2769,8 @@ final class SettingsViewModel: ObservableObject {
         invalidateCertificateInventoryRefresh(for: record.id)
         certificateInventoryFailures[record.id] = nil
         appIDInventoryFailures[record.id] = nil
-        certificateHealthStatuses[record.id] = nil
         await load(force: true)
+        let previousInventory = certificateInventories[record.id]
         if let saved = accounts.first(where: { $0.id == record.id }) {
             // 验证成功后共用一次会话，先展示 App ID 名额，再更新证书。
             await refreshApplePortalInventory(for: saved, force: true)
@@ -2774,9 +2784,15 @@ final class SettingsViewModel: ObservableObject {
                 ? "Apple ID 已添加（Team: \(TeamNameDisplayFormatter.string(from: team.name))）"
                 : "Apple ID 已重新绑定到现有账号记录（Team: \(TeamNameDisplayFormatter.string(from: team.name))）"
         )
-        // 账号（重新）验证成功的统一出口：签名被双重认证中断时（SEAL-AUTH-101a），
-        // AppsViewModel 正等着这条通知自动续跑那次签名；没有待续签名时无人消费，
-        // 不产生任何副作用。
+        // 凭据已保存。同步未完成时正常退出登录页，不能用旧清单或局部回包自动续跑签名。
+        guard !Task.isCancelled,
+              let current = accounts.first(where: { $0.id == record.id }),
+              current.teamID == record.teamID, current.accountIdentifier == record.accountIdentifier,
+              !needsAccountVerification(current),
+              appIDInventoryFailures[record.id] == nil, certificateInventoryFailures[record.id] == nil,
+              certificateInventories[record.id]?.confirmsRefresh(
+                after: previousInventory, accountID: record.id, teamID: record.teamID
+              ) == true else { return true }
         NotificationCenter.default.post(
             name: .sealAccountReverified,
             object: nil,

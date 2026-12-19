@@ -54,6 +54,21 @@ struct ProfileOnlyOperationLease {
     }
 }
 
+struct ProfileServiceWarmLease: Sendable {
+    let session: ProfileServiceSession
+    let started: TimeInterval
+
+    func isValid(for current: ProfileServiceSession?, expected: String, now: TimeInterval) -> Bool {
+        session == current && session.matches(expected) && now >= started && now - started < 20
+    }
+
+    static func canOverlapPortal(
+        isSeal: Bool, route: OperationNetworkRoute?, hasDeferredDevice: Bool, isBatch: Bool
+    ) -> Bool {
+        isSeal && route == .wifi && hasDeferredDevice && !isBatch
+    }
+}
+
 /// 设备注入子阶段的上报事件（只用于界面提示，不改变注入语义）。
 /// 注入器本身不写界面文案：调用方（SigningCoordinator）把事件译成人话后
 /// 经阶段回调送界面；这里只报事实。
@@ -86,9 +101,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
     private var isBusy = false
     private var taint = ProfileOnlyTaintGate()
     private var operationLease = ProfileOnlyOperationLease()
-    private var profileServiceWarmUntilUptime: TimeInterval?
-
-    private static let profileServiceWarmLeaseSeconds: TimeInterval = 20
+    private var warmLease: ProfileServiceWarmLease?
 
     /// Use the same gate as misagent writes. A timed-out native write may
     /// still own the connection, so recovery must wait for its completion.
@@ -107,7 +120,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
 
         let wasTainted = taint.consume()
         if reset || wasTainted {
-            profileServiceWarmUntilUptime = nil
+            warmLease = nil
             await channel.resetWithDiagnosticContext()
         } else {
             await channel.clearFailureCooldown()
@@ -133,32 +146,53 @@ actor ProfileOnlyProvisioningProfileInstaller {
     /// existing taint gate; no overlapping `misagent` request is issued.
     func prewarmMisagentService(
         channel: any InstallChannel,
+        expectedDeviceIdentifier: String,
+        existingWiFiOnly: Bool = false,
         operationCoordinator: OperationCoordinator? = nil,
         onTaintHealed: @Sendable () async -> Void = {}
     ) async -> ProfileServicePrewarmOutcome {
         #if targetEnvironment(simulator)
         return .ready
         #else
+        // A speculative probe must never queue behind a write or consume its recovery flag.
+        if existingWiFiOnly, isBusy || taint.isTainted { return .busy }
         while isBusy {
             guard Task.isCancelled == false else { return .busy }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         guard Task.isCancelled == false else { return .busy }
-        if let profileServiceWarmUntilUptime,
-           profileServiceWarmUntilUptime > ProcessInfo.processInfo.systemUptime {
-            return .ready
-        }
-
         isBusy = true
         defer {
             if operationLease.holdBusyUntilCompletion == false { isBusy = false }
         }
+        let passiveSession: ProfileServiceSession?
+        if existingWiFiOnly {
+            // Passive start only. Keep VPN activation and cellular handoff after Portal.
+            let signature = await DeviceTunnelLink.foregroundRouteSnapshot().signature
+            guard await SealVPNOnDemandActivator().probeTunnel(),
+                  await DeviceTunnelLink.permitsPassiveDeviceCheck(on: signature),
+                  let actual = try? await channel.checkExistingConnection(prefersCellularLoopback: false),
+                  actual.caseInsensitiveCompare(expectedDeviceIdentifier) == .orderedSame,
+                  !Task.isCancelled, let session = await channel.profileServiceSession(),
+                  !session.usedCellularRoute, session.routeSignature == signature,
+                  session.matches(expectedDeviceIdentifier) else { return .busy }
+            passiveSession = session
+        } else {
+            passiveSession = nil
+        }
+        if !taint.isTainted, let warmLease,
+           warmLease.isValid(for: await channel.profileServiceSession(), expected: expectedDeviceIdentifier,
+                             now: ProcessInfo.processInfo.systemUptime) {
+            return .ready
+        }
         if taint.consume() {
-            profileServiceWarmUntilUptime = nil
+            warmLease = nil
             await channel.resetWithDiagnosticContext()
             do {
-                _ = try await channel.start()
+                try await reconnectForWrite(channel, expectedDeviceIdentifier: expectedDeviceIdentifier, stagedCellular: false)
                 await onTaintHealed()
+            } catch let failure as ImportFailure where failure.code == "SEAL-PROFILE-369" {
+                return .failed(failure)
             } catch {
                 return .failed(Self.prewarmFailure(
                     reason: "重建设备连接后，描述文件服务仍未就绪：\(error)",
@@ -168,6 +202,11 @@ actor ProfileOnlyProvisioningProfileInstaller {
         }
 
         for attempt in 0...1 {
+            let session = await channel.profileServiceSession()
+            if let passiveSession, session != passiveSession { return .busy }
+            if let session, !session.matches(expectedDeviceIdentifier) {
+                return .failed(failure(reason: "设备连接已变化，请连接原配对设备后重试。", code: "SEAL-PROFILE-369"))
+            }
             guard Task.isCancelled == false else { return .busy }
             operationLease.beginNativeOperation()
             let outcome = await DeviceProfileInspector.prewarmMisagentService(
@@ -179,12 +218,18 @@ actor ProfileOnlyProvisioningProfileInstaller {
             switch outcome {
             case .completed(.success):
                 releaseBusyAfterNativeCompletionIfNeeded()
-                profileServiceWarmUntilUptime = ProcessInfo.processInfo.systemUptime
-                    + Self.profileServiceWarmLeaseSeconds
+                warmLease = session.map { ProfileServiceWarmLease(session: $0, started: ProcessInfo.processInfo.systemUptime) }
                 return .ready
             case .completed(.failure(let error)):
                 releaseBusyAfterNativeCompletionIfNeeded()
-                profileServiceWarmUntilUptime = nil
+                warmLease = nil
+                if existingWiFiOnly {
+                    // Discard only the session we actually probed. Normal start will reconnect.
+                    if let session, await channel.profileServiceSession() == session, !Task.isCancelled {
+                        await channel.invalidateProfileServiceWithDiagnosticContext()
+                    }
+                    return .busy
+                }
                 guard attempt == 0 else {
                     return .failed(Self.prewarmFailure(
                         reason: "重建连接后描述文件服务探测仍失败：\(error)",
@@ -194,7 +239,9 @@ actor ProfileOnlyProvisioningProfileInstaller {
                 let firstProbeError = DeviceChannelTransientPolicy.diagnostic(error)
                 await channel.invalidateProfileServiceWithDiagnosticContext()
                 do {
-                    _ = try await channel.start()
+                    try await reconnectForWrite(channel, expectedDeviceIdentifier: expectedDeviceIdentifier, stagedCellular: false)
+                } catch let failure as ImportFailure where failure.code == "SEAL-PROFILE-369" {
+                    return .failed(failure)
                 } catch {
                     return .failed(Self.prewarmFailure(
                         reason: "描述文件服务首次探测：\(firstProbeError)；重建设备连接："
@@ -205,7 +252,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
             case .nativeCallMayStillBeRunning:
                 _ = operationLease.timedOut()
                 taint.markTainted()
-                profileServiceWarmUntilUptime = nil
+                warmLease = nil
                 return .failed(Self.prewarmFailure(
                     reason: "设备端描述文件服务探测超过 \(Int(BlockingCall.deviceServiceTimeoutSeconds)) 秒，未继续并发调用；原生调用结束后会自动恢复连接。",
                     code: "SEAL-PROFILE-355t"
@@ -254,7 +301,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
         // 在这里消费 + 重置通道，注入继续，不丢一轮。
         if taint.consume() {
             await onProgress(.healingTaint)
-            profileServiceWarmUntilUptime = nil
+            warmLease = nil
             await channel.resetWithDiagnosticContext()
             try await reconnectForWrite(channel, expectedDeviceIdentifier: expectedDeviceIdentifier, stagedCellular: stagedCellular)
             await onTaintHealed()
@@ -293,6 +340,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
         // ── 批量读回核验（性能优化）：全部注入完后一次 dump + 优先检查本轮目标，
         // 逐份核验，避免每份各做一次秒级 dump（2026-10-04）。
         await onProgress(.verifyingReadback)
+        let readbackSession = await channel.profileServiceSession()
         let results = try await readBackProfiles(
             materials.map(\.binding), certificateSerialNumber: certificateSerialNumber,
             operationCoordinator: operationCoordinator
@@ -308,8 +356,9 @@ actor ProfileOnlyProvisioningProfileInstaller {
                 )
             }
         }
-        profileServiceWarmUntilUptime = ProcessInfo.processInfo.systemUptime
-            + Self.profileServiceWarmLeaseSeconds
+        if let session = readbackSession, session.matches(expectedDeviceIdentifier) {
+            warmLease = ProfileServiceWarmLease(session: session, started: ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     private static var profileReadbackUnavailable: ImportFailure {
@@ -338,7 +387,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
             if !operationLease.holdBusyUntilCompletion { isBusy = false }
         }
         if taint.consume() {
-            profileServiceWarmUntilUptime = nil
+            warmLease = nil
             await channel.resetWithDiagnosticContext()
             try await reconnectForWrite(channel, expectedDeviceIdentifier: expectedDeviceIdentifier, stagedCellular: true)
         }
@@ -431,7 +480,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
             case .nativeCallMayStillBeRunning:
                 _ = operationLease.timedOut()
                 taint.markTainted()
-                profileServiceWarmUntilUptime = nil
+                warmLease = nil
                 throw failure(
                     reason: "注入 \(material.binding.bundleIdentifier) 的描述文件超过 30 秒未返回。",
                     code: "SEAL-PROFILE-352"
@@ -448,7 +497,7 @@ actor ProfileOnlyProvisioningProfileInstaller {
                 }
                 recoveredConnection = true
                 await onProgress(.retryingConnection)
-                profileServiceWarmUntilUptime = nil
+                warmLease = nil
                 await channel.invalidateProfileServiceWithDiagnosticContext()
                 try await reconnectForWrite(channel, expectedDeviceIdentifier: expectedDeviceIdentifier, stagedCellular: stagedCellular)
             }

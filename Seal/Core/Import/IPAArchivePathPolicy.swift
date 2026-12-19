@@ -270,7 +270,7 @@ enum IPAAppGroupPreview {
     private static func readExecutable(_ entry: Entry, archive: Archive) throws -> SigningCompatibility.Snapshot {
         let fm = FileManager.default
         let file = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let required = SealStorageBudget.adding(SealStorageBudget.reserve, entry.uncompressedSize)
+        let required = SealStorageBudget.required(expanded: entry.uncompressedSize, package: 0)
         guard SealStorageBudget.permits(available: SealStorageBudget.available(at: fm.temporaryDirectory), required: required),
               fm.createFile(atPath: file.path, contents: nil) else { throw CocoaError(.fileWriteOutOfSpace) }
         defer { try? fm.removeItem(at: file) }

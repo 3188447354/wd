@@ -15,6 +15,18 @@ import Testing
 /// 因此这里锁住两道防线：①相邻请求之间留出间隔；②只对真正的 1100 退避重试。
 struct AppleRequestThrottleTests {
     @Test
+    func unrelatedSessionExpiryDoesNotTriggerAppleLogin() {
+        let error = NSError(domain: "Proxy", code: 1100, userInfo: [
+            NSLocalizedDescriptionKey: "Proxy session has expired"
+        ])
+        #expect(!ApplePortalSigningService.isSessionExpiredError(error))
+        let wrapped = NSError(domain: "AltSign", code: 1, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: "Apple.APIError", code: 1100)
+        ])
+        #expect(ApplePortalSigningService.isSessionExpiredError(wrapped))
+    }
+
+    @Test
     func throttleSpacesOutConsecutiveRequests() async {
         let throttle = AppleRequestThrottle()
         let startedAt = Date()

@@ -412,3 +412,190 @@ struct AppRecordTests {
         #expect(record.signedArtifactStatus == .missing)
     }
 }
+
+struct InstalledListRemovalTests {
+    private func installed(mapped: String = "com.example.app.copy", selfApp: Bool = false, copy: Bool = false) -> AppRecord {
+        let id = UUID()
+        return AppRecord(
+            id: id, originalBundleIdentifier: "com.example.app", mappedBundleIdentifier: mapped,
+            name: "Demo", version: "1", buildNumber: "1", size: 4,
+            state: .installed, expiryDate: .distantFuture, accountID: UUID(), lastInstalledAt: Date(),
+            ipaRelativePath: "Apps/\(id)/Original.ipa", signedIPARelativePath: "Apps/\(id)/Signed.ipa",
+            signedIPASHA256: "abcd", signedArtifactStatus: .installed,
+            isSeal: selfApp, isStandaloneSealCopy: copy, importedAt: Date()
+        )
+    }
+
+    @Test
+    func activeExpiredAndPaidRecordsAreRemovableExceptSelfAndInFlight() {
+        var app = installed()
+        #expect(app.canRemoveFromInstalledList)
+        app.expiryDate = .distantPast
+        app.accountID = nil
+        app.capabilityValidationStatus = "使用导入的描述文件"
+        #expect(app.canRemoveFromInstalledList)
+        #expect(!installed(selfApp: true).canRemoveFromInstalledList)
+        app = installed(copy: true)
+        #expect(app.canRemoveFromInstalledList)
+        app.pendingFileTransactionID = UUID()
+        #expect(!app.canRemoveFromInstalledList)
+        app.pendingFileTransactionID = nil
+        SignedArtifactSnapshot.ensureInstallSnapshot(in: &app)
+        #expect(!app.canRemoveFromInstalledList)
+        app.pendingSignedSnapshot = nil
+        app.signedArtifactStatus = .awaitingVerification
+        #expect(!app.canRemoveFromInstalledList)
+        app.signedArtifactStatus = .installed
+        for state in [AppState.preparingCertificate, .preparingProfiles, .signing, .waitingForInstallChannel, .installing, .verifying] {
+            app.state = state
+            #expect(!app.canRemoveFromInstalledList)
+        }
+    }
+
+    @Test(arguments: ["original", "signed", "both", "neither"])
+    func retainedPackageAndRecoveryAfterRemoval(files: String) async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let markers = dir.appending(path: "Support/Removed.json")
+        let fileStore = AppFileStore(documentsDirectory: dir, cacheDirectory: dir)
+        var app = installed(mapped: "com.example.app.COPY")
+        app.preferredBundleIdentifier = app.originalBundleIdentifier
+        app.extensions = [AppExtensionRecord(name: "Share", originalBundleIdentifier: "com.example.app.share",
+                                             mappedBundleIdentifier: "com.example.app.copy.share")]
+        let other = installed(mapped: app.originalBundleIdentifier)
+        let store = InMemoryAppStore(records: [app, other])
+        let original = dir.appending(path: app.ipaRelativePath)
+        let signed = dir.appending(path: try #require(app.signedIPARelativePath))
+        try FileManager.default.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if files == "original" || files == "both" { try Data([1]).write(to: original) }
+        if files == "signed" || files == "both" { try Data([2]).write(to: signed) }
+        let updated = try await fileStore.recordAfterLeavingInstalledList(app)
+        let retained = !updated.needsIPAImport || updated.hasSignedArtifact
+        let removed = try await store.removeInstalledRecord(app, retaining: retained ? updated : nil, tombstoneURL: markers)
+        #expect(removed)
+        var oldCacheCheck = app
+        oldCacheCheck.signedArtifactStatus = .missing
+        let wroteOldState = try await store.saveReconciled(oldCacheCheck, ifCurrent: app)
+        #expect(!wroteOldState)
+        let records = await store.fetchAll()
+        #expect(records.filter(\.belongsInInstalledList) == [other])
+        let pending = records.first { $0.id == app.id }
+        switch files {
+        case "original", "both":
+            #expect(pending?.belongsInUnsignedList == true)
+            #expect(pending?.ipaRelativePath == app.ipaRelativePath)
+            #expect(try Data(contentsOf: original) == Data([1]))
+        case "signed":
+            #expect(pending?.belongsInSignedList == true)
+            #expect(pending?.signedIPARelativePath == app.signedIPARelativePath)
+            #expect(try Data(contentsOf: signed) == Data([2]))
+        default:
+            #expect(pending == nil)
+        }
+        #expect(DismissedInstalledRecordTombstones.all(fileURL: markers) == ["com.example.app.copy", "com.example.app.copy.share"])
+        let restarted = InMemoryAppStore(records: records)
+        let stale = try await restarted.saveRecoveredInstallation(app, bundleID: "com.example.app.COPY", tombstoneURL: markers)
+        #expect(!stale)
+        #expect(await restarted.fetchAll() == records)
+        #expect(DismissedInstalledRecordTombstones.remove(app.installedRemovalIdentifiers, fileURL: markers))
+        let rediscovered = try await restarted.saveRecoveredInstallation(app, bundleID: "com.example.app.COPY", tombstoneURL: markers)
+        #expect(rediscovered)
+        #expect(await restarted.fetchAll().contains(app))
+    }
+
+    @Test
+    func removalSurvivesReopeningTheLocalDatabase() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = dir.appending(path: "Apps.sqlite")
+        let markers = dir.appending(path: "Removed.json")
+        let app = installed()
+        do {
+            let store = try CoreDataAppStore(storeURL: db)
+            try await store.save(app)
+            let stored = try #require(try await store.fetchAll().first)
+            var pending = stored
+            pending.markMissingOnDevice()
+            let removed = try await store.removeInstalledRecord(stored, retaining: pending, tombstoneURL: markers)
+            #expect(removed)
+        }
+        let reopened = try CoreDataAppStore(storeURL: db)
+        let stale = try await reopened.saveRecoveredInstallation(app, bundleID: "com.example.app.copy", tombstoneURL: markers)
+        #expect(!stale)
+        let records = try await reopened.fetchAll()
+        #expect(records.count == 1)
+        #expect(records.first?.id == app.id)
+        #expect(records.first?.belongsInUnsignedList == true)
+        #expect(records.first?.belongsInInstalledList == false)
+    }
+
+    @Test
+    func onlyCommittedInstallOfTheSelectedCopyIsCleared() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let journal = InstallRecoveryJournalStore(fileURL: url)
+        var copy = installed()
+        copy.preferredBundleIdentifier = copy.originalBundleIdentifier
+        let main = installed(mapped: copy.originalBundleIdentifier)
+        func entry(_ app: AppRecord, phase: InstallRecoveryJournalPhase) -> InstallRecoveryJournalEntry {
+            InstallRecoveryJournalEntry(
+                attemptID: UUID(), appRecordID: app.id, replacesInstalledRecordID: nil,
+                bundleIdentifier: app.mappedBundleIdentifier ?? app.originalBundleIdentifier,
+                relatedBundleIdentifiers: app.installedRemovalIdentifiers, expectedVersion: "2", expectedBuildNumber: "2",
+                teamIdentifier: nil, markerVersion: nil, canReconcileFromInventory: true,
+                pendingSnapshot: nil, phase: phase, expiryDate: nil, wasInstalledBeforeAttempt: true, startedAt: Date()
+            )
+        }
+        let other = entry(main, phase: .appRecordCommitted)
+        let pending = entry(copy, phase: .awaitingDeviceConfirmation)
+        try await journal.begin(other)
+        try await journal.begin(entry(copy, phase: .appRecordCommitted))
+        try await journal.begin(pending)
+        try await journal.removeEntriesAfterExplicitDeletion(of: copy)
+        let remaining = try await journal.entries()
+        #expect(Set(remaining.map(\.attemptID)) == [other.attemptID, pending.attemptID])
+        copy.mappedBundleIdentifier = "  "
+        copy.preferredBundleIdentifier = "com.example.app.another"
+        #expect(copy.installedRemovalIdentifiers == ["com.example.app.another"])
+        copy.preferredBundleIdentifier = nil
+        #expect(copy.installedRemovalIdentifiers == [copy.originalBundleIdentifier])
+    }
+
+    @Test
+    func staleConfirmationCannotRemoveAnUpdate() async throws {
+        let app = installed()
+        var newer = app
+        newer.version = "2"
+        let store = InMemoryAppStore(records: [newer])
+        let markers = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markers) }
+        let removed = try await store.removeInstalledRecord(app, retaining: nil, tombstoneURL: markers)
+        #expect(!removed)
+        #expect(await store.fetchAll() == [newer])
+        #expect(!FileManager.default.fileExists(atPath: markers.path))
+    }
+
+    @Test
+    func failedPersistenceKeepsOriginalAndExistingDismissals() async throws {
+        let app = installed()
+        let markers = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markers) }
+        let store = FailOnceAppStore()
+        _ = try await store.replaceImportedApp(app)
+        var pending = app
+        pending.markMissingOnDevice()
+        try Data("invalid".utf8).write(to: markers)
+        await #expect(throws: DecodingError.self) {
+            try await store.removeInstalledRecord(app, retaining: pending, tombstoneURL: markers)
+        }
+        #expect(await store.fetchAll() == [app])
+        try FileManager.default.removeItem(at: markers)
+        DismissedInstalledRecordTombstones.insert(["com.example.previous"], fileURL: markers)
+        await #expect(throws: AppStoreError.self) {
+            try await store.removeInstalledRecord(app, retaining: pending, tombstoneURL: markers)
+        }
+        #expect(await store.fetchAll() == [app])
+        #expect(DismissedInstalledRecordTombstones.all(fileURL: markers) == ["com.example.previous"])
+    }
+}

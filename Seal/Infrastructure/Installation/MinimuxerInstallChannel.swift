@@ -1893,6 +1893,16 @@ actor MinimuxerInstallChannel: InstallChannel {
         }
     }
 
+    func profileServiceSession() async -> ProfileServiceSession? {
+        guard let cachedDeviceIdentifier, let cachedTunnelRouteSignature, let lastSuccessfulStart,
+              hasCurrentCachedRoute, recentStartFailure == nil else { return nil }
+        return ProfileServiceSession(
+            deviceIdentifier: cachedDeviceIdentifier, routeSignature: cachedTunnelRouteSignature,
+            revision: diagnosticSessionRevision, startedAt: lastSuccessfulStart,
+            usedCellularRoute: cachedStartRoute == .cellularOffline
+        )
+    }
+
     func verifiedConnectionSnapshot() async -> VerifiedDeviceConnection? {
         if cachedDeviceIdentifier == nil, let identity = phoneIdentity,
            identity.route != .simulator, identity.route != .unavailable,

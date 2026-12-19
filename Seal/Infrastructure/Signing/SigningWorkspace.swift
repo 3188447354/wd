@@ -8,7 +8,23 @@ import MachO
 
 /// Check the volume that hosts this operation. Unreadable capacity is never a pass.
 enum SealStorageBudget {
-    static let reserve: UInt64 = 2 * 1024 * 1024 * 1024
+    private static let minimumReserve: UInt64 = 1_073_741_824
+    private static let maximumReserve: UInt64 = 2_147_483_648
+
+    struct Capacity {
+        let immediate: UInt64?
+        let important: UInt64?
+
+        // iOS 估算的可用量已经包含可立即使用的空间，两个读数不能相加。
+        var available: UInt64? { important ?? immediate }
+
+        func snapshot(required: UInt64) -> String {
+            func mib(_ bytes: UInt64?) -> String {
+                bytes.map { "\($0 / 1_048_576) MiB" } ?? "未知"
+            }
+            return "即时空闲 \(mib(immediate))，重要操作可用 \(mib(important))，含预留需 \(mib(required))"
+        }
+    }
 
     static func adding(_ a: UInt64, _ b: UInt64) -> UInt64 {
         let sum = a.addingReportingOverflow(b)
@@ -16,13 +32,25 @@ enum SealStorageBudget {
     }
 
     static func required(expanded: UInt64, package: UInt64) -> UInt64 {
-        adding(reserve, adding(expanded, package))
+        let work = adding(expanded, package)
+        let reserve = min(maximumReserve, max(minimumReserve, work))
+        return adding(reserve, work)
+    }
+
+    static func capacity(at url: URL) -> Capacity {
+        // 避免复用解压前由 NSURL 缓存的卷属性。
+        let volume = URL(fileURLWithPath: url.path)
+        let values = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: volume.path)
+        let free = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+        return Capacity(
+            immediate: free.flatMap { UInt64(exactly: $0) },
+            important: values?.volumeAvailableCapacityForImportantUsage.flatMap { UInt64(exactly: $0) }
+        )
     }
 
     static func available(at url: URL) -> UInt64? {
-        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path),
-              let bytes = (attrs[.systemFreeSize] as? NSNumber)?.int64Value, bytes >= 0 else { return nil }
-        return UInt64(bytes)
+        capacity(at: url).available
     }
 
     static func permits(available: UInt64?, required: UInt64) -> Bool {
@@ -30,22 +58,33 @@ enum SealStorageBudget {
         return available >= required
     }
 
-    static func snapshot(available: UInt64?, required: UInt64) -> String {
-        let free = available.map { "\($0 / 1_048_576) MiB" } ?? "读取失败"
-        return "可用储存空间 \(free)，含系统预留需 \(required / 1_048_576) MiB"
+    private static func shortfall(_ bytes: UInt64) -> String {
+        if bytes >= 1_000_000_000 {
+            let tenths = (bytes - 1) / 100_000_000 + 1
+            return "\(tenths / 10).\(tenths % 10) GB"
+        }
+        return "\((bytes - 1) / 1_000_000 + 1) MB"
     }
 
     static func check(available: UInt64?, required: UInt64, code: String) throws {
         guard !permits(available: available, required: required) else { return }
         let install = code.hasPrefix("SEAL-INSTALL")
-        let unknown = available == nil
+        let unknown = available == nil || required == .max
+        let reason: String
+        if required == .max {
+            reason = "无法计算安装包大小，请检查 IPA 文件。"
+        } else if let available, required > available {
+            reason = "请再腾出约 \(shortfall(required - available)) 储存空间后重试。"
+        } else {
+            reason = "无法读取可用储存空间，请稍后重试。"
+        }
         throw ImportFailure(
             title: unknown ? "请检查储存空间" : "储存空间不足",
-            reason: unknown ? "请在设置中确认剩余储存空间后重试。" : "请留出至少 \((required - 1) / 1_073_741_824 + 1) GB 可用空间后重试。",
-            recovery: "设置 → 通用 → iPhone 储存空间",
+            reason: reason,
+            recovery: unknown ? "重试" : "设置 → 通用 → 储存空间",
             code: code,
             condition: unknown ? .unexpected : .deviceStorageFull,
-            action: .freeDeviceStorage,
+            action: unknown ? .retry : .freeDeviceStorage,
             retryDisposition: .manual,
             operation: install ? .install : .sign,
             origin: .fileStore
@@ -285,8 +324,9 @@ struct SigningWorkspace: Sendable {
         let ipaBytes = ((try? fileManager.attributesOfItem(atPath: ipaURL.path))?[.size] as? NSNumber)
             .map { UInt64(max(0, $0.int64Value)) } ?? 0
         let required = Self.requiredTemporarySpace(expandedBytes: expandedBytes, ipaBytes: ipaBytes)
-        let free = SealStorageBudget.available(at: workspaceRoot)
-        onProgress?("解压前：" + SealStorageBudget.snapshot(available: free, required: required))
+        let capacity = SealStorageBudget.capacity(at: workspaceRoot)
+        let free = capacity.available
+        onProgress?("解压前：" + capacity.snapshot(required: required))
         try SealStorageBudget.check(available: free, required: required, code: "SEAL-SIGN-406")
         // ⚠️ **解压单独计时**（2026-09-18 真机，构建 133）：抖音的 `prepare` 整体 **118 秒**，
         // 而它内部有**四次全树遍历**（解压 / 结构改写 / 瘦身 arm64e / 归一化）
@@ -321,8 +361,9 @@ struct SigningWorkspace: Sendable {
                 )
             try Task.checkCancellation()
             let outputBudget = SealStorageBudget.required(expanded: 0, package: purpose == .signing ? ipaBytes : 0)
-            let remaining = SealStorageBudget.available(at: workspaceRoot)
-            onProgress?("解压后：" + SealStorageBudget.snapshot(available: remaining, required: outputBudget))
+            let afterExtraction = SealStorageBudget.capacity(at: workspaceRoot)
+            let remaining = afterExtraction.available
+            onProgress?("解压后：" + afterExtraction.snapshot(required: outputBudget))
             try SealStorageBudget.check(available: remaining, required: outputBudget, code: "SEAL-SIGN-406")
             let unzipSeconds = Date().timeIntervalSince(unzipStartedAt)
 

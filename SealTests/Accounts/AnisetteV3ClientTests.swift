@@ -5,6 +5,84 @@ import Testing
 
 struct AnisetteV3ClientTests {
     @Test
+    func cooldownPreservesFallbacksAndExpiresWithoutChangingManualSelection() async {
+        let health = AnisetteServerHealth()
+        let servers = AnisetteServerCatalog.official
+        let primary = servers[0]
+        let working = servers[2]
+        let start = ContinuousClock.now
+        await health.recordFailure(primary.url, now: start)
+        let ordered = await health.ordered(servers, preferred: primary, lastWorkingID: working.id, now: start)
+        #expect(ordered == [working, servers[1], servers[3], primary])
+        #expect(await health.ordered([primary], preferred: working, lastWorkingID: working.id, now: start) == [primary])
+        for server in servers { await health.recordFailure(server.url, now: start) }
+        #expect(await health.ordered(servers, preferred: nil, lastWorkingID: nil, now: start) == servers)
+        await health.recordSuccess(working.url)
+        let recovered = await health.ordered(servers, preferred: primary, lastWorkingID: nil, now: start)
+        #expect(recovered.first == working)
+        let expired = await health.ordered(servers, preferred: primary, lastWorkingID: working.id, now: start.advanced(by: .seconds(60)))
+        #expect(expired == [primary, working, servers[1], servers[3]])
+    }
+
+    @Test
+    func automaticSelectionUsesLastSuccessAcrossLoginAndPortalRequests() async throws {
+        let store = TestAnisetteProvisioningStore()
+        let preferences = BackgroundAnisetteTestServerStore()
+        let identity = try AnisetteV3Identity(bytes: Data((0..<16).map(UInt8.init)))
+        let state = try #require(AnisetteProvisioningState(
+            identifier: identity.encodedIdentifier, adiPB: "existing", clientInfo: BackgroundAnisetteURLProtocol.clientInfo
+        ))
+        try await store.saveIdentifier(identity.encodedIdentifier)
+        try await store.save(state)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BackgroundAnisetteURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let servers = ["compatible", "preferred"].map {
+            AnisetteServer(id: $0, url: URL(string: "https://\($0).example")!, displayName: $0)
+        }
+        let client = AnisetteV3Client(
+            servers: servers, session: session, store: store, identityStore: store, serverStore: preferences
+        )
+        await preferences.saveLastWorkingServerID("preferred")
+        let login = try await client.fetchForAuthentication()
+        let portal = try await client.fetch()
+        #expect(login.machineID == "preferred.example")
+        #expect(portal.machineID == "preferred.example")
+        #expect(login.oneTimePassword != portal.oneTimePassword)
+        #expect(await client.selectedServerID() == nil)
+        #expect(try await store.load() == state)
+    }
+
+    @Test
+    func cancellationDoesNotFallThroughToAnotherServer() async throws {
+        let store = TestAnisetteProvisioningStore()
+        let preferences = BackgroundAnisetteTestServerStore()
+        let identity = try AnisetteV3Identity(bytes: Data((0..<16).map(UInt8.init)))
+        let state = try #require(AnisetteProvisioningState(
+            identifier: identity.encodedIdentifier, adiPB: "existing", clientInfo: BackgroundAnisetteURLProtocol.clientInfo
+        ))
+        try await store.saveIdentifier(identity.encodedIdentifier)
+        try await store.save(state)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BackgroundAnisetteURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let servers = ["cancelled", "compatible"].map {
+            AnisetteServer(id: $0, url: URL(string: "https://\($0).example")!, displayName: $0)
+        }
+        let client = AnisetteV3Client(
+            servers: servers, session: session, store: store, identityStore: store, serverStore: preferences
+        )
+        await #expect(throws: CancellationError.self) {
+            _ = try await client.fetchForCompatibilityRetry(expectedDeviceID: identity.deviceIdentifier)
+        }
+        await #expect(throws: CancellationError.self) { _ = try await client.resync(sim: "fixture") }
+        #expect(await preferences.lastWorkingServerID() == nil)
+        #expect(try await store.load() == state)
+    }
+
+    @Test
     func serverSelectionPersistsAndAutomaticClearsOnlyThePreference() async throws {
         let store = TestAnisetteProvisioningStore()
         let preferences = BackgroundAnisetteTestServerStore()
@@ -548,6 +626,10 @@ private final class BackgroundAnisetteURLProtocol: URLProtocol, @unchecked Senda
     override func startLoading() {
         guard let url = request.url, let host = url.host else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        if host == "cancelled.example" {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
             return
         }
         let temporarilyUnavailable = host.hasPrefix("retry-")

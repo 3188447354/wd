@@ -26,6 +26,19 @@ struct ApplePortalInventoryFreshnessTests {
     }
 
     @Test
+    func automaticResumeRequiresBothNewResponsesForTheSameAccountAndTeam() {
+        let old = inventory(age: 30).mergingUnrequestedData(from: nil, scope: .all)
+        let partial = inventory().mergingUnrequestedData(from: old, scope: .appIDs)
+        let current = inventory().mergingUnrequestedData(from: partial, scope: .certificates)
+        #expect(!old.confirmsRefresh(after: old, accountID: id, teamID: "A"))
+        #expect(!partial.confirmsRefresh(after: old, accountID: id, teamID: "A"))
+        #expect(!current.confirmsRefresh(after: old, accountID: id, teamID: "B"))
+        #expect(!current.confirmsRefresh(after: old, accountID: UUID(), teamID: "A"))
+        #expect(current.confirmsRefresh(after: old, accountID: id, teamID: "A"))
+        #expect(current.confirmsRefresh(after: nil, accountID: id, teamID: "A"))
+    }
+
+    @Test
     func appIDReadsDoNotExtendCertificateLifetime() {
         let old = inventory(age: 300).mergingUnrequestedData(from: nil, scope: .certificates)
         #expect(!old.hasAppIDInventory)

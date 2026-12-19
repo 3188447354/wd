@@ -749,10 +749,14 @@ final class AppleAccountClient {
     nonisolated static func failure(from error: Error) -> ImportFailure {
         if let anisetteError = error as? AnisetteV3Error {
             switch anisetteError {
-            case .invalidIdentifier, .invalidServerResponse:
+            case .invalidServerResponse:
+                return AppleServiceFailurePolicy.anisetteServersUnreachableFailure(
+                    underlying: error, operation: .authenticateAccount
+                )
+            case .invalidIdentifier:
                 return ImportFailure(
                     title: "无法获取设备环境",
-                    reason: "设备标识无效或登录服务器响应异常。",
+                    reason: "本机保存的登录标识无效。",
                     recovery: "重试",
                     code: "SEAL-ANI-110",
                     condition: .authenticationEnvironmentRejected,

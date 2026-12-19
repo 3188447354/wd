@@ -80,6 +80,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
     /// 只保存稳定的设备 identifier；保留旧值以维持设备身份连续性。
     private let identityStore: any AnisetteProvisioningStore
     private let serverStore: any AnisetteServerStore
+    private let serverHealth = AnisetteServerHealth()
     /// 全量操作日志：每个决策点（选服务器、取身份、ADI 命中/作废、provisioning
     /// 成败、get_headers 结果）都写一条，真机排障时能完整还原一次添加账号做了什么。
     private let logStore: SealLogStore?
@@ -159,16 +160,20 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         }
         var lastError: Error?
         let deadline = Date().addingTimeInterval(Self.remoteFallbackBudgetSeconds)
-        for server in await candidateServers(readOnly: true) {
+        let candidates = await candidateServers(readOnly: true)
+        for server in candidates {
             try Task.checkCancellation()
             if Date() > deadline { break }
             do {
-                let clientInfo = try await fetchClientInfo(from: server.url)
+                let timeout = Self.probeTimeout(server, among: candidates)
+                let clientInfo = try await fetchClientInfo(from: server.url, timeout: timeout)
                 guard state.matches(clientInfo: clientInfo.clientInfo) else { continue }
-                return try await fetchHeaders(from: server.url, state: state, clientInfo: clientInfo, identity: identity)
+                return try await fetchHeaders(from: server.url, state: state, clientInfo: clientInfo, identity: identity, timeout: timeout)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
+                if (error as? URLError)?.code == .cancelled { throw CancellationError() }
                 lastError = error
             }
         }
@@ -189,21 +194,26 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
             throw AnisetteV3Error.staleProvisioning
         }
         var lastError: Error?
-        for server in await candidateServers() {
+        let candidates = await candidateServers()
+        for server in candidates {
             try Task.checkCancellation()
             do {
-                let clientInfo = try await fetchClientInfo(from: server.url)
+                let timeout = Self.probeTimeout(server, among: candidates)
+                let clientInfo = try await fetchClientInfo(from: server.url, timeout: timeout)
                 guard state.matches(clientInfo: clientInfo.clientInfo) else {
                     await trace("resync：服务器=\(server.displayName) 身份不匹配")
                     throw AnisetteV3Error.staleProvisioning
                 }
-                let data = try await fetchHeaders(from: server.url, state: state, clientInfo: clientInfo, identity: identity, sim: sim)
+                let data = try await fetchHeaders(from: server.url, state: state, clientInfo: clientInfo, identity: identity, sim: sim, timeout: timeout)
+                try Task.checkCancellation()
+                await rememberSuccess(server)
                 await trace("resync 成功，服务器=\(server.displayName)")
                 return data
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
+                if (error as? URLError)?.code == .cancelled { throw CancellationError() }
                 await trace("resync 服务器=\(server.displayName) 失败：\(Self.describe(error))", level: .warning)
                 lastError = error
             }
@@ -237,32 +247,18 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         round: BackgroundRenewalAnisette? = nil
     ) async throws -> ALTAnisetteData {
         // 后台只在拿到本轮执行权后读取，避免排队的请求重复注册。
-        let configured = await candidateServers()
+        let preferred = await round?.preferredServer
+        let candidates = await candidateServers(preferred: preferred?.server)
         let deadline = ContinuousClock.now.advanced(by: .seconds(Self.remoteFallbackBudgetSeconds))
         guard let state = try await remoteStore.load(),
               state.identifier == identity.encodedIdentifier,
               state.clientInfo != nil else {
             await trace("无匹配的 ADI，执行 provisioning")
-            let data = try await fetchWithNewProvisioning(identity: identity, servers: configured, deadline: deadline)
+            let data = try await fetchWithNewProvisioning(identity: identity, servers: candidates, deadline: deadline)
             await round?.finish()
             return data
         }
 
-        let preferred = await round?.preferredServer
-        let lastWorkingID = round == nil || configured.count < 2 ? nil : await serverStore.lastWorkingServerID()
-        let candidates: [AnisetteServer]
-        if let preferred, configured.contains(preferred.server) {
-            // 本轮已经验证成功的服务器继续优先，避免同一批应用重复探测。
-            candidates = [preferred.server] + configured.filter { $0.id != preferred.server.id }
-        } else if let primary = configured.first,
-                  let lastWorking = configured.first(where: { $0.id == lastWorkingID }),
-                  lastWorking.id != primary.id {
-            // 自动模式下，上次成功的服务排在默认首选之后。
-            candidates = [primary, lastWorking]
-                + configured.filter { $0.id != primary.id && $0.id != lastWorking.id }
-        } else {
-            candidates = configured
-        }
         // 复用和重新注册都限定在本次选择范围内，不能从缓存引入其他服务。
         let searchDeadline = round == nil
             ? deadline
@@ -282,7 +278,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
                    state.matches(clientInfo: preferred.info.clientInfo) {
                     info = preferred.info
                 } else {
-                    let timeout = round == nil ? nil : min(remaining, Self.backgroundRequestTimeout)
+                    let timeout = round == nil ? Self.probeTimeout(server, among: candidates) : min(remaining, Self.backgroundRequestTimeout)
                     info = try await fetchClientInfo(from: server.url, timeout: timeout)
                 }
                 identities[server.id] = info
@@ -295,9 +291,10 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
                 guard headerBudget > .zero else { break }
                 let data = try await fetchHeaders(
                     from: server.url, state: state, clientInfo: info,
-                    identity: identity, timeout: round == nil ? nil : min(headerBudget, Self.backgroundRequestTimeout)
+                    identity: identity, timeout: round == nil ? Self.probeTimeout(server, among: candidates) : min(headerBudget, Self.backgroundRequestTimeout)
                 )
-                await serverStore.saveLastWorkingServerID(server.id)
+                try Task.checkCancellation()
+                await rememberSuccess(server)
                 await trace("复用 ADI 成功，服务器=\(server.displayName)")
                 await round?.finish(preferred: (server, info))
                 return data
@@ -320,7 +317,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         if staleProvisioning || (!identities.isEmpty && !matchedStoredIdentity) {
             await trace("ADI 明确失效或可用服务均不匹配，尝试重新 provisioning", level: .warning)
             let data = try await fetchWithNewProvisioning(
-                identity: identity, servers: configured, deadline: deadline, knownIdentities: identities
+                identity: identity, servers: candidates, deadline: deadline, knownIdentities: identities
             )
             await round?.finish()
             return data
@@ -348,7 +345,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
                 if let known = knownIdentities[server.id] {
                     info = known
                 } else {
-                    info = try await fetchClientInfo(from: server.url)
+                    info = try await fetchClientInfo(from: server.url, timeout: Self.probeTimeout(server, among: servers))
                 }
                 await trace("开始 provisioning，服务器=\(server.displayName)")
                 let state = try await provision(on: server.url, clientInfo: info, identity: identity)
@@ -356,7 +353,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
                 // 新服务能返回有效请求头后才替换原缓存，失败或取消时仍可回到旧服务。
                 try Task.checkCancellation()
                 try await remoteStore.save(state)
-                await serverStore.saveLastWorkingServerID(server.id)
+                await rememberSuccess(server)
                 await trace("新 ADI 取请求头成功，服务器=\(server.displayName)")
                 return data
             } catch is CancellationError {
@@ -441,7 +438,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, response) = try await requestData(request, timeout: timeout)
+            let (data, response) = try await requestData(request, server: server, timeout: timeout)
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
                 await trace("client_info 非 2xx：\(server.host ?? "?") status=\((response as? HTTPURLResponse)?.statusCode ?? -1)", level: .warning)
@@ -475,7 +472,27 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         }
     }
 
-    private func requestData(_ request: URLRequest, timeout: Duration?) async throws -> (Data, URLResponse) {
+    /// 只观察 V3 节点的 HTTP 请求。Apple、钥匙串、身份不匹配和本机离线都不计入节点故障。
+    private func requestData(_ request: URLRequest, server: URL, timeout: Duration?) async throws -> (Data, URLResponse) {
+        do {
+            let result = try await performRequest(request, timeout: timeout)
+            try Task.checkCancellation()
+            if let status = (result.1 as? HTTPURLResponse)?.statusCode, (500...599).contains(status) {
+                await serverHealth.recordFailure(server)
+            }
+            return result
+        } catch let error as URLError {
+            try Task.checkCancellation()
+            switch error.code {
+            case .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .networkConnectionLost:
+                await serverHealth.recordFailure(server)
+            default: break
+            }
+            throw error
+        }
+    }
+
+    private func performRequest(_ request: URLRequest, timeout: Duration?) async throws -> (Data, URLResponse) {
         guard let timeout else { return try await session.data(for: request, delegate: ServerRedirectPolicy.shared) }
         let components = timeout.components
         let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
@@ -716,7 +733,7 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await requestData(request, timeout: timeout)
+        let (data, response) = try await requestData(request, server: server, timeout: timeout)
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode) else {
             await trace("get_headers 非 2xx：\(server.host ?? "?") status=\((response as? HTTPURLResponse)?.statusCode ?? -1)，body 长度=\(data.count)", level: .warning)
@@ -884,10 +901,22 @@ struct AnisetteV3Client: AnisetteEnvironmentManaging {
         return iso8601UTCFormatter.string(from: Date())
     }
 
-    private func candidateServers(readOnly: Bool = false) async -> [AnisetteServer] {
+    private static func probeTimeout(_ server: AnisetteServer, among candidates: [AnisetteServer]) -> Duration? {
+        // 仅自动模式且还有其他候选时加快切换。手选和最后一个节点沿用原请求时限。
+        server == candidates.last ? nil : .seconds(6)
+    }
+
+    private func rememberSuccess(_ server: AnisetteServer) async {
+        await serverHealth.recordSuccess(server.url)
+        await serverStore.saveLastWorkingServerID(server.id)
+    }
+
+    private func candidateServers(readOnly: Bool = false, preferred: AnisetteServer? = nil) async -> [AnisetteServer] {
         let selectedID = await serverStore.selectedServerID(readOnly: readOnly)
-        return AnisetteServerCatalog.candidates(selectedID: selectedID, among: servers)
+        let configured = AnisetteServerCatalog.candidates(selectedID: selectedID, among: servers)
             .filter { $0.url.scheme == "https" }
+        guard selectedID == nil, configured.count > 1 else { return configured }
+        return await serverHealth.ordered(configured, preferred: preferred, lastWorkingID: serverStore.lastWorkingServerID())
     }
 }
 

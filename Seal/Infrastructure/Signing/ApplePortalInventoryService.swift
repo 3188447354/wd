@@ -17,6 +17,14 @@ struct ApplePortalInventory: Codable, Equatable, Sendable {
         appIDsFetchedAt != nil || appIDQuota != nil || !appIDs.isEmpty
     }
 
+    /// 重新登录前的缓存可以显示，但不能作为本次签名自动续跑的依据。
+    func confirmsRefresh(after previous: Self?, accountID: UUID, teamID: String) -> Bool {
+        guard self.accountID == accountID, self.teamID == teamID,
+              let appIDsFetchedAt, let certificatesFetchedAt else { return false }
+        return appIDsFetchedAt != previous?.appIDsFetchedAt
+            && certificatesFetchedAt != previous?.certificatesFetchedAt
+    }
+
     func hasRecentCertificates(at now: Date) -> Bool {
         guard let certificatesFetchedAt else { return false }
         return (0..<300).contains(now.timeIntervalSince(certificatesFetchedAt))

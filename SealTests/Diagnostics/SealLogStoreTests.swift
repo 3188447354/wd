@@ -55,8 +55,8 @@ struct SealLogStoreTests {
         let restored = SealLogStore(fileURL: log, documentsDirectory: documents)
         #expect(try await restored.entries().isEmpty)
         let history = try SealBuildHistory.read(for: log)
-        #expect(history.map(\.label) == [first, second, first])
-        #expect(history.map(\.timestamp) == [start, update, rollback])
+        #expect(history.map(\.label) == [second, first])
+        #expect(history.map(\.timestamp) == [update, rollback])
         #expect(try String(contentsOf: mirror, encoding: .utf8).contains(second + " → " + first))
     }
 
@@ -161,10 +161,29 @@ struct SealLogStoreTests {
         for i in 0..<6 { try await store.append(category: .system, message: "step-\(i)") }
         await store.flush()
         let output = try await store.exportText()
-        #expect(try SealBuildHistory.read(for: url).count == 3)
-        #expect(output.contains("1.1.1.57 → 1.1.1.58"))
+        #expect(try SealBuildHistory.read(for: url).map(\.label) == ["1.1.1.58", "1.1.2"])
+        #expect(!output.contains("1.1.1.57"))
         #expect(output.contains("1.1.1.58 → 1.1.2"))
         #expect(!output.contains("step-0"))
+    }
+
+    @Test
+    func legacyBuildHistoryIsTrimmedWithoutRotatingCurrentLog() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = root.appending(path: "Logs.json")
+        let history = SealBuildHistory.url(for: log)
+        let old = ["1.1", "1.3", "1.2"].map { SealBuildHistory(timestamp: .now, label: $0, previousLabel: "1.0") }
+        try JSONEncoder().encode(old).write(to: history)
+        try Data("current".utf8).write(to: log)
+        #expect(SealBuildHistory.summary(for: log)?.contains("  1.1") == false)
+        try SealBuildHistory.record(for: log, label: "1.2")
+        let saved = try JSONDecoder().decode([SealBuildHistory].self, from: Data(contentsOf: history))
+        #expect(saved.map(\.label) == ["1.3", "1.2"])
+        #expect(saved.allSatisfy { $0.previousLabel == nil })
+        #expect(try String(contentsOf: log, encoding: .utf8) == "current")
+        #expect(SealBuildHistory.summary(for: log)?.contains("1.3 → 1.2") == true)
     }
 
     @Test

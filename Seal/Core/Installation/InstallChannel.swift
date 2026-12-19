@@ -14,6 +14,19 @@ struct VerifiedDeviceConnection: Equatable, Sendable {
     let needsRecheck: Bool
 }
 
+/// A verified installation session. A pairing record alone cannot identify a live service.
+struct ProfileServiceSession: Equatable, Sendable {
+    let deviceIdentifier: String
+    let routeSignature: String
+    let revision: UInt64
+    let startedAt: Date
+    let usedCellularRoute: Bool
+
+    func matches(_ expected: String) -> Bool {
+        !expected.isEmpty && deviceIdentifier.caseInsensitiveCompare(expected) == .orderedSame
+    }
+}
+
 enum DeviceConnectionLogContext {
     @TaskLocal static var id: String?
     @TaskLocal static var resetSource: String?
@@ -38,6 +51,7 @@ protocol InstallChannel: Actor {
     func requireReadyForSigning() async throws
     func verifiedDeviceIdentifier() async -> String?
     func verifiedConnectionSnapshot() async -> VerifiedDeviceConnection?
+    func profileServiceSession() async -> ProfileServiceSession?
     /// Native submission time only while an ordinary cellular install is awaiting its reply.
     func pendingCellularSubmission(for bundleID: String) async -> PendingCellularSubmission?
     func storedDeviceIdentifier() async -> String?
@@ -130,6 +144,7 @@ extension InstallChannel {
     func startForStagedCellularRenewal() async throws -> String { try await startForCellularRenewal() }
     func verifiedDeviceIdentifier() async -> String? { nil }
     func verifiedConnectionSnapshot() async -> VerifiedDeviceConnection? { nil }
+    func profileServiceSession() async -> ProfileServiceSession? { nil }
     func pendingCellularSubmission(for bundleID: String) async -> PendingCellularSubmission? { nil }
     func storedDeviceIdentifier() async -> String? { nil }
     func reset() async {}

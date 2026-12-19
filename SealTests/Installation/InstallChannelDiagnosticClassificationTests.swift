@@ -270,12 +270,42 @@ struct InstallChannelDiagnosticClassificationTests {
     @Test
     func storageBudgetFailsClosed() {
         let required = SealStorageBudget.required(expanded: 4096, package: 1024)
-        #expect(required == 2_147_483_648 + 5120)
+        #expect(required == 1_073_741_824 + 5120)
         #expect(!SealStorageBudget.permits(available: nil, required: required))
         #expect(!SealStorageBudget.permits(available: 0, required: required))
         #expect(!SealStorageBudget.permits(available: required - 1, required: required))
         #expect(SealStorageBudget.permits(available: required, required: required))
         #expect(!SealStorageBudget.permits(available: .max, required: SealStorageBudget.required(expanded: .max, package: 1)))
+    }
+
+    @Test
+    func importantCapacityIsPreferredButNeverAddedToImmediateFreeSpace() {
+        let mib: UInt64 = 1_048_576
+        let phone = SealStorageBudget.Capacity(immediate: 2046 * mib, important: 7_000_000_000)
+        #expect(phone.available == 7_000_000_000)
+        #expect(phone.snapshot(required: 1120 * mib).contains("2046 MiB"))
+        #expect(SealStorageBudget.Capacity(immediate: 10, important: nil).available == 10)
+        #expect(SealStorageBudget.Capacity(immediate: 10, important: 0).available == 0)
+        #expect(SealStorageBudget.Capacity(immediate: nil, important: nil).available == nil)
+    }
+
+    @Test
+    func storageBudgetScalesWithActualWorkAndReportsOnlyTheShortfall() throws {
+        let mib: UInt64 = 1_048_576
+        let required = SealStorageBudget.required(expanded: 64 * mib, package: 32 * mib)
+        #expect(required == 1120 * mib)
+        try SealStorageBudget.check(available: 2046 * mib, required: required, code: "SEAL-INSTALL-702s")
+        #expect(SealStorageBudget.required(expanded: 1200 * mib, package: 200 * mib) == 2800 * mib)
+        #expect(SealStorageBudget.required(expanded: 2048 * mib, package: 256 * mib) == 4352 * mib)
+        #expect(SealStorageBudget.required(expanded: UInt64.max - 1, package: 0) == .max)
+        do {
+            try SealStorageBudget.check(available: required - 1_500_000, required: required, code: "SEAL-INSTALL-702s")
+            Issue.record("不足时应停止安装")
+        } catch let failure as ImportFailure {
+            #expect(failure.reason.contains("2 MB"))
+            #expect(failure.operation == .install)
+            #expect(failure.condition == .deviceStorageFull)
+        }
     }
 
     // MARK: - 错误码 → 主处置动作（显式集合，不许用数字区间）

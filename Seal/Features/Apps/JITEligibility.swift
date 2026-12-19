@@ -31,7 +31,9 @@ enum JITEligibility {
         let build: String
         let installedAt: Date?
         let signedAt: Date?
-        let profileID: String?
+        // A profile-only renewal does not replace the executable. Keep the profile
+        // as a discriminator only for legacy records without an installation date.
+        let legacyProfileID: String?
         let team: String?
         let certificate: String?
 
@@ -43,7 +45,7 @@ enum JITEligibility {
             build = app.buildNumber
             installedAt = app.lastInstalledAt
             signedAt = app.lastSignedAt
-            profileID = app.provisioningProfileUUID
+            legacyProfileID = installedAt == nil ? app.provisioningProfileUUID : nil
             team = app.signingTeamID
             certificate = app.certificateSerialNumber
         }
@@ -61,6 +63,18 @@ enum JITEligibility {
         }
     }
 
+    enum LocalObservation: Equatable, Sendable {
+        case unavailable, placeholder, mismatch, incomplete, permission(Bool)
+
+        static func status(installed: Bool?, placeholder: Bool?, matches: Bool) -> Self? {
+            if placeholder == true { return .placeholder }
+            // A single proxy can be empty while the application is still installed.
+            // The installed list checks independent sources before removing a record.
+            if installed == false { return .unavailable }
+            return matches ? nil : .mismatch
+        }
+    }
+
     // Keep paired and local observations separate. A partial read cannot erase a
     // decision, and a newer local read can correct an earlier local denial.
     struct Evidence: Equatable, Sendable {
@@ -68,17 +82,23 @@ enum JITEligibility {
         var paired: Bool?
         var local: Bool?
         var artifact: Bool?
+        var localStatus: LocalObservation = .unavailable
 
         var permission: Bool? {
-            if identityMismatch || paired == false || local == false { return false }
+            if identityMismatch || localStatus == .mismatch || localStatus == .placeholder ||
+                paired == false || local == false { return false }
             return paired ?? local ?? artifact
         }
 
-        mutating func observeLocal(_ value: Bool?) {
-            if let value { local = value }
+        mutating func observeLocal(_ observation: LocalObservation) {
+            guard observation != .unavailable else { return }
+            localStatus = observation
+            if case .permission(let value) = observation { local = value }
         }
 
-        mutating func observeInventory(matches: Bool, permission: Bool?) {
+        mutating func observeInventory(matches: Bool?, permission: Bool?) {
+            // A successful enumeration can omit one row during an install or refresh.
+            guard let matches else { return }
             guard matches else {
                 self = Evidence(identityMismatch: true)
                 return

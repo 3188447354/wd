@@ -120,7 +120,12 @@ struct InstalledAppActionSheet: View {
         }
         .task(id: JITEligibility.Install(app)) {
             selectedScript = JITScriptLibrary.assignment(for: jitBundleIdentifier)
-            await viewModel.refreshLocalJITPermission(for: app, fromDrawer: true)
+            await viewModel.refreshLocalJITPermission(for: app)
+            guard !Task.isCancelled else { return }
+            await viewModel.logJITDrawer(for: app)
+        }
+        .onChange(of: canEnableJIT) { _, _ in
+            Task { await viewModel.logJITDrawer(for: app) }
         }
         .sheet(isPresented: $showJITScripts) {
             JITScriptManager(appName: app.displayName, bundleID: jitBundleIdentifier, selection: $selectedScript)
@@ -181,6 +186,9 @@ struct InstalledAppActionSheet: View {
             Spacer(minLength: 0)
             if canEnableJIT {
                 jitBoltButton
+                    .fixedSize()
+                    .layoutPriority(1)
+                    .accessibilityIdentifier("installed-app-jit")
             }
         }
     }

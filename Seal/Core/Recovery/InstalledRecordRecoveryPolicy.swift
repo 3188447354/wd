@@ -104,11 +104,7 @@ struct InstalledRecordRecoverySummary: Equatable, Sendable {
 ///
 /// `defaultFileURL()` 复刻 `AppContainer` 解析 `sealDirectory` 的方式
 /// （`applicationSupport + AppConfiguration.Paths.applicationSupportSubdirectory`）。
-/// 这是**唯一**一处推导，两个调用点（`AppRecordRecovery` 读、`AppsViewModel.delete` 写）
-/// 都走它，所以不存在「读的是一份、写的是另一份」这种漂移。
-///
-/// 读写都**最佳努力**，且读失败按空集：宁可按「没删过」处理（只是多一条记录），
-/// 也不能按「全删过」处理 —— 那会让扫回静默失效，用户永远等不到他的应用回来。
+/// 扫描时读失败按空集。手动移除则必须确保标记落盘后才能修改记录。
 enum DismissedInstalledRecordTombstones {
     static func defaultFileURL() -> URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -130,18 +126,26 @@ enum DismissedInstalledRecordTombstones {
 
     @discardableResult
     static func insert(_ bundleIdentifiers: [String], fileURL: URL? = nil) -> Set<String> {
-        var current = all(fileURL: fileURL)
-        let added = bundleIdentifiers
-            .map(InstalledRecordRecoveryPolicy.normalizedBundleIdentifier)
-            .filter { $0.isEmpty == false }
-        guard added.isEmpty == false else { return current }
-        current.formUnion(added)
-        guard let url = fileURL ?? defaultFileURL(),
-              let data = try? JSONEncoder().encode(current.sorted()) else {
-            return current
+        _ = try? persistRemoval(bundleIdentifiers, fileURL: fileURL)
+        return all(fileURL: fileURL)
+    }
+
+    /// 仅返回本次新增的标记，保存记录失败时不撤销之前的移除选择。
+    static func persistRemoval(_ bundleIdentifiers: [String], fileURL: URL? = nil) throws -> Set<String> {
+        guard let url = fileURL ?? defaultFileURL() else { throw CocoaError(.fileNoSuchFile) }
+        let current: Set<String>
+        do {
+            let values = try JSONDecoder().decode([String].self, from: Data(contentsOf: url))
+            current = Set(values.map(InstalledRecordRecoveryPolicy.normalizedBundleIdentifier))
+        } catch CocoaError.fileReadNoSuchFile {
+            current = []
         }
-        try? data.write(to: url, options: .atomic)
-        return current
+        let added = Set(bundleIdentifiers.map(InstalledRecordRecoveryPolicy.normalizedBundleIdentifier))
+            .subtracting(current).subtracting([""])
+        guard !added.isEmpty else { return [] }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(current.union(added).sorted()).write(to: url, options: .atomic)
+        return added
     }
 
     /// 成功安装同一 Bundle ID 后，旧的“用户已移除记录”标记不再适用。

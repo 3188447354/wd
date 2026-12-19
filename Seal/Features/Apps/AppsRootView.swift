@@ -61,6 +61,7 @@ struct AppsRootView: View {
     @State private var pendingShareCleanupURLs: [URL] = []
     /// 删除成功震动触发器（计数递增即震一次，见删除确认按钮）。
     @State private var deleteSuccessTrigger = 0
+    @State private var removalNotice: String?
     @State private var installedActionApp: AppRecord?
     @State private var installedRowIntent: InstalledRowIntent?
     @State private var operationAppID: UUID?
@@ -272,6 +273,7 @@ struct AppsRootView: View {
                 // 根层从“我的”切回“应用”后重试；前一次若在后台或 tab 不可见时到达，
                 // 通知标记仍保留，直到结果抽屉实际出现才清除。
                 guard isActive else {
+                    removalNotice = nil
                     deferredInstalledIPAImport = false
                     installedRowIntent = nil
                     cancelPendingIPAShare()
@@ -281,6 +283,7 @@ struct AppsRootView: View {
                 requestSettledBackgroundBatchResultPresentation()
             }
             .onChange(of: mode) { _, newMode in
+                removalNotice = nil
                 if newMode != .installed { installedRowIntent = nil }
                 cancelPendingIPAShare()
                 if newMode != .unsigned {
@@ -561,12 +564,12 @@ struct AppsRootView: View {
                 pendingDeleteApp = nil
                 isShowingPendingDeleteConfirmation = false
             }
-            Button(isShowingPendingDeleteConfirmation || pendingDeleteApp?.belongsInInstalledList == true ? "删除" : "移除", role: .destructive) {
+            Button(isShowingPendingDeleteConfirmation ? "删除" : "移除", role: .destructive) {
                 if isShowingPendingDeleteConfirmation {
                     deleteSelectedPendingApps()
                 } else if let app = pendingDeleteApp {
                     pendingDeleteApp = nil
-                    Task { if await viewModel.delete(app) { deleteSuccessTrigger += 1 } }
+                    confirmRemoval(of: app)
                 }
             }
         } message: {
@@ -620,6 +623,20 @@ struct AppsRootView: View {
             if isSelectingPendingApps {
                 pendingSelectionActions
                     .padding(.bottom, 4)
+            } else if let removalNotice, isActiveTab, mode == .installed {
+                Text(removalNotice)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(.black.opacity(0.85), in: Capsule())
+                    .padding(.bottom, 20)
+                    .allowsHitTesting(false)
+                    .task(id: deleteSuccessTrigger) {
+                        AccessibilityNotification.Announcement(removalNotice).post()
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        self.removalNotice = nil
+                    }
             }
         }
     }
@@ -1097,6 +1114,18 @@ struct AppsRootView: View {
         isShowingPendingDeleteConfirmation = false
     }
 
+    private func confirmRemoval(of app: AppRecord) {
+        Task {
+            if app.belongsInInstalledList {
+                guard let result = await viewModel.removeFromInstalledList(app), isActiveTab, mode == .installed else { return }
+                removalNotice = result == .keptPackage ? "已移除，安装包已保留" : "已移除记录"
+            } else if !(await viewModel.delete(app)) {
+                return
+            }
+            deleteSuccessTrigger += 1
+        }
+    }
+
     private func deleteSelectedPendingApps() {
         let requested = effectivePendingSelection
         isShowingPendingDeleteConfirmation = false
@@ -1190,14 +1219,23 @@ struct AppsRootView: View {
                         )
                         .contextMenu {
                             if pageMode == .installed {
-                                Button("查看详情") {
+                                Button {
                                     requestInstalledRow(app, destination: .detail)
+                                } label: {
+                                    Label("查看详情", systemImage: "info.circle")
                                 }
                                 if !isPreparingPendingShare, let request = IPAExportService.Request(app: app) {
                                     Button {
                                         startPendingIPAShare([request], from: .installed)
                                     } label: {
                                         Label("分享 IPA", systemImage: "square.and.arrow.up")
+                                    }
+                                }
+                                if app.canRemoveFromInstalledList, !isPreparingPendingShare {
+                                    Button(role: .destructive) {
+                                        pendingDeleteApp = app
+                                    } label: {
+                                        Label("从列表移除", systemImage: "minus.circle")
                                     }
                                 }
                             }
@@ -1232,8 +1270,6 @@ struct AppsRootView: View {
                                         }
                                     }
                                 }
-                            } else if pageMode == .installed, !app.isSeal, isExpired(app) {
-                                Button("删除记录", role: .destructive) { pendingDeleteApp = app }
                             }
                         }
 
@@ -1658,14 +1694,20 @@ struct AppsRootView: View {
 
     private var deleteAlertTitle: String {
         if isShowingPendingDeleteConfirmation { return "删除所选的 \(effectivePendingSelection.count) 项？" }
-        return pendingDeleteApp?.belongsInInstalledList == true ? "删除记录？" : "移除 IPA？"
+        if let app = pendingDeleteApp, app.belongsInInstalledList {
+            return "从「已安装」移除 \(app.displayName)？"
+        }
+        return "移除 IPA？"
     }
 
     private var deleteAlertMessage: String {
-        guard pendingDeleteApp?.belongsInInstalledList == true else {
+        guard let app = pendingDeleteApp, app.belongsInInstalledList else {
             return "删除后将从 Seal 的待安装列表中移除，并删除 Seal 保存的导入 IPA，不会影响手机上已安装的应用。"
         }
-        return "删除后将从 Seal 的已安装列表中移除，不会卸载手机上的应用。"
+        if app.needsIPAImport && !app.hasSignedArtifact {
+            return "只移除 Seal 中的记录，\n不会卸载手机上的应用。"
+        }
+        return "不会卸载手机上的应用。\n如有安装包，将保留在「待安装」中。"
     }
 
     private var batchRefreshMenu: some View {
@@ -1690,11 +1732,6 @@ struct AppsRootView: View {
         }
         .accessibilityLabel(title)
         .disabled(viewModel.isLaunchingRenewalShortcut)
-    }
-
-    private func isExpired(_ app: AppRecord, now: Date = Date()) -> Bool {
-        guard let expiryDate = app.expiryDate else { return false }
-        return expiryDate <= now
     }
 
     private func standardAlert(_ failure: ImportFailure) -> Alert {

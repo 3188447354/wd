@@ -1814,6 +1814,11 @@ actor SigningCoordinator {
                         originalIPAURL: try? await fileStore.fileURL(relativePath: app.ipaRelativePath),
                         workspaceRoot: workspaceRoot,
                         targetBundleIdentifier: targetBundleIdentifier,
+                        canPrepareWiFi: ProfileServiceWarmLease.canOverlapPortal(
+                            isSeal: app.isSeal, route: signingNetworkRoute,
+                            hasDeferredDevice: deferredDevice != nil,
+                            isBatch: prevalidatedBatchDeviceIdentifier != nil || prefetchedRenewalProfile != nil
+                        ),
                         connectForWriting: connectPrepared,
                         progress: progress,
                         onWorkUnits: onWorkUnits,
@@ -2050,6 +2055,8 @@ actor SigningCoordinator {
                 sourceURL: signedOutput,
                 appID: appID
             )
+            // 产物已独立落盘并验证。安装暂存前释放本轮解压目录，失败时仍由 defer 收尾。
+            try? FileManager.default.removeItem(at: workspaceRoot)
             // 两阶段提交：签名阶段写 pending 草稿，安装校验通过后转正；
             // Seal 自替换会杀本进程，由新进程的 SelfAppRegistrar 确认转正。
             applySigningResult(
@@ -2469,6 +2476,7 @@ actor SigningCoordinator {
         originalIPAURL: URL?,
         workspaceRoot: URL,
         targetBundleIdentifier: String,
+        canPrepareWiFi: Bool,
         connectForWriting: (@Sendable () async throws -> OperationNetworkRoute?)?,
         progress: @escaping @Sendable (SigningStageUpdate) async -> Void,
         onWorkUnits: @escaping @Sendable (SigningWorkUnits) async -> Void,
@@ -2486,6 +2494,12 @@ actor SigningCoordinator {
                 code: "SEAL-PROFILE-355"
             )
         }
+        // Structured lifetime: a Portal error cancels and joins the read-only probe.
+        async let probe: ProfileServicePrewarmOutcome? = canPrepareWiFi
+            ? ProfileOnlyProvisioningProfileInstaller.shared.prewarmMisagentService(
+                channel: installChannel, expectedDeviceIdentifier: deviceIdentifier,
+                existingWiFiOnly: true, operationCoordinator: operationCoordinator
+            ) : nil
         let result: ProfileOnlyPortalResult
         if let prepared = prefetchedProfile,
            app.isSeal, prepared.app.id == app.id, prepared.accountID == account.id,
@@ -2525,6 +2539,10 @@ actor SigningCoordinator {
         }
         let portalElapsed = portalStart.duration(to: .now)
         let serviceCheckStart = ContinuousClock.now
+        let earlyResult = await probe
+        try Task.checkCancellation()
+        // A native timeout retains the serial lease. Never start another connection over it.
+        if case .failed(let failure) = earlyResult { throw failure }
         let stagedCellular = try await connectForWriting?() == .cellular
         try Task.checkCancellation()
         // 并行预热发生在 Apple 返回之前。以写入前的探测结果为准，
@@ -2532,6 +2550,7 @@ actor SigningCoordinator {
         if !stagedCellular {
             let finalPrewarmOutcome = await ProfileOnlyProvisioningProfileInstaller.shared.prewarmMisagentService(
                 channel: installChannel,
+                expectedDeviceIdentifier: deviceIdentifier,
                 operationCoordinator: operationCoordinator,
                 onTaintHealed: profileServiceTaintHealed
             )
@@ -2551,10 +2570,15 @@ actor SigningCoordinator {
             result, app: app, accountID: account.id, stagedCellular: stagedCellular, progress: progress
         )
         let totalElapsed = renewStart.duration(to: .now)
+        let probeStatus: String = switch earlyResult {
+        case .ready: "，并行探测完成"
+        case .busy: "，转写入前检查"
+        default: ""
+        }
         try? await logStore?.append(
             category: .renewal,
             level: .info,
-            message: "描述文件续签：联网准备 \(portalElapsed)，设备检查 \(serviceCheckElapsed)，总耗时 \(totalElapsed)"
+            message: "描述文件续签：联网准备 \(portalElapsed)\(probeStatus)，设备检查 \(serviceCheckElapsed)，总耗时 \(totalElapsed)"
         )
         return renewedApp
     }
@@ -5081,10 +5105,11 @@ actor SigningCoordinator {
     private func checkInstallStorage(_ archive: Archive, packageBytes: UInt64) async throws {
         let expanded = archive.reduce(UInt64(0)) { SealStorageBudget.adding($0, $1.uncompressedSize) }
         let required = SealStorageBudget.required(expanded: expanded, package: packageBytes)
-        let free = SealStorageBudget.available(at: FileManager.default.temporaryDirectory)
+        let capacity = SealStorageBudget.capacity(at: FileManager.default.temporaryDirectory)
+        let free = capacity.available
         try? await logStore?.append(category: .installation,
             level: SealStorageBudget.permits(available: free, required: required) ? .info : .warning,
-            message: "安装前：" + SealStorageBudget.snapshot(available: free, required: required))
+            message: "安装前：" + capacity.snapshot(required: required))
         try SealStorageBudget.check(available: free, required: required, code: "SEAL-INSTALL-702s")
     }
 

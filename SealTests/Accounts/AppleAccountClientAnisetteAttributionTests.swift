@@ -15,6 +15,29 @@ import Testing
 /// 只做源码级核对（见 parts-0152/part-6c.md）。
 struct AppleAccountClientAnisetteAttributionTests {
     @Test
+    func malformedResponseDoesNotBlameDeviceOrAccount() {
+        let failure = AppleAccountClient.failure(from: AnisetteV3Error.invalidServerResponse)
+        #expect(failure.code == "SEAL-ANI-116")
+        #expect(failure.reason.contains("登录服务器"))
+        #expect(!failure.reason.contains("设备"))
+        #expect(!AppleServiceFailurePolicy.shouldRequireReverification(failure))
+        let local = AppleAccountClient.failure(from: AnisetteV3Error.invalidIdentifier)
+        #expect(local.code == "SEAL-ANI-110")
+        #expect(!local.reason.contains("服务器"))
+    }
+
+    @Test
+    func appleLoginTimeoutAnd503DoNotAskForCredentials() {
+        let timeout = AppleAuthenticationFailure.make(stage: .signIn, error: URLError(.timedOut))
+        #expect(timeout.reason.contains("超时"))
+        #expect(!AppleServiceFailurePolicy.shouldRequireReverification(timeout))
+        let outage = AppleAuthenticationFailure.make(stage: .signIn, error: NSError(domain: "AltSign.GrandSlamHTTP", code: 503))
+        #expect(outage.code == "SEAL-NET-503")
+        #expect(outage.action == .waitThenRetry)
+        #expect(!AppleServiceFailurePolicy.shouldRequireReverification(outage))
+    }
+
+    @Test
     func authenticationFailureMakeMapsAllServersFailureToAnisetteCode() {
         let marker = AnisetteAllServersNetworkFailure(
             lastURLErrorCode: URLError(.cannotConnectToHost).code.rawValue

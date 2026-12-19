@@ -45,7 +45,7 @@ final class JITCompatibilityTests: XCTestCase {
         var evidence = JITEligibility.Evidence()
         let partial = JITEligibility.permission(in: ["application-identifier": "TEAM." + id])
         XCTAssertNil(partial)
-        evidence.observeLocal(partial)
+        evidence.observeLocal(.incomplete)
         evidence.observeInventory(matches: true, permission: partial)
         XCTAssertTrue(JITEligibility.canOffer(restored, devicePermission: evidence.permission))
         XCTAssertFalse(JITEligibility.canOffer(app(target(id, nil)), devicePermission: evidence.permission))
@@ -53,19 +53,78 @@ final class JITCompatibilityTests: XCTestCase {
 
     func testExplicitDenialAndSubsequentRefreshAreSourceSpecific() {
         var evidence = JITEligibility.Evidence()
-        evidence.observeLocal(false)
-        evidence.observeLocal(nil)
+        evidence.observeLocal(.permission(false))
+        evidence.observeLocal(.incomplete)
         XCTAssertEqual(evidence.permission, false)
-        evidence.observeLocal(true)
+        evidence.observeLocal(.permission(true))
         XCTAssertEqual(evidence.permission, true)
         evidence.observeInventory(matches: true, permission: false)
-        evidence.observeLocal(true)
+        evidence.observeLocal(.permission(true))
         evidence.observeInventory(matches: true, permission: nil)
         XCTAssertEqual(evidence.permission, false)
         evidence.observeInventory(matches: true, permission: true)
         XCTAssertEqual(evidence.permission, true)
-        evidence.observeLocal(false)
+        evidence.observeLocal(.permission(false))
         XCTAssertEqual(evidence.permission, false)
+    }
+
+    func testMissingTargetAndEmptyProxyDoNotVetoTheInstalledSignature() throws {
+        var record = app(target(id, true))
+        record.version = "2.7"
+        record.buildNumber = "134"
+        record.lastInstalledAt = Date()
+        record.signedArtifactStatus = .installed
+        record.signingTargets += [target(id + ".helper", true), target(id + ".widget", true)]
+        var evidence = JITEligibility.Evidence()
+        let unavailable = try XCTUnwrap(JITEligibility.LocalObservation.status(
+            installed: false, placeholder: false, matches: true
+        ))
+        XCTAssertEqual(unavailable, .unavailable)
+        evidence.observeLocal(unavailable)
+        evidence.observeInventory(matches: nil, permission: nil)
+        XCTAssertNil(evidence.permission)
+        XCTAssertTrue(JITEligibility.canOffer(record, devicePermission: evidence.permission))
+        record.signingTargets.removeFirst()
+        XCTAssertFalse(JITEligibility.canOffer(record, devicePermission: evidence.permission))
+        evidence.observeInventory(matches: true, permission: false)
+        evidence.observeInventory(matches: nil, permission: nil)
+        XCTAssertEqual(evidence.permission, false)
+    }
+
+    func testUnavailableIsDifferentFromPlaceholderOrMismatchedInstall() throws {
+        typealias Observation = JITEligibility.LocalObservation
+        let record = app(target(id, true))
+        XCTAssertNil(Observation.status(installed: true, placeholder: false, matches: true))
+        let placeholder = try XCTUnwrap(Observation.status(installed: false, placeholder: true, matches: true))
+        let mismatch = try XCTUnwrap(Observation.status(installed: true, placeholder: false, matches: false))
+        XCTAssertEqual(placeholder, .placeholder)
+        XCTAssertEqual(mismatch, .mismatch)
+        for status in [placeholder, mismatch] {
+            var evidence = JITEligibility.Evidence()
+            evidence.observeLocal(status)
+            evidence.observeLocal(.unavailable)
+            XCTAssertFalse(JITEligibility.canOffer(record, devicePermission: evidence.permission))
+            evidence.observeLocal(.permission(true))
+            XCTAssertTrue(JITEligibility.canOffer(record, devicePermission: evidence.permission))
+        }
+    }
+
+    func testProfileRenewalKeepsSelectionAndRechecksCurrentPolicy() {
+        var record = app(target(id, true))
+        record.provisioningProfileUUID = UUID().uuidString
+        record.lastInstalledAt = Date()
+        let selection = JITEligibility.Install(record)
+        record.provisioningProfileUUID = UUID().uuidString
+        XCTAssertTrue(selection.matches(record, requestedID: id))
+        XCTAssertTrue(JITEligibility.canOffer(record))
+        record.signingTargets = [target(id, true, profile: false)]
+        XCTAssertFalse(JITEligibility.canOffer(record, devicePermission: true))
+        record.lastInstalledAt = record.lastInstalledAt?.addingTimeInterval(1)
+        XCTAssertFalse(selection.matches(record, requestedID: id))
+        record.lastInstalledAt = nil
+        let legacy = JITEligibility.Install(record)
+        record.provisioningProfileUUID = UUID().uuidString
+        XCTAssertFalse(legacy.matches(record, requestedID: id))
     }
 
     func testAChangedInstallationCannotBorrowPermissionsFromEarlierScans() {

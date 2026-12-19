@@ -19,6 +19,12 @@ struct SealBuildHistory: Codable {
         }
     }
 
+    // 按实际启动顺序保留上一版和当前版。移除旧版携带的更早来源，避免多显示第三个版本。
+    private static func recent(_ entries: [Self]) -> [Self] {
+        guard entries.count > 1 else { return entries }
+        return entries.suffix(2).map { Self(timestamp: $0.timestamp, label: $0.label, previousLabel: nil) }
+    }
+
     /// 在日志缓冲和业务数据库打开前执行。只轮换诊断文件，安装核验、续签队列由各自的恢复流程收尾。
     static func record(
         for log: URL,
@@ -28,11 +34,17 @@ struct SealBuildHistory: Codable {
     ) throws {
         guard let first = label.first, first.isNumber else { return }
         var entries = try read(for: log)
-        guard entries.last?.label != label else { return }
+        if entries.last?.label == label {
+            if entries.count > 2 || (entries.count == 2 && entries.contains { $0.previousLabel != nil }) {
+                try JSONEncoder().encode(recent(entries)).write(to: url(for: log), options: [.atomic, .completeFileProtection])
+            }
+            return
+        }
         let mirror = documentsDirectory?.appending(path: "Seal-log.txt")
         let legacy = entries.isEmpty ? try mirror.flatMap(legacyBuildLabel) : nil
         let shouldRotate = legacy != label
         entries.append(Self(timestamp: now, label: label, previousLabel: shouldRotate ? legacy : nil))
+        entries = recent(entries)
 
         let files = FileManager.default
         try files.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -73,7 +85,7 @@ struct SealBuildHistory: Codable {
 
     static func summary(for log: URL) -> String? {
         guard let entries = try? read(for: log), !entries.isEmpty else { return nil }
-        return summary(entries)
+        return summary(recent(entries))
     }
 
     private static func summary(_ entries: [Self]) -> String {

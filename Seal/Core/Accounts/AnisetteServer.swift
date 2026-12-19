@@ -6,6 +6,32 @@ struct AnisetteServer: Identifiable, Equatable, Sendable {
     let displayName: String
 }
 
+/// 只在当前客户端内记住短暂故障。降序到队尾仍可兜底，不改手选偏好或登录身份。
+actor AnisetteServerHealth {
+    private var retryAfter: [URL: ContinuousClock.Instant] = [:]
+
+    func recordFailure(_ url: URL, now: ContinuousClock.Instant = .now) {
+        retryAfter[url] = now.advanced(by: .seconds(60))
+    }
+
+    func recordSuccess(_ url: URL) {
+        retryAfter[url] = nil
+    }
+
+    func ordered(
+        _ configured: [AnisetteServer], preferred: AnisetteServer?, lastWorkingID: String?,
+        now: ContinuousClock.Instant = .now
+    ) -> [AnisetteServer] {
+        guard configured.count > 1 else { return configured }
+        retryAfter = retryAfter.filter { $0.value > now }
+        let available = configured.filter { retryAfter[$0.url] == nil }
+        var result = available.filter { $0 == preferred }
+        result += available.filter { $0 != preferred && $0.id == lastWorkingID }
+        result += available.filter { $0 != preferred && $0.id != lastWorkingID }
+        return result + configured.filter { retryAfter[$0.url] != nil }
+    }
+}
+
 enum AnisetteServerCatalog {
     private static func makeURL(_ string: String) -> URL {
         guard let url = URL(string: string) else {

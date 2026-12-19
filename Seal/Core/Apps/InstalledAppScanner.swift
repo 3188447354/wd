@@ -152,29 +152,37 @@ final class InstalledAppScanner: Sendable {
     }
 
     /// Local evidence only. Never open a device session or inspect an IPA draft for the drawer.
-    func jitPermission(for install: JITEligibility.Install) async -> Bool? {
+    func jitPermission(for install: JITEligibility.Install) async -> JITEligibility.LocalObservation {
         #if targetEnvironment(simulator)
-        return nil
+        return .unavailable
         #else
-        return await Task.detached(priority: .utility) { () -> Bool? in
+        return await Task.detached(priority: .utility) { () -> JITEligibility.LocalObservation in
             let bundleIdentifier = install.bundleID
             guard let proxy = Self.applicationProxy(for: bundleIdentifier),
                   let id = Self.stringValue("bundleIdentifier", on: proxy),
-                  id.caseInsensitiveCompare(bundleIdentifier) == .orderedSame else { return nil }
-            if Self.isUninstalled(proxy) || Self.booleanValue("isPlaceholder", on: proxy) == true { return false }
-            guard install.matchesMetadata(version: Self.stringValue("bundleShortVersionString", on: proxy),
-                                          build: Self.stringValue("bundleVersion", on: proxy),
-                                          team: Self.stringValue("teamID", on: proxy)) else { return false }
-            if let permission = Self.debugPermission(on: proxy) { return permission }
+                  id.caseInsensitiveCompare(bundleIdentifier) == .orderedSame else { return .unavailable }
+            let matches = install.matchesMetadata(version: Self.stringValue("bundleShortVersionString", on: proxy),
+                                                  build: Self.stringValue("bundleVersion", on: proxy),
+                                                  team: Self.stringValue("teamID", on: proxy))
+            if let status = JITEligibility.LocalObservation.status(
+                installed: Self.booleanValue("isInstalled", on: proxy),
+                placeholder: Self.booleanValue("isPlaceholder", on: proxy), matches: matches
+            ) { return status }
+            if let permission = Self.debugPermission(on: proxy) { return .permission(permission) }
             guard let root = Self.readableBundleURL(from: proxy),
                   let data = try? Data(contentsOf: root.appendingPathComponent("Info.plist"), options: .mappedIfSafe),
                   let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
                   plist["CFBundleIdentifier"] as? String == id,
                   let name = plist["CFBundleExecutable"] as? String, !name.isEmpty,
-                  name == (name as NSString).lastPathComponent, name != ".", name != ".." else { return nil }
+                  name == (name as NSString).lastPathComponent, name != ".", name != ".." else { return .incomplete }
+            guard install.matchesMetadata(version: plist["CFBundleShortVersionString"] as? String,
+                                          build: plist["CFBundleVersion"] as? String,
+                                          team: nil) else { return .mismatch }
             let executable = root.appendingPathComponent(name).resolvingSymlinksInPath()
-            guard executable.deletingLastPathComponent().path == root.resolvingSymlinksInPath().path else { return nil }
-            return AppBundleSigningIdentityReader().allowsJITDebugging(executableURL: executable)
+            guard executable.deletingLastPathComponent().path == root.resolvingSymlinksInPath().path,
+                  let value = AppBundleSigningIdentityReader().allowsJITDebugging(executableURL: executable)
+            else { return .incomplete }
+            return .permission(value)
         }.value
         #endif
     }
